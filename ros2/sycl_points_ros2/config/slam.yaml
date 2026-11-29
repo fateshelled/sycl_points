@@ -1,0 +1,28 @@
+global_mapping:
+  ros__parameters:
+    backend/topic: ""
+    backend/map_frame_id: map
+
+    backend/publish_map: true
+    backend/save_global_map: true
+    backend/output_voxel_size: 0.1
+    backend/publish_period_ms: 1000
+    backend/processing_period_ms: 10
+    backend/queue_capacity: 50
+    backend/max_scans_per_cycle: 10
+    backend/require_deskewed: false
+
+    backend/submap/voxel_size: 0.1
+    backend/submap/initial_capacity: 1920001
+    backend/submap/free_space_updates: true
+    backend/submap/restart_load_factor: 0.5
+    backend/submap/overlap_frames: 10
+
+    backend/covariance/neighbor_num: 10
+
+    backend/registration/voxel_size: 0.2
+    backend/registration/inlier_ratio_threshold: 0.7
+    backend/registration/max_translation_change: 0.5
+    backend/registration/max_rotation_change_deg: 2.0
+
+    backend/output_directory: ""
