@@ -24,7 +24,7 @@ def declare_params_from_yaml(yaml_path: str, target_node="global_mapping"):
             node_params: dict = all_params[node_name]["ros__parameters"]
             for name, value in node_params.items():
                 if isinstance(value, float):
-                    value_str = format(value, "f")
+                    value_str = repr(value)
                 else:
                     value_str = str(value)
                 launch_args.append(
