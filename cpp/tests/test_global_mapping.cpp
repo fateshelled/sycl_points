@@ -24,11 +24,19 @@ sycl_points::PointCloudShared MakePointCloud(const sycl_points::sycl_utils::Devi
     return sycl_points::PointCloudShared(queue, cpu_cloud);
 }
 
-std::vector<Eigen::Vector3f> MakeWall() {
+std::vector<Eigen::Vector3f> MakeScene(const float sensor_x) {
+    // Two static walls at world x = 0 and x = 4 m. Their fixed separation makes the
+    // translation along x observable by GICP while the planar normals stay parallel.
     std::vector<Eigen::Vector3f> positions;
-    positions.reserve(100);
-    for (int i = 0; i < 100; ++i) {
-        positions.emplace_back(0.0f, 0.2f * static_cast<float>(i), 0.0f);
+    positions.reserve(200);
+    for (int wall = 0; wall < 2; ++wall) {
+        const float world_x = wall == 0 ? 0.0f : 4.0f;
+        for (int i = 0; i < 10; ++i) {
+            for (int j = 0; j < 10; ++j) {
+                positions.emplace_back(world_x - sensor_x, 0.2f * static_cast<float>(i) - 1.0f,
+                                       0.2f * static_cast<float>(j));
+            }
+        }
     }
     return positions;
 }
@@ -53,10 +61,9 @@ TEST(GlobalMappingTest, SplitsSubmapsAndConnectsAdjacentEdges) {
         sycl_points::sycl_utils::DeviceQueue queue(device);
 
         sycl_points::pipeline::GlobalMapping mapping(queue, MakeTestParams());
-        const auto wall = MakeWall();
 
         for (int i = 0; i < 6; ++i) {
-            auto cloud = MakePointCloud(queue, wall);
+            auto cloud = MakePointCloud(queue, MakeScene(0.5f * static_cast<float>(i)));
             Eigen::Isometry3f T_odom_lidar = Eigen::Isometry3f::Identity();
             T_odom_lidar.translation() = Eigen::Vector3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
             mapping.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
@@ -68,13 +75,19 @@ TEST(GlobalMappingTest, SplitsSubmapsAndConnectsAdjacentEdges) {
         EXPECT_TRUE(mapping.submaps()[0].has_T_map);
         EXPECT_GT(mapping.submaps()[0].num_points, 0U);
         EXPECT_GE(mapping.finalized_submap_count(), 2U);
+        EXPECT_TRUE(mapping.submaps()[0].T_map_S.matrix().isApprox(Eigen::Matrix4f::Identity(), 1e-5f));
 
         ASSERT_GE(mapping.edges().size(), 1U);
         const auto& edge = mapping.edges().front();
         EXPECT_EQ(edge.from, 0U);
         EXPECT_EQ(edge.to, 1U);
-        EXPECT_TRUE(edge.verified == (edge.kind == sycl_points::pipeline::MappingEdge::Kind::GICP));
+        // The corrected GICP direction must be accepted, not silently replaced by the odometry fallback.
+        EXPECT_EQ(edge.kind, sycl_points::pipeline::MappingEdge::Kind::GICP);
+        EXPECT_TRUE(edge.verified);
         EXPECT_TRUE(edge.Z.matrix().allFinite());
+        // Submap 1 starts at scan 1 (0.5 m ahead), so the chain must place it at +0.5 m.
+        EXPECT_NEAR(edge.Z.translation().x(), 0.5f, 0.1f);
+        EXPECT_NEAR(mapping.submaps()[1].T_map_S.translation().x(), 0.5f, 0.1f);
 
         sycl_points::PointCloudShared map_cloud(queue);
         EXPECT_TRUE(mapping.build_map_cloud(map_cloud, 0.2f));
@@ -95,9 +108,8 @@ TEST(GlobalMappingTest, SavesSubmapPointCloudAndMetadata) {
         std::filesystem::remove_all(output_directory, ec);
 
         sycl_points::pipeline::GlobalMapping mapping(queue, MakeTestParams(output_directory.string()));
-        const auto wall = MakeWall();
         for (int i = 0; i < 6; ++i) {
-            auto cloud = MakePointCloud(queue, wall);
+            auto cloud = MakePointCloud(queue, MakeScene(0.5f * static_cast<float>(i)));
             Eigen::Isometry3f T_odom_lidar = Eigen::Isometry3f::Identity();
             T_odom_lidar.translation() = Eigen::Vector3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
             mapping.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i);

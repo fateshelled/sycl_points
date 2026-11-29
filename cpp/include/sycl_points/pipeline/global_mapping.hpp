@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -92,6 +93,7 @@ class GlobalMapping {
 public:
     GlobalMapping(const sycl_utils::DeviceQueue& queue, const GlobalMappingParams& params = GlobalMappingParams())
         : queue_(queue), params_(params) {
+        this->validate_params();
         this->create_map(this->map_a_);
         this->create_map(this->map_b_);
         this->standby_map_ = this->map_b_.get();
@@ -135,6 +137,7 @@ public:
     }
 
     /// @brief Finalize the submaps that are still in progress.
+    /// @note After this call the object must not be reused.
     void flush() {
         if (this->overlap_frames_left_ > 0U) {
             this->overlap_frames_left_ = 0U;
@@ -162,8 +165,17 @@ public:
 
         PointCloudShared assembled(this->queue_);
         PointCloudShared* target = voxel_size > 0.0f ? &assembled : &result;
+
+        // Only allocate covariances when every contributing submap has them.
+        bool with_cov = true;
+        for (const auto& entry : this->clouds_) {
+            with_cov = with_cov && entry.second.has_cov();
+        }
+
         target->resize_points(total);
-        target->resize_covs(total);
+        if (with_cov) {
+            target->resize_covs(total);
+        }
 
         size_t offset = 0U;
         for (const auto& entry : this->clouds_) {
@@ -178,7 +190,9 @@ public:
         }
 
         target->resize_points(offset);
-        target->resize_covs(offset);
+        if (with_cov) {
+            target->resize_covs(offset);
+        }
         if (offset == 0U) {
             result.resize_points(0);
             result.resize_covs(0);
@@ -207,7 +221,55 @@ public:
         return count;
     }
 
+    /// @brief Storage diagnostics of the working maps.
+    struct StorageSnapshot {
+        size_t active_voxels = 0U;
+        size_t active_capacity = 0U;
+        size_t old_voxels = 0U;
+        size_t old_capacity = 0U;
+        uint64_t rehash_failures = 0U;
+        uint64_t insertion_failures = 0U;
+    };
+
+    /// @brief Read a consistent snapshot of the storage diagnostics.
+    StorageSnapshot storage_snapshot() const {
+        StorageSnapshot snapshot;
+        if (this->active_map_ != nullptr) {
+            const auto stats = this->active_map_->storage_stats();
+            snapshot.active_voxels = stats.num_voxels;
+            snapshot.active_capacity = stats.capacity;
+            snapshot.rehash_failures += stats.rehash_failure_count;
+            snapshot.insertion_failures += stats.insertion_failure_count;
+        }
+        if (this->old_map_ != nullptr) {
+            const auto stats = this->old_map_->storage_stats();
+            snapshot.old_voxels = stats.num_voxels;
+            snapshot.old_capacity = stats.capacity;
+            snapshot.rehash_failures += stats.rehash_failure_count;
+            snapshot.insertion_failures += stats.insertion_failure_count;
+        }
+        return snapshot;
+    }
+
 private:
+    void validate_params() const {
+        if (!(this->params_.voxel_size > 0.0f)) {
+            throw std::invalid_argument("GlobalMappingParams::voxel_size must be positive");
+        }
+        if (!(this->params_.registration_voxel_size > 0.0f)) {
+            throw std::invalid_argument("GlobalMappingParams::registration_voxel_size must be positive");
+        }
+        if (!(this->params_.submap_restart_load_factor > 0.0f) || this->params_.submap_restart_load_factor >= 1.0f) {
+            throw std::invalid_argument("GlobalMappingParams::submap_restart_load_factor must be in (0, 1)");
+        }
+        if (this->params_.initial_capacity == 0U) {
+            throw std::invalid_argument("GlobalMappingParams::initial_capacity must be positive");
+        }
+        if (this->params_.covariance_neighbor_num < 4U) {
+            throw std::invalid_argument("GlobalMappingParams::covariance_neighbor_num must be at least 4");
+        }
+    }
+
     void create_map(std::unique_ptr<algorithms::mapping::OccupancyGridMap>& map) {
         map = std::make_unique<algorithms::mapping::OccupancyGridMap>(this->queue_, this->params_.voxel_size,
                                                                       this->params_.initial_capacity);
@@ -444,8 +506,10 @@ private:
 
         algorithms::registration::Registration registration(this->queue_);
         algorithms::registration::RegistrationResult result;
+        // align() returns T_target_source, so the initial guess must map from the source frame to the target frame.
+        const Eigen::Isometry3f guess = odom_relative.inverse();
         try {
-            result = registration.align(source, target, *target_tree, odom_relative.matrix());
+            result = registration.align(source, target, *target_tree, guess.matrix());
         } catch (const std::exception&) {
             // Keep the chain connected through the frontend relative pose.
             return edge;
@@ -455,8 +519,8 @@ private:
             source.size() > 0U ? static_cast<float>(result.inlier) / static_cast<float>(source.size()) : 0.0f;
         edge.error = result.error;
 
-        const Eigen::Isometry3f measured = result.T;
-        const Eigen::Isometry3f delta = odom_relative.inverse() * measured;
+        const Eigen::Isometry3f measured = result.T;  // T_target_source
+        const Eigen::Isometry3f delta = odom_relative * measured;
         edge.translation_change = delta.translation().norm();
         constexpr float kRadToDeg = 57.29577951308232f;
         edge.rotation_change_deg = Eigen::AngleAxisf(delta.rotation()).angle() * kRadToDeg;
@@ -466,68 +530,86 @@ private:
                         edge.rotation_change_deg <= this->params_.registration_max_rotation_change_deg;
         edge.kind = edge.verified ? MappingEdge::Kind::GICP : MappingEdge::Kind::OdomFallback;
         if (edge.verified) {
-            edge.Z = measured;
+            // The chain uses T_from_to, while align() measured T_to_from.
+            edge.Z = measured.inverse();
         }
         return edge;
     }
 
-    void save_submap(const SubmapRecord& record, const PointCloudShared& cloud) {
+    void save_submap(SubmapRecord& record, const PointCloudShared& cloud) {
         if (this->params_.output_directory.empty()) {
             return;
         }
 
-        std::error_code ec;
-        std::filesystem::create_directories(this->params_.output_directory, ec);
-        if (ec) {
-            return;
-        }
-
-        std::ostringstream base;
-        base << this->params_.output_directory << "/submap_" << std::setw(6) << std::setfill('0') << record.id;
-
-        const std::string pcd_path = base.str() + ".pcd";
-        PointCloudWriter::writePCD(pcd_path, cloud);
-
-        std::ofstream json(base.str() + ".json");
-        if (!json) {
-            return;
-        }
-        const auto T_odom = record.T_odom_S.matrix();
-        const auto T_map = record.T_map_S.matrix();
-        json << std::fixed << std::setprecision(9);
-        json << "{\n";
-        json << "  \"submap_id\": " << record.id << ",\n";
-        json << "  \"finalized\": " << (record.finalized ? "true" : "false") << ",\n";
-        json << "  \"has_T_map\": " << (record.has_T_map ? "true" : "false") << ",\n";
-        json << "  \"first_sequence\": " << record.first_sequence << ",\n";
-        json << "  \"last_sequence\": " << record.last_sequence << ",\n";
-        json << "  \"first_stamp\": " << record.first_stamp << ",\n";
-        json << "  \"last_stamp\": " << record.last_stamp << ",\n";
-        json << "  \"num_points\": " << record.num_points << ",\n";
-        this->write_matrix(json, "T_odom_S", T_odom);
-        this->write_matrix(json, "T_map_S", T_map);
-        json << "  \"edges\": [";
-        bool first_edge = true;
-        for (const auto& edge : this->edges_) {
-            if (edge.from != record.id && edge.to != record.id) {
-                continue;
+        // A persistence failure must not abort the submap state machine or escape a destructor.
+        try {
+            std::error_code ec;
+            std::filesystem::create_directories(this->params_.output_directory, ec);
+            if (ec) {
+                record.saved = false;
+                return;
             }
-            if (!first_edge) {
-                json << ",";
+
+            std::ostringstream base;
+            base << this->params_.output_directory << "/submap_" << std::setw(6) << std::setfill('0') << record.id;
+
+            const std::string pcd_path = base.str() + ".pcd";
+            PointCloudWriter::writePCD(pcd_path, cloud, true);
+
+            std::ofstream json(base.str() + ".json");
+            if (!json) {
+                record.saved = false;
+                return;
             }
-            first_edge = false;
-            json << "\n    {\"from\": " << edge.from << ", \"to\": " << edge.to << ", \"kind\": \""
-                 << (edge.kind == MappingEdge::Kind::GICP ? "gicp" : "odom_fallback") << "\""
-                 << ", \"verified\": " << (edge.verified ? "true" : "false")
-                 << ", \"inlier_ratio\": " << edge.inlier_ratio
-                 << ", \"translation_change\": " << edge.translation_change
-                 << ", \"rotation_change_deg\": " << edge.rotation_change_deg << ", \"error\": " << edge.error << "}";
+            const auto T_odom = record.T_odom_S.matrix();
+            const auto T_map = record.T_map_S.matrix();
+            json << std::fixed << std::setprecision(9);
+            json << "{\n";
+            json << "  \"submap_id\": " << record.id << ",\n";
+            json << "  \"finalized\": " << (record.finalized ? "true" : "false") << ",\n";
+            json << "  \"has_T_map\": " << (record.has_T_map ? "true" : "false") << ",\n";
+            json << "  \"first_sequence\": " << record.first_sequence << ",\n";
+            json << "  \"last_sequence\": " << record.last_sequence << ",\n";
+            json << "  \"first_stamp\": " << record.first_stamp << ",\n";
+            json << "  \"last_stamp\": " << record.last_stamp << ",\n";
+            json << "  \"num_points\": " << record.num_points << ",\n";
+            this->write_matrix(json, "T_odom_S", T_odom);
+            this->write_matrix(json, "T_map_S", T_map);
+            json << "  \"edges\": [";
+            bool first_edge = true;
+            for (const auto& edge : this->edges_) {
+                if (edge.from != record.id && edge.to != record.id) {
+                    continue;
+                }
+                if (!first_edge) {
+                    json << ",";
+                }
+                first_edge = false;
+                json << "\n    {\"from\": " << edge.from << ", \"to\": " << edge.to << ", \"kind\": \""
+                     << (edge.kind == MappingEdge::Kind::GICP ? "gicp" : "odom_fallback") << "\""
+                     << ", \"verified\": " << (edge.verified ? "true" : "false")
+                     << ", \"inlier_ratio\": " << edge.inlier_ratio
+                     << ", \"translation_change\": " << edge.translation_change
+                     << ", \"rotation_change_deg\": " << edge.rotation_change_deg << ", \"error\": " << edge.error
+                     << ", \"Z\": ";
+                this->write_matrix_value(json, edge.Z.matrix());
+                json << "}";
+            }
+            json << "\n  ]\n}\n";
+            record.saved = json.good();
+        } catch (const std::exception&) {
+            record.saved = false;
         }
-        json << "\n  ]\n}\n";
     }
 
     void write_matrix(std::ofstream& stream, const char* name, const Eigen::Matrix4f& matrix) const {
-        stream << "  \"" << name << "\": [";
+        stream << "  \"" << name << "\": ";
+        this->write_matrix_value(stream, matrix);
+        stream << ",\n";
+    }
+
+    static void write_matrix_value(std::ostream& stream, const Eigen::Matrix4f& matrix) {
+        stream << "[";
         for (int row = 0; row < 4; ++row) {
             if (row > 0) {
                 stream << ", ";
@@ -541,7 +623,7 @@ private:
             }
             stream << "]";
         }
-        stream << "],\n";
+        stream << "]";
     }
 
     size_t append_transformed(const PointCloudShared& cloud, const Eigen::Isometry3f& T_map_S, PointCloudShared& result,
@@ -589,12 +671,11 @@ private:
 
     size_t active_id_ = 0U;
     size_t old_id_ = 0U;
-    size_t active_num_points_ = 0U;
     size_t overlap_frames_left_ = 0U;
 
     std::vector<SubmapRecord> submaps_;
     std::vector<MappingEdge> edges_;
-    std::vector<std::pair<size_t, PointCloudShared>> clouds_;
+    std::deque<std::pair<size_t, PointCloudShared>> clouds_;
 };
 
 }  // namespace pipeline

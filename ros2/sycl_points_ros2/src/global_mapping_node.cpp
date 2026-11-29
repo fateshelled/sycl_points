@@ -8,11 +8,13 @@
 #include <cstdint>
 #include <deque>
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include <iomanip>
 #include <memory>
 #include <mutex>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_components/register_node_macro.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <sstream>
 #include <std_msgs/msg/header.hpp>
 #include <stdexcept>
 #include <string>
@@ -71,18 +73,12 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
 
     params.mapping.voxel_size =
         static_cast<float>(node->declare_parameter<double>("backend/submap/voxel_size", params.mapping.voxel_size));
-    params.mapping.initial_capacity = static_cast<size_t>(
-        node->declare_parameter<int64_t>("backend/submap/initial_capacity", params.mapping.initial_capacity));
     params.mapping.free_space_updates_enabled =
         node->declare_parameter<bool>("backend/submap/free_space_updates", params.mapping.free_space_updates_enabled);
     params.mapping.submap_restart_load_factor = static_cast<float>(node->declare_parameter<double>(
         "backend/submap/restart_load_factor", params.mapping.submap_restart_load_factor));
-    params.mapping.overlap_frames = static_cast<size_t>(
-        node->declare_parameter<int64_t>("backend/submap/overlap_frames", params.mapping.overlap_frames));
     params.mapping.registration_voxel_size = static_cast<float>(
         node->declare_parameter<double>("backend/registration/voxel_size", params.mapping.registration_voxel_size));
-    params.mapping.covariance_neighbor_num = static_cast<size_t>(
-        node->declare_parameter<int64_t>("backend/covariance/neighbor_num", params.mapping.covariance_neighbor_num));
     params.mapping.registration_inlier_ratio_threshold = static_cast<float>(node->declare_parameter<double>(
         "backend/registration/inlier_ratio_threshold", params.mapping.registration_inlier_ratio_threshold));
     params.mapping.registration_max_translation_change = static_cast<float>(node->declare_parameter<double>(
@@ -91,6 +87,28 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
         "backend/registration/max_rotation_change_deg", params.mapping.registration_max_rotation_change_deg));
     params.mapping.output_directory =
         node->declare_parameter<std::string>("backend/output_directory", params.mapping.output_directory);
+
+    const int64_t initial_capacity = node->declare_parameter<int64_t>(
+        "backend/submap/initial_capacity", static_cast<int64_t>(params.mapping.initial_capacity));
+    const int64_t overlap_frames = node->declare_parameter<int64_t>(
+        "backend/submap/overlap_frames", static_cast<int64_t>(params.mapping.overlap_frames));
+    const int64_t covariance_neighbor_num = node->declare_parameter<int64_t>(
+        "backend/covariance/neighbor_num", static_cast<int64_t>(params.mapping.covariance_neighbor_num));
+
+    if (initial_capacity <= 0) {
+        throw std::invalid_argument("backend/submap/initial_capacity must be positive");
+    }
+    if (overlap_frames < 0) {
+        throw std::invalid_argument("backend/submap/overlap_frames must not be negative");
+    }
+    if (covariance_neighbor_num < 4) {
+        throw std::invalid_argument("backend/covariance/neighbor_num must be at least 4");
+    }
+
+    // The remaining values are validated by GlobalMapping.
+    params.mapping.initial_capacity = static_cast<size_t>(initial_capacity);
+    params.mapping.overlap_frames = static_cast<size_t>(overlap_frames);
+    params.mapping.covariance_neighbor_num = static_cast<size_t>(covariance_neighbor_num);
 
     if (params.topic.empty()) {
         params.topic = params.frontend == "lio" ? "sycl_lio/mapping_scan" : "sycl_lo/mapping_scan";
@@ -132,6 +150,10 @@ public:
 
         this->msg_buffer_ = std::make_shared<shared_vector<uint8_t>>(*this->queue_->ptr);
         this->map_cloud_ = std::make_unique<PointCloudShared>(*this->queue_);
+
+        // Saved submaps are grouped per session so a frontend restart cannot overwrite them.
+        this->base_output_directory_ = this->parameters_.mapping.output_directory;
+        this->parameters_.mapping.output_directory = this->session_output_directory();
         this->mapping_ = std::make_unique<pipeline::GlobalMapping>(*this->queue_, this->parameters_.mapping);
 
         this->map_pub_ = this->create_publisher<CloudMsg>(
@@ -163,9 +185,13 @@ public:
         if (this->processing_timer_) {
             this->processing_timer_->cancel();
         }
-        std::lock_guard<std::mutex> lock(this->scan_queue_mutex_);
-        this->mapping_->flush();
-        this->log_diagnostics();
+        try {
+            std::lock_guard<std::mutex> lock(this->scan_queue_mutex_);
+            this->mapping_->flush();
+            this->log_diagnostics();
+        } catch (const std::exception& e) {
+            RCLCPP_ERROR(this->get_logger(), "Global mapping shutdown failed: %s", e.what());
+        }
     }
 
 private:
@@ -188,6 +214,16 @@ private:
             return;
         }
 
+        if (this->has_last_sequence_ && msg->sequence < this->last_sequence_) {
+            // The frontend restarted. Close the current session and start a new one.
+            RCLCPP_WARN(this->get_logger(), "MappingScan sequence went backwards (%lu -> %lu). Restarting session.",
+                        static_cast<unsigned long>(this->last_sequence_), static_cast<unsigned long>(msg->sequence));
+            this->request_session_reset_ = true;
+            // Drop the previous session baselines so the restarted stream is accepted.
+            this->has_last_stamp_ = false;
+            this->has_last_sequence_ = false;
+        }
+
         const double scan_stamp = stamp_seconds(msg->lidar_pose.header.stamp);
         if (this->has_last_stamp_ && scan_stamp <= this->last_stamp_) {
             ++this->dropped_stamp_;
@@ -197,19 +233,11 @@ private:
             return;
         }
 
-        if (this->has_last_sequence_) {
-            if (msg->sequence < this->last_sequence_) {
-                // The frontend restarted. Close the current session and start a new one.
-                RCLCPP_WARN(this->get_logger(), "MappingScan sequence went backwards (%lu -> %lu). Restarting session.",
-                            static_cast<unsigned long>(this->last_sequence_),
-                            static_cast<unsigned long>(msg->sequence));
-                this->request_session_reset_ = true;
-            } else if (msg->sequence > this->last_sequence_ + 1U) {
-                this->sequence_gaps_ += msg->sequence - this->last_sequence_ - 1U;
-                RCLCPP_WARN_THROTTLE(
-                    this->get_logger(), *this->get_clock(), 5000, "MappingScan sequence gap: %lu -> %lu",
-                    static_cast<unsigned long>(this->last_sequence_), static_cast<unsigned long>(msg->sequence));
-            }
+        if (this->has_last_sequence_ && msg->sequence > this->last_sequence_ + 1U) {
+            this->sequence_gaps_ += msg->sequence - this->last_sequence_ - 1U;
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000, "MappingScan sequence gap: %lu -> %lu",
+                                 static_cast<unsigned long>(this->last_sequence_),
+                                 static_cast<unsigned long>(msg->sequence));
         }
         this->last_sequence_ = msg->sequence;
         this->has_last_sequence_ = true;
@@ -229,28 +257,76 @@ private:
     }
 
     void process_queue() {
-        std::lock_guard<std::mutex> lock(this->scan_queue_mutex_);
+        std::vector<MappingScanMsg::ConstSharedPtr> batch;
+        bool reset = false;
+        {
+            std::lock_guard<std::mutex> lock(this->scan_queue_mutex_);
+            reset = this->request_session_reset_.exchange(false);
 
-        if (this->request_session_reset_) {
-            this->request_session_reset_ = false;
-            this->mapping_->flush();
-            this->mapping_ = std::make_unique<pipeline::GlobalMapping>(*this->queue_, this->parameters_.mapping);
-            ++this->session_resets_;
+            const size_t batch_size = this->parameters_.max_scans_per_cycle > 0
+                                          ? static_cast<size_t>(this->parameters_.max_scans_per_cycle)
+                                          : this->scan_queue_.size();
+            batch.reserve(std::min(batch_size, this->scan_queue_.size()));
+            while (!this->scan_queue_.empty() && batch.size() < batch_size) {
+                batch.push_back(std::move(this->scan_queue_.front()));
+                this->scan_queue_.pop_front();
+            }
         }
 
-        const size_t batch_size = this->parameters_.max_scans_per_cycle > 0
-                                      ? static_cast<size_t>(this->parameters_.max_scans_per_cycle)
-                                      : this->scan_queue_.size();
-
-        size_t processed = 0U;
-        while (!this->scan_queue_.empty() && processed < batch_size) {
-            const auto msg = std::move(this->scan_queue_.front());
-            this->scan_queue_.pop_front();
+        // Mapping and publishing run without the queue lock so subscriptions are never blocked.
+        if (reset) {
+            this->start_new_session();
+        }
+        for (const auto& msg : batch) {
             this->process_scan(*msg);
-            ++processed;
         }
-
+        this->log_storage_issues();
         this->publish_map_if_due();
+    }
+
+    void start_new_session() {
+        try {
+            this->mapping_->flush();
+        } catch (const std::exception&) {
+            // A failed flush must not prevent the new session from starting.
+        }
+        ++this->session_index_;
+        ++this->session_resets_;
+        this->map_published_ = false;
+        this->last_published_submap_count_ = 0U;
+        this->last_logged_insertion_failures_ = 0U;
+        this->last_logged_rehash_failures_ = 0U;
+
+        auto params = this->parameters_.mapping;
+        params.output_directory = this->session_output_directory();
+        this->mapping_ = std::make_unique<pipeline::GlobalMapping>(*this->queue_, params);
+        RCLCPP_INFO(this->get_logger(), "Started mapping session %zu (output: %s)", this->session_index_,
+                    params.output_directory.c_str());
+    }
+
+    std::string session_output_directory() const {
+        if (this->base_output_directory_.empty()) {
+            return std::string();
+        }
+        std::ostringstream path;
+        path << this->base_output_directory_ << "/session_" << std::setw(3) << std::setfill('0')
+             << this->session_index_;
+        return path.str();
+    }
+
+    void log_storage_issues() {
+        const auto snapshot = this->mapping_->storage_snapshot();
+        if (snapshot.insertion_failures > this->last_logged_insertion_failures_) {
+            RCLCPP_ERROR(this->get_logger(),
+                         "Global mapping dropped %lu voxels (insertion failures) in the current session",
+                         static_cast<unsigned long>(snapshot.insertion_failures));
+            this->last_logged_insertion_failures_ = snapshot.insertion_failures;
+        }
+        if (snapshot.rehash_failures > this->last_logged_rehash_failures_) {
+            RCLCPP_ERROR(this->get_logger(), "Global mapping aborted %lu rehashes in the current session",
+                         static_cast<unsigned long>(snapshot.rehash_failures));
+            this->last_logged_rehash_failures_ = snapshot.rehash_failures;
+        }
     }
 
     void process_scan(const MappingScanMsg& msg) {
@@ -286,15 +362,18 @@ private:
             }
         }
 
-        if (!this->mapping_->build_map_cloud(*this->map_cloud_,
-                                             static_cast<float>(this->parameters_.output_voxel_size))) {
-            return;
+        // Rebuild the assembled cloud only when a new submap was finalized.
+        const size_t finalized_submaps = this->mapping_->finalized_submap_count();
+        if ((!this->map_published_ || finalized_submaps != this->last_published_submap_count_) &&
+            this->mapping_->build_map_cloud(*this->map_cloud_,
+                                            static_cast<float>(this->parameters_.output_voxel_size))) {
+            std_msgs::msg::Header header;
+            header.frame_id = this->parameters_.map_frame_id;
+            header.stamp = now;
+            this->map_pub_->publish(*toROS2msg(*this->map_cloud_, header));
+            this->map_published_ = true;
+            this->last_published_submap_count_ = finalized_submaps;
         }
-
-        std_msgs::msg::Header header;
-        header.frame_id = this->parameters_.map_frame_id;
-        header.stamp = now;
-        this->map_pub_->publish(*toROS2msg(*this->map_cloud_, header));
         this->last_publish_time_ = now;
 
         geometry_msgs::msg::TransformStamped transform;
@@ -308,19 +387,26 @@ private:
 
     void log_diagnostics() const {
         const auto& stats = this->mapping_->submaps();
-        RCLCPP_INFO(
-            this->get_logger(),
-            "Global mapping stopped: received=%lu processed=%lu submaps=%zu edges=%zu gaps=%lu "
-            "dropped[queue=%lu frame=%lu stamp=%lu deskew=%lu pose=%lu empty=%lu] resets=%lu",
-            static_cast<unsigned long>(this->received_), static_cast<unsigned long>(this->processed_), stats.size(),
-            this->mapping_->edges().size(), static_cast<unsigned long>(this->sequence_gaps_),
-            static_cast<unsigned long>(this->dropped_queue_), static_cast<unsigned long>(this->dropped_frame_mismatch_),
-            static_cast<unsigned long>(this->dropped_stamp_), static_cast<unsigned long>(this->dropped_deskew_),
-            static_cast<unsigned long>(this->dropped_invalid_pose_),
-            static_cast<unsigned long>(this->dropped_empty_cloud_), static_cast<unsigned long>(this->session_resets_));
+        const auto storage = this->mapping_->storage_snapshot();
+        RCLCPP_INFO(this->get_logger(),
+                    "Global mapping stopped: received=%lu processed=%lu submaps=%zu edges=%zu gaps=%lu "
+                    "dropped[queue=%lu frame=%lu stamp=%lu deskew=%lu pose=%lu empty=%lu] resets=%lu "
+                    "storage[active=%zu/%zu old=%zu/%zu rehash_failures=%lu insertion_failures=%lu]",
+                    static_cast<unsigned long>(this->received_), static_cast<unsigned long>(this->processed_),
+                    stats.size(), this->mapping_->edges().size(), static_cast<unsigned long>(this->sequence_gaps_),
+                    static_cast<unsigned long>(this->dropped_queue_),
+                    static_cast<unsigned long>(this->dropped_frame_mismatch_),
+                    static_cast<unsigned long>(this->dropped_stamp_), static_cast<unsigned long>(this->dropped_deskew_),
+                    static_cast<unsigned long>(this->dropped_invalid_pose_),
+                    static_cast<unsigned long>(this->dropped_empty_cloud_),
+                    static_cast<unsigned long>(this->session_resets_), storage.active_voxels, storage.active_capacity,
+                    storage.old_voxels, storage.old_capacity, static_cast<unsigned long>(storage.rehash_failures),
+                    static_cast<unsigned long>(storage.insertion_failures));
     }
 
     Parameters parameters_;
+    std::string base_output_directory_;
+    size_t session_index_ = 0U;
     std::unique_ptr<sycl_utils::DeviceQueue> queue_;
     std::shared_ptr<shared_vector<uint8_t>> msg_buffer_;
     std::unique_ptr<PointCloudShared> map_cloud_;
@@ -346,6 +432,8 @@ private:
     uint64_t dropped_empty_cloud_ = 0U;
     uint64_t sequence_gaps_ = 0U;
     uint64_t session_resets_ = 0U;
+    uint64_t last_logged_insertion_failures_ = 0U;
+    uint64_t last_logged_rehash_failures_ = 0U;
 
     uint64_t last_sequence_ = 0U;
     bool has_last_sequence_ = false;
@@ -353,6 +441,8 @@ private:
     bool has_last_stamp_ = false;
     std::atomic<bool> request_session_reset_{false};
     rclcpp::Time last_publish_time_{0, 0, RCL_ROS_TIME};
+    bool map_published_ = false;
+    size_t last_published_submap_count_ = 0U;
 };
 
 }  // namespace sycl_points::ros2
