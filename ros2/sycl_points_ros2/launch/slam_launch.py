@@ -18,8 +18,11 @@ def generate_launch_description():
         "lio": "lidar_inertial_odometry_launch.py",
     }
     launch_args = [
+        DeclareLaunchArgument("frontend", default_value="lo", choices=list(frontends)),
         DeclareLaunchArgument(
-            "frontend", default_value="lo", choices=list(frontends)
+            "frontend/log_level",
+            default_value="warn",
+            description="Frontend node log level.",
         ),
         DeclareLaunchArgument(
             "backend/topic",
@@ -29,20 +32,38 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "backend/output_directory",
             default_value="",
-            description="Submap output directory. An empty value disables saving.",
+            description="Mapping output directory. An empty value disables saving.",
         ),
         DeclareLaunchArgument("backend/publish_map", default_value="true"),
+        DeclareLaunchArgument(
+            "backend/save_global_map",
+            default_value="true",
+            description=(
+                "Save the merged global map as global_map.pcd. "
+                "An empty backend/output_directory disables saving."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "backend/output_voxel_size",
+            default_value="0.1",
+            description="Voxel size of the published and saved global map. Zero disables downsampling.",
+        ),
         DeclareLaunchArgument("backend/require_deskewed", default_value="false"),
         DeclareLaunchArgument("backend/submap/voxel_size", default_value="0.1"),
         DeclareLaunchArgument(
             "backend/submap/initial_capacity", default_value="1920001"
         ),
-        DeclareLaunchArgument("backend/submap/restart_load_factor", default_value="0.5"),
+        DeclareLaunchArgument(
+            "backend/submap/restart_load_factor", default_value="0.5"
+        ),
         DeclareLaunchArgument("backend/submap/overlap_frames", default_value="10"),
     ]
     odometry_launches = [
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(launch_dir / filename)),
+            launch_arguments=[
+                ("log_level", LaunchConfiguration("frontend/log_level")),
+            ],
             condition=IfCondition(EqualsSubstitution(frontend, name)),
         )
         for name, filename in frontends.items()
@@ -52,6 +73,8 @@ def generate_launch_description():
         "backend/topic": str,
         "backend/output_directory": str,
         "backend/publish_map": bool,
+        "backend/save_global_map": bool,
+        "backend/output_voxel_size": float,
         "backend/require_deskewed": bool,
         "backend/submap/voxel_size": float,
         "backend/submap/initial_capacity": int,

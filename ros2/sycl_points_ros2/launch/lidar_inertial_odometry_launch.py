@@ -49,6 +49,11 @@ def generate_launch_description():
     launch_args.extend(
         [
             DeclareLaunchArgument(
+                "log_level",
+                default_value="info",
+                description="frontend node log level",
+            ),
+            DeclareLaunchArgument(
                 "rosbag/play",
                 default_value="false",
                 description="play rosbag or not",
@@ -140,6 +145,11 @@ def generate_launch_description():
                     executable="component_container_mt",  # MultiThreadedExecutor (required for concurrent IMU feed)
                     output="screen",
                     emulate_tty=True,
+                    # Set only the frontend node log level.
+                    ros_arguments=[
+                        "--log-level",
+                        [node_name, ":=", LaunchConfiguration("log_level")],
+                    ],
                     composable_node_descriptions=[
                         ComposableNode(
                             package="tf2_ros",
