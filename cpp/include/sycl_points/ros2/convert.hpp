@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <limits>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 
 #include "sycl_points/points/point_cloud.hpp"
@@ -139,51 +138,65 @@ inline bool fromROS2msg(const sycl_points::sycl_utils::DeviceQueue& queue, const
     // UINT32  : nanoseconds from scan start (Ouster "t", Livox "offset_time").
     // FLOAT32 : seconds from scan start (Velodyne "time"). FLOAT32 lacks precision for
     //           absolute Unix time, so it is always treated as a relative offset.
-    // FLOAT64 : absolute Unix timestamp in seconds when value > 1e8 s (Hesai, Livox
-    //           "timestamp"); otherwise treated as a relative offset in seconds.
+    // FLOAT64 : absolute Unix time in nanoseconds (> 1e17) or seconds (> 1e8);
+    //           smaller values are relative offsets in seconds.
     auto assign_timestamp_offsets = [&]() {
         if (!has_timestamp_field) {
             return;
         }
 
-        const double start_time_ms =
-            static_cast<double>(msg.header.stamp.sec) * 1000.0 + static_cast<double>(msg.header.stamp.nanosec) * 1e-6;
+        const double header_sec = static_cast<double>(msg.header.stamp.sec);
+        const double header_nanosec = static_cast<double>(msg.header.stamp.nanosec);
+        const double start_time_ms = header_sec * 1e3 + header_nanosec * 1e-6;
         cloud->start_time_ms = start_time_ms;
 
         auto* offsets = cloud->timestamp_offsets->data();
         const auto* msg_bytes = reinterpret_cast<const uint8_t*>(msg.data.data());
-        const double max_offset = static_cast<double>(std::numeric_limits<TimestampOffset>::max());
         double max_offset_ms = 0.0;
 
-        for (size_t i = 0; i < point_size; ++i) {
-            const size_t base = point_step * i + timestamp_offset;
-
-            if (timestamp_type == sensor_msgs::msg::PointField::UINT32) {
-                // Ouster "t", Livox "offset_time": nanoseconds from scan start → milliseconds
-                const float offset_ms = static_cast<float>(detail::load_unaligned<uint32_t>(&msg_bytes[base])) * 1e-6f;
-                offsets[i] = offset_ms;
-                max_offset_ms = std::max(max_offset_ms, static_cast<double>(offset_ms));
-                continue;
+        auto convert_offsets = [&](auto timestamp_tag, auto to_offset_ms) {
+            using Timestamp = decltype(timestamp_tag);
+            for (size_t i = 0; i < point_size; ++i) {
+                const auto* value = msg_bytes + point_step * i + timestamp_offset;
+                const double offset_ms = to_offset_ms(detail::load_unaligned<Timestamp>(value));
+                offsets[i] = static_cast<TimestampOffset>(offset_ms);
+                max_offset_ms = std::max(max_offset_ms, offset_ms);
             }
+        };
 
-            double offset_ms = 0.0;
-            if (timestamp_type == sensor_msgs::msg::PointField::FLOAT32) {
-                // FLOAT32 has insufficient precision for absolute Unix timestamps;
-                // always treat as scan-start-relative offset in seconds (e.g. Velodyne).
-                const double raw = static_cast<double>(detail::load_unaligned<float>(&msg_bytes[base]));
+        if (timestamp_type == sensor_msgs::msg::PointField::UINT32) {
+            convert_offsets(uint32_t{}, [](uint32_t raw) { return static_cast<float>(raw) * 1e-6f; });
+        } else if (timestamp_type == sensor_msgs::msg::PointField::FLOAT32) {
+            convert_offsets(float{}, [](float raw) { return std::isfinite(raw) && raw > 0.0f ? raw * 1e3 : 0.0; });
+        } else {
+            // A timestamp field uses one unit throughout a cloud. Skip missing values when inferring it.
+            double sample = 0.0;
+            for (size_t i = 0; i < point_size; ++i) {
+                const auto* value = msg_bytes + point_step * i + timestamp_offset;
+                const double raw = detail::load_unaligned<double>(value);
                 if (std::isfinite(raw) && raw > 0.0) {
-                    offset_ms = raw * 1e3;
-                }
-            } else if (timestamp_type == sensor_msgs::msg::PointField::FLOAT64) {
-                const double raw = detail::load_unaligned<double>(&msg_bytes[base]);
-                if (std::isfinite(raw) && raw >= 0.0) {
-                    // Values larger than 1e8 s (~year 1973) are absolute Unix timestamps.
-                    offset_ms = (raw > 1e8) ? raw * 1e3 - start_time_ms : raw * 1e3;
-                    if (offset_ms < 0.0) offset_ms = 0.0;
+                    sample = raw;
+                    break;
                 }
             }
-            offsets[i] = static_cast<float>(offset_ms);
-            max_offset_ms = std::max(max_offset_ms, offset_ms);
+
+            // Subtract the two parts of the header in the input unit before scaling the offset.
+            double header_whole = 0.0;
+            double header_fraction = 0.0;
+            double to_ms = 1e3;
+            if (sample > 1e17) {
+                header_whole = header_sec * 1e9;
+                header_fraction = header_nanosec;
+                to_ms = 1e-6;
+            } else if (sample > 1e8) {
+                header_whole = header_sec;
+                header_fraction = header_nanosec * 1e-9;
+            }
+            convert_offsets(double{}, [&](double raw) {
+                if (!std::isfinite(raw) || raw <= 0.0) return 0.0;
+                const double offset_ms = ((raw - header_whole) - header_fraction) * to_ms;
+                return std::max(0.0, offset_ms);
+            });
         }
 
         cloud->end_time_ms = cloud->start_time_ms + max_offset_ms;

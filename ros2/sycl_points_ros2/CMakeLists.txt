@@ -97,6 +97,14 @@ rclcpp_components_register_node(
 )
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_point_cloud_timestamps test/test_point_cloud_timestamps.cpp)
+  if(TARGET test_point_cloud_timestamps)
+    ament_target_dependencies(test_point_cloud_timestamps sensor_msgs sycl_points)
+    target_link_libraries(test_point_cloud_timestamps Eigen3::Eigen)
+    apply_sycl_settings(test_point_cloud_timestamps)
+  endif()
+
   find_package(ament_lint_auto REQUIRED)
   ament_lint_auto_find_test_dependencies()
 endif()
