@@ -178,6 +178,9 @@ public:
         target->resize_points(total);
         if (with_cov) {
             target->resize_covs(total);
+        } else {
+            // Drop stale covariances from a previous call on the same output cloud.
+            target->resize_covs(0);
         }
 
         size_t offset = 0U;
@@ -256,7 +259,10 @@ public:
 
 private:
     void validate_params() const {
-        // Voxel sizes are validated by the map and filter constructors.
+        // registration_voxel_size is first used when a submap is finalized, so reject it at construction.
+        if (!(this->params_.registration_voxel_size > 0.0f)) {
+            throw std::invalid_argument("GlobalMappingParams::registration_voxel_size must be positive");
+        }
         if (!(this->params_.submap_restart_load_factor > 0.0f) || this->params_.submap_restart_load_factor >= 1.0f) {
             throw std::invalid_argument("GlobalMappingParams::submap_restart_load_factor must be in (0, 1)");
         }
