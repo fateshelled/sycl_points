@@ -46,7 +46,7 @@ sycl_points::pipeline::GlobalMappingParams MakeTestParams(const std::string& out
     params.voxel_size = 0.2f;
     params.initial_capacity = 30029U;
     params.free_space_updates_enabled = false;
-    params.submap_restart_load_factor = 0.005f;
+    params.submap_restart_load_capacity = 150U;
     params.overlap_frames = 2U;
     params.registration_voxel_size = 0.4f;
     params.output_directory = output_directory;

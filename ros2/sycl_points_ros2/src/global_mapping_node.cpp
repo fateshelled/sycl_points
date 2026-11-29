@@ -88,8 +88,6 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
         static_cast<float>(node->declare_parameter<double>("backend/submap/voxel_size", params.mapping.voxel_size));
     params.mapping.free_space_updates_enabled =
         node->declare_parameter<bool>("backend/submap/free_space_updates", params.mapping.free_space_updates_enabled);
-    params.mapping.submap_restart_load_factor = static_cast<float>(node->declare_parameter<double>(
-        "backend/submap/restart_load_factor", params.mapping.submap_restart_load_factor));
     params.mapping.registration_voxel_size = static_cast<float>(
         node->declare_parameter<double>("backend/registration/voxel_size", params.mapping.registration_voxel_size));
     params.mapping.registration_inlier_ratio_threshold = static_cast<float>(node->declare_parameter<double>(
@@ -103,6 +101,8 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
 
     const int64_t initial_capacity = node->declare_parameter<int64_t>(
         "backend/submap/initial_capacity", static_cast<int64_t>(params.mapping.initial_capacity));
+    const int64_t restart_load_capacity = node->declare_parameter<int64_t>(
+        "backend/submap/restart_load_capacity", static_cast<int64_t>(params.mapping.submap_restart_load_capacity));
     const int64_t overlap_frames = node->declare_parameter<int64_t>(
         "backend/submap/overlap_frames", static_cast<int64_t>(params.mapping.overlap_frames));
     const int64_t covariance_neighbor_num = node->declare_parameter<int64_t>(
@@ -110,6 +110,9 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
 
     if (initial_capacity <= 0) {
         throw std::invalid_argument("backend/submap/initial_capacity must be positive");
+    }
+    if (restart_load_capacity <= 0) {
+        throw std::invalid_argument("backend/submap/restart_load_capacity must be positive");
     }
     if (overlap_frames < 0) {
         throw std::invalid_argument("backend/submap/overlap_frames must not be negative");
@@ -120,6 +123,7 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
 
     // The remaining values are validated by GlobalMapping.
     params.mapping.initial_capacity = static_cast<size_t>(initial_capacity);
+    params.mapping.submap_restart_load_capacity = static_cast<size_t>(restart_load_capacity);
     params.mapping.overlap_frames = static_cast<size_t>(overlap_frames);
     params.mapping.covariance_neighbor_num = static_cast<size_t>(covariance_neighbor_num);
 

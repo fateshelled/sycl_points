@@ -18,7 +18,7 @@ global_mapping:
     backend/submap/voxel_size: 0.1
     backend/submap/initial_capacity: 1920001
     backend/submap/free_space_updates: true
-    backend/submap/restart_load_factor: 0.5
+    backend/submap/restart_load_capacity: 960000
     backend/submap/overlap_frames: 10
 
     backend/covariance/neighbor_num: 10

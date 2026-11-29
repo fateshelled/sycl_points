@@ -40,8 +40,8 @@ struct GlobalMappingParams {
     bool free_space_updates_enabled = true;
     /// @brief Enable frame-age based voxel pruning. Disabled for stored submaps.
     bool voxel_pruning_enabled = false;
-    /// @brief Load factor of the current submap that starts the next one.
-    float submap_restart_load_factor = 0.5f;
+    /// @brief Stored voxel count (occupied and free-space) of the current submap that starts the next one.
+    size_t submap_restart_load_capacity = 960000U;
     /// @brief Number of scans inserted into both the old and the new submap.
     size_t overlap_frames = 10U;
     /// @brief Voxel size used to build the lightweight clouds for adjacent registration.
@@ -307,8 +307,8 @@ private:
         if (!(this->params_.registration_voxel_size > 0.0f)) {
             throw std::invalid_argument("GlobalMappingParams::registration_voxel_size must be positive");
         }
-        if (!(this->params_.submap_restart_load_factor > 0.0f) || this->params_.submap_restart_load_factor >= 1.0f) {
-            throw std::invalid_argument("GlobalMappingParams::submap_restart_load_factor must be in (0, 1)");
+        if (this->params_.submap_restart_load_capacity == 0U) {
+            throw std::invalid_argument("GlobalMappingParams::submap_restart_load_capacity must be positive");
         }
         if (this->params_.covariance_neighbor_num < 4U) {
             throw std::invalid_argument("GlobalMappingParams::covariance_neighbor_num must be at least 4");
@@ -434,7 +434,7 @@ private:
         }
 
         const auto stats = this->active_map_->storage_stats();
-        if (stats.load_factor < this->params_.submap_restart_load_factor) {
+        if (stats.num_voxels < this->params_.submap_restart_load_capacity) {
             return;
         }
 
