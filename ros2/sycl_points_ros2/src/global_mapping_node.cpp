@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <iomanip>
 #include <map>
@@ -23,6 +24,7 @@
 #include <sycl_points_msgs/msg/mapping_scan.hpp>
 #include <vector>
 
+#include "sycl_points/io/point_cloud_writer.hpp"
 #include "sycl_points/pipeline/global_mapping.hpp"
 #include "sycl_points/ros2/convert.hpp"
 #include "sycl_points/utils/sycl_utils.hpp"
@@ -44,6 +46,7 @@ struct Parameters {
     std::string device_type;
 
     bool publish_map = true;
+    bool save_global_map = true;
     double output_voxel_size = 0.1;
     int publish_period_ms = 1000;
     int processing_period_ms = 10;
@@ -65,6 +68,7 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
     params.device_type = node->declare_parameter<std::string>("sycl/device_type", params.device_type);
 
     params.publish_map = node->declare_parameter<bool>("backend/publish_map", params.publish_map);
+    params.save_global_map = node->declare_parameter<bool>("backend/save_global_map", params.save_global_map);
     params.output_voxel_size = node->declare_parameter<double>("backend/output_voxel_size", params.output_voxel_size);
     params.publish_period_ms = node->declare_parameter<int>("backend/publish_period_ms", params.publish_period_ms);
     params.processing_period_ms =
@@ -181,6 +185,10 @@ public:
                     this->parameters_.lidar_frame_id.c_str(), this->parameters_.mapping.voxel_size);
         if (!this->parameters_.mapping.output_directory.empty()) {
             RCLCPP_INFO(this->get_logger(), "Saving submaps to %s", this->parameters_.mapping.output_directory.c_str());
+            if (this->parameters_.save_global_map) {
+                RCLCPP_INFO(this->get_logger(), "Saving the merged global map to %s/global_map.pcd",
+                            this->parameters_.mapping.output_directory.c_str());
+            }
         }
     }
 
@@ -192,6 +200,7 @@ public:
             // The executor completes in-flight callbacks before destruction; this lock only guards the queue.
             std::lock_guard<std::mutex> lock(this->scan_queue_mutex_);
             this->mapping_->flush();
+            this->save_global_map();
             this->log_diagnostics();
             this->log_processing_times();
         } catch (const std::exception& e) {
@@ -318,6 +327,7 @@ private:
         } catch (const std::exception& e) {
             RCLCPP_WARN(this->get_logger(), "Failed to finalize the previous mapping session: %s", e.what());
         }
+        this->save_global_map();
         ++this->session_index_;
         ++this->session_resets_;
         this->map_published_ = false;
@@ -325,6 +335,7 @@ private:
 
         auto params = this->parameters_.mapping;
         params.output_directory = this->session_output_directory();
+        this->parameters_.mapping.output_directory = params.output_directory;
         this->mapping_ = std::make_unique<pipeline::GlobalMapping>(*this->queue_, params);
         RCLCPP_INFO(this->get_logger(), "Started mapping session %zu (output: %s)", this->session_index_,
                     params.output_directory.c_str());
@@ -338,6 +349,35 @@ private:
         path << this->base_output_directory_ << "/session_" << std::setw(3) << std::setfill('0')
              << this->session_index_;
         return path.str();
+    }
+
+    void save_global_map() {
+        if (!this->parameters_.save_global_map || this->parameters_.mapping.output_directory.empty()) {
+            return;
+        }
+
+        // Persistence is best-effort; a shutdown or session switch must continue on a write failure.
+        try {
+            const auto voxel_size = static_cast<float>(this->parameters_.output_voxel_size);
+            if (!this->mapping_->build_map_cloud(*this->map_cloud_, voxel_size)) {
+                return;
+            }
+
+            std::error_code ec;
+            std::filesystem::create_directories(this->parameters_.mapping.output_directory, ec);
+            if (ec) {
+                RCLCPP_ERROR(this->get_logger(), "Failed to create the global map output directory: %s",
+                             this->parameters_.mapping.output_directory.c_str());
+                return;
+            }
+
+            const std::string path = this->parameters_.mapping.output_directory + "/global_map.pcd";
+            PointCloudWriter::writePCD(path, *this->map_cloud_, true);
+            RCLCPP_INFO(this->get_logger(), "Saved global map: %s (%zu points)", path.c_str(),
+                        this->map_cloud_->size());
+        } catch (const std::exception& e) {
+            RCLCPP_ERROR(this->get_logger(), "Failed to save the global map: %s", e.what());
+        }
     }
 
     void log_storage_issues() {
