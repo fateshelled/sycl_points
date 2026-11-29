@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -14,7 +13,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -47,7 +45,8 @@ struct GlobalMappingParams {
     size_t submap_restart_load_capacity = 960000U;
     /// @brief Number of scans inserted into both the old and the new submap.
     size_t overlap_frames = 10U;
-    /// @brief Voxel size used to build the lightweight clouds for adjacent registration.
+    /// @brief Voxel size used to build the lightweight clouds for submap registration.
+    ///        Downsampling is skipped when <= voxel_size (submap clouds are used directly).
     float registration_voxel_size = 0.2f;
     /// @brief Number of neighbors used to estimate per-point covariances.
     size_t covariance_neighbor_num = 10U;
@@ -96,6 +95,8 @@ struct SubmapRecord {
     double first_stamp = 0.0;
     double last_stamp = 0.0;
     size_t num_points = 0U;
+    /// @brief Finalized submap point cloud in the submap local frame. Null until finalized.
+    PointCloudShared::ConstPtr cloud = nullptr;
 };
 
 /// @brief Measurement connecting two submaps.
@@ -236,16 +237,12 @@ public:
         // Count only the submap clouds that are actually placed in the map frame.
         size_t total = 0U;
         bool with_cov = true;
-        for (const auto& entry : this->clouds_) {
-            if (entry.first >= this->submaps_.size()) {
+        for (const auto& record : this->submaps_) {
+            if (!record.finalized || !record.has_T_map || !record.cloud) {
                 continue;
             }
-            const auto& record = this->submaps_[entry.first];
-            if (!record.finalized || !record.has_T_map) {
-                continue;
-            }
-            total += entry.second.size();
-            with_cov = with_cov && entry.second.has_cov();
+            total += record.cloud->size();
+            with_cov = with_cov && record.cloud->has_cov();
         }
         if (total == 0U) {
             result.resize_points(0);
@@ -264,15 +261,11 @@ public:
         }
 
         size_t offset = 0U;
-        for (const auto& entry : this->clouds_) {
-            if (entry.first >= this->submaps_.size()) {
+        for (const auto& record : this->submaps_) {
+            if (!record.finalized || !record.has_T_map || !record.cloud) {
                 continue;
             }
-            const auto& record = this->submaps_[entry.first];
-            if (!record.finalized || !record.has_T_map) {
-                continue;
-            }
-            offset = this->append_transformed(entry.second, record.T_map_S, *target, offset);
+            offset = this->append_transformed(*record.cloud, record.T_map_S, *target, offset);
         }
 
         target->resize_points(offset);
@@ -362,9 +355,9 @@ public:
             return std::nullopt;
         }
 
-        const PointCloudShared* from_cloud = this->find_finalized_cloud(from_id);
-        const PointCloudShared* to_cloud = this->find_finalized_cloud(to_id);
-        if (from_cloud == nullptr || to_cloud == nullptr) {
+        const auto& from_cloud = this->submaps_[from_id].cloud;
+        const auto& to_cloud = this->submaps_[to_id].cloud;
+        if (!from_cloud || !to_cloud) {
             return std::nullopt;
         }
 
@@ -759,15 +752,13 @@ private:
         auto& record = this->submaps_[id];
         record.finalized = true;
 
-        auto& cloud = this->clouds_
-                          .emplace_back(std::piecewise_construct, std::forward_as_tuple(id),
-                                        std::forward_as_tuple(this->queue_))
-                          .second;
-        map->extract_all_points(cloud);
-        record.num_points = cloud.size();
+        auto cloud = std::make_shared<PointCloudShared>(this->queue_);
+        map->extract_all_points(*cloud);
+        record.num_points = cloud->size();
+        record.cloud = cloud;
 
         if (connect && neighbor_id != id && record.has_T_map) {
-            const auto edge = this->estimate_adjacent_edge(id, neighbor_id, cloud, neighbor_map);
+            const auto edge = this->estimate_adjacent_edge(id, neighbor_id, *cloud, neighbor_map);
             this->edges_.push_back(edge);
 
             auto& neighbor = this->submaps_[neighbor_id];
@@ -775,16 +766,7 @@ private:
             neighbor.has_T_map = true;
         }
 
-        this->save_submap(record, cloud);
-    }
-
-    const PointCloudShared* find_finalized_cloud(const size_t submap_id) const {
-        for (const auto& entry : this->clouds_) {
-            if (entry.first == submap_id) {
-                return &entry.second;
-            }
-        }
-        return nullptr;
+        this->save_submap(record, *cloud);
     }
 
     Eigen::Matrix<double, 6, 6> fallback_information() const {
@@ -807,35 +789,39 @@ private:
             return edge;
         }
 
-        // Lightweight clouds keep registration bounded and suppress density differences.
-        this->registration_voxel_grid_.set_voxel_size(this->params_.registration_voxel_size);
-        this->registration_voxel_grid_.downsampling(from_cloud, this->registration_source_cloud_);
-        this->registration_voxel_grid_.downsampling(to_cloud, this->registration_target_cloud_);
-        if (this->registration_source_cloud_.size() < 4U || this->registration_target_cloud_.size() < 4U) {
+        const PointCloudShared* source_cloud = &from_cloud;
+        const PointCloudShared* target_cloud = &to_cloud;
+        if (this->params_.registration_voxel_size > this->params_.voxel_size) {
+            // Lightweight clouds keep registration bounded and suppress density differences.
+            this->registration_voxel_grid_.set_voxel_size(this->params_.registration_voxel_size);
+            this->registration_voxel_grid_.downsampling(from_cloud, this->registration_source_cloud_);
+            this->registration_voxel_grid_.downsampling(to_cloud, this->registration_target_cloud_);
+            source_cloud = &this->registration_source_cloud_;
+            target_cloud = &this->registration_target_cloud_;
+        }
+        if (source_cloud->size() < 4U || target_cloud->size() < 4U) {
             return edge;
         }
         // The registration solver requires covariances on both clouds.
-        if (!this->registration_source_cloud_.has_cov() || !this->registration_target_cloud_.has_cov()) {
+        if (!source_cloud->has_cov() || !target_cloud->has_cov()) {
             return edge;
         }
 
-        auto target_tree = algorithms::knn::KDTree::build(this->queue_, this->registration_target_cloud_);
+        auto target_tree = algorithms::knn::KDTree::build(this->queue_, *target_cloud);
 
         algorithms::registration::RegistrationResult result;
         // align() returns T_target_source, so the initial guess must map from the source frame to the target frame.
         const Eigen::Isometry3f guess = initial_Z_from_to.inverse();
         try {
-            result = this->registration_.align(this->registration_source_cloud_, this->registration_target_cloud_,
-                                               *target_tree, guess.matrix());
+            result = this->registration_.align(*source_cloud, *target_cloud, *target_tree, guess.matrix());
         } catch (const std::exception&) {
             // Keep the chain connected through the initial relative pose.
             return edge;
         }
 
-        edge.inlier_ratio =
-            this->registration_source_cloud_.size() > 0U
-                ? static_cast<float>(result.inlier) / static_cast<float>(this->registration_source_cloud_.size())
-                : 0.0f;
+        edge.inlier_ratio = source_cloud->size() > 0U
+                                ? static_cast<float>(result.inlier) / static_cast<float>(source_cloud->size())
+                                : 0.0f;
         edge.error = result.error;
 
         const Eigen::Isometry3f measured = result.T;  // T_target_source
@@ -865,8 +851,8 @@ private:
             final_lin.error = result.error_raw;
             final_lin.inlier = result.inlier;
             try {
-                final_lin = this->registration_.compute_linearized_result(
-                    this->registration_source_cloud_, this->registration_target_cloud_, *target_tree, measured.matrix());
+                final_lin = this->registration_.compute_linearized_result(*source_cloud, *target_cloud, *target_tree,
+                                                                          measured.matrix());
             } catch (const std::exception&) {
                 // Fall back to the last iteration's linearization from align().
             }
@@ -1144,7 +1130,6 @@ private:
 
     std::vector<SubmapRecord> submaps_;
     std::vector<MappingEdge> edges_;
-    std::deque<std::pair<size_t, PointCloudShared>> clouds_;
     uint64_t graph_revision_ = 0U;
     bool metadata_dirty_ = false;
     algorithms::graph::PoseGraphSolverResult last_optimization_result_;

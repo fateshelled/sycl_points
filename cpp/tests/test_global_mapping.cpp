@@ -446,3 +446,48 @@ TEST(GlobalMappingTest, RejectsInvalidBoxFilterParams) {
         FAIL() << "SYCL exception caught: " << e.what();
     }
 }
+
+TEST(GlobalMappingTest, SkipsRegistrationDownsamplingWhenVoxelSizeMatchesSubmap) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        auto params = MakeTestParams();
+        params.registration_voxel_size = params.voxel_size;
+        sycl_points::pipeline::GlobalMapping mapping(queue, params);
+
+        for (int i = 0; i < 12 && mapping.finalized_submap_count() < 3U; ++i) {
+            auto cloud = MakePointCloud(queue, MakeScene(0.5f * static_cast<float>(i)));
+            Eigen::Isometry3f T_odom_lidar = Eigen::Isometry3f::Identity();
+            T_odom_lidar.translation() = Eigen::Vector3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
+            mapping.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        ASSERT_GE(mapping.finalized_submap_count(), 3U);
+        ASSERT_GE(mapping.edges().size(), 1U);
+
+        const auto& edge = mapping.edges().front();
+        EXPECT_EQ(edge.kind, sycl_points::pipeline::MappingEdge::Kind::GICP);
+        EXPECT_TRUE(edge.verified);
+        EXPECT_TRUE(edge.has_gicp_information);
+        EXPECT_NEAR(edge.Z.translation().x(), 0.5f, 0.1f);
+        EXPECT_TRUE(edge.information.allFinite());
+        EXPECT_TRUE(edge.information.isApprox(edge.information.transpose(), 1e-9));
+        const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> eig(edge.information);
+        EXPECT_GT(eig.eigenvalues().minCoeff(), 0.0);
+
+        const Eigen::Isometry3f T_0_2_true =
+            mapping.submaps()[0].T_map_S.inverse() * mapping.submaps()[2].T_map_S;
+        Eigen::Isometry3f T_0_2_guess = T_0_2_true;
+        T_0_2_guess.translation().x() += 0.3f;
+        const auto loop_edge = mapping.register_and_add_loop_edge(0U, 2U, T_0_2_guess, true);
+        ASSERT_TRUE(loop_edge.has_value());
+        EXPECT_EQ(loop_edge->kind, sycl_points::pipeline::MappingEdge::Kind::LoopGICP);
+        EXPECT_TRUE(loop_edge->verified);
+        EXPECT_TRUE(loop_edge->has_gicp_information);
+        EXPECT_NEAR(loop_edge->Z.translation().x(), T_0_2_true.translation().x(), 0.1f);
+
+        mapping.flush();
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
