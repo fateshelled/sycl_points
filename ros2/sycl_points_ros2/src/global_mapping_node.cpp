@@ -1,0 +1,360 @@
+#include <tf2_ros/transform_broadcaster.h>
+
+#include <Eigen/Geometry>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <deque>
+#include <geometry_msgs/msg/transform_stamped.hpp>
+#include <memory>
+#include <mutex>
+#include <rclcpp/rclcpp.hpp>
+#include <rclcpp_components/register_node_macro.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <std_msgs/msg/header.hpp>
+#include <stdexcept>
+#include <string>
+#include <sycl_points_msgs/msg/mapping_scan.hpp>
+#include <vector>
+
+#include "sycl_points/pipeline/global_mapping.hpp"
+#include "sycl_points/ros2/convert.hpp"
+#include "sycl_points/utils/sycl_utils.hpp"
+
+namespace sycl_points::ros2 {
+namespace {
+
+using MappingScanMsg = sycl_points_msgs::msg::MappingScan;
+using CloudMsg = sensor_msgs::msg::PointCloud2;
+
+struct Parameters {
+    std::string frontend = "lo";
+    std::string topic;
+    std::string lidar_frame_id = "lidar";
+    std::string odom_frame_id = "odom";
+    std::string map_frame_id = "map";
+    std::string device_vendor;
+    std::string device_type;
+
+    bool publish_map = true;
+    double output_voxel_size = 0.1;
+    int publish_period_ms = 1000;
+    int processing_period_ms = 10;
+    int queue_capacity = 50;
+    int max_scans_per_cycle = 10;
+    bool require_deskewed = false;
+
+    pipeline::GlobalMappingParams mapping;
+};
+
+Parameters declare_backend_parameters(rclcpp::Node* node) {
+    Parameters params;
+    params.frontend = node->declare_parameter<std::string>("backend/frontend", params.frontend);
+    params.topic = node->declare_parameter<std::string>("backend/topic", params.topic);
+    params.lidar_frame_id = node->declare_parameter<std::string>("lidar_frame_id", params.lidar_frame_id);
+    params.odom_frame_id = node->declare_parameter<std::string>("odom_frame_id", params.odom_frame_id);
+    params.map_frame_id = node->declare_parameter<std::string>("backend/map_frame_id", params.map_frame_id);
+    params.device_vendor = node->declare_parameter<std::string>("sycl/device_vendor", params.device_vendor);
+    params.device_type = node->declare_parameter<std::string>("sycl/device_type", params.device_type);
+
+    params.publish_map = node->declare_parameter<bool>("backend/publish_map", params.publish_map);
+    params.output_voxel_size = node->declare_parameter<double>("backend/output_voxel_size", params.output_voxel_size);
+    params.publish_period_ms = node->declare_parameter<int>("backend/publish_period_ms", params.publish_period_ms);
+    params.processing_period_ms =
+        node->declare_parameter<int>("backend/processing_period_ms", params.processing_period_ms);
+    params.queue_capacity = node->declare_parameter<int>("backend/queue_capacity", params.queue_capacity);
+    params.max_scans_per_cycle =
+        node->declare_parameter<int>("backend/max_scans_per_cycle", params.max_scans_per_cycle);
+    params.require_deskewed = node->declare_parameter<bool>("backend/require_deskewed", params.require_deskewed);
+
+    params.mapping.voxel_size =
+        static_cast<float>(node->declare_parameter<double>("backend/submap/voxel_size", params.mapping.voxel_size));
+    params.mapping.initial_capacity = static_cast<size_t>(
+        node->declare_parameter<int64_t>("backend/submap/initial_capacity", params.mapping.initial_capacity));
+    params.mapping.free_space_updates_enabled =
+        node->declare_parameter<bool>("backend/submap/free_space_updates", params.mapping.free_space_updates_enabled);
+    params.mapping.submap_restart_load_factor = static_cast<float>(node->declare_parameter<double>(
+        "backend/submap/restart_load_factor", params.mapping.submap_restart_load_factor));
+    params.mapping.overlap_frames = static_cast<size_t>(
+        node->declare_parameter<int64_t>("backend/submap/overlap_frames", params.mapping.overlap_frames));
+    params.mapping.registration_voxel_size = static_cast<float>(
+        node->declare_parameter<double>("backend/registration/voxel_size", params.mapping.registration_voxel_size));
+    params.mapping.covariance_neighbor_num = static_cast<size_t>(
+        node->declare_parameter<int64_t>("backend/covariance/neighbor_num", params.mapping.covariance_neighbor_num));
+    params.mapping.registration_inlier_ratio_threshold = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/inlier_ratio_threshold", params.mapping.registration_inlier_ratio_threshold));
+    params.mapping.registration_max_translation_change = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/max_translation_change", params.mapping.registration_max_translation_change));
+    params.mapping.registration_max_rotation_change_deg = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/max_rotation_change_deg", params.mapping.registration_max_rotation_change_deg));
+    params.mapping.output_directory =
+        node->declare_parameter<std::string>("backend/output_directory", params.mapping.output_directory);
+
+    if (params.topic.empty()) {
+        params.topic = params.frontend == "lio" ? "sycl_lio/mapping_scan" : "sycl_lo/mapping_scan";
+    }
+    if (params.frontend != "lo" && params.frontend != "lio") {
+        throw std::invalid_argument("backend/frontend must be 'lo' or 'lio'");
+    }
+    return params;
+}
+
+Eigen::Isometry3f pose_from_msg(const geometry_msgs::msg::Pose& pose) {
+    Eigen::Quaternionf quaternion(pose.orientation.w, pose.orientation.x, pose.orientation.y, pose.orientation.z);
+    if (!quaternion.coeffs().allFinite() || quaternion.norm() < 1e-6f) {
+        throw std::invalid_argument("invalid quaternion in MappingScan.lidar_pose");
+    }
+    Eigen::Isometry3f transform = Eigen::Isometry3f::Identity();
+    transform.linear() = quaternion.normalized().toRotationMatrix();
+    transform.translation() = Eigen::Vector3f(pose.position.x, pose.position.y, pose.position.z);
+    if (!transform.matrix().allFinite()) {
+        throw std::invalid_argument("invalid translation in MappingScan.lidar_pose");
+    }
+    return transform;
+}
+
+double stamp_seconds(const builtin_interfaces::msg::Time& stamp) {
+    return static_cast<double>(stamp.sec) + static_cast<double>(stamp.nanosec) * 1e-9;
+}
+
+}  // namespace
+
+class GlobalMappingNode : public rclcpp::Node {
+public:
+    explicit GlobalMappingNode(const rclcpp::NodeOptions& options)
+        : Node("global_mapping", options), parameters_(declare_backend_parameters(this)) {
+        const auto device =
+            sycl_utils::device_selector::select_device(this->parameters_.device_vendor, this->parameters_.device_type);
+        this->queue_ = std::make_unique<sycl_utils::DeviceQueue>(device);
+        this->queue_->print_device_info();
+
+        this->msg_buffer_ = std::make_shared<shared_vector<uint8_t>>(*this->queue_->ptr);
+        this->map_cloud_ = std::make_unique<PointCloudShared>(*this->queue_);
+        this->mapping_ = std::make_unique<pipeline::GlobalMapping>(*this->queue_, this->parameters_.mapping);
+
+        this->map_pub_ = this->create_publisher<CloudMsg>(
+            "sycl_map/global_map", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
+        this->tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+
+        this->subscription_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        rclcpp::SubscriptionOptions subscription_options;
+        subscription_options.callback_group = this->subscription_group_;
+        this->subscription_ = this->create_subscription<MappingScanMsg>(
+            this->parameters_.topic, rclcpp::QoS(rclcpp::KeepLast(100)).reliable(),
+            [this](MappingScanMsg::ConstSharedPtr msg) { this->on_mapping_scan(std::move(msg)); },
+            subscription_options);
+
+        this->processing_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        const auto period = std::chrono::milliseconds(std::max(1, this->parameters_.processing_period_ms));
+        this->processing_timer_ =
+            this->create_wall_timer(period, [this] { this->process_queue(); }, this->processing_group_);
+
+        RCLCPP_INFO(this->get_logger(), "Global mapping backend: frontend=%s topic=%s lidar_frame=%s voxel=%.3f",
+                    this->parameters_.frontend.c_str(), this->parameters_.topic.c_str(),
+                    this->parameters_.lidar_frame_id.c_str(), this->parameters_.mapping.voxel_size);
+        if (!this->parameters_.mapping.output_directory.empty()) {
+            RCLCPP_INFO(this->get_logger(), "Saving submaps to %s", this->parameters_.mapping.output_directory.c_str());
+        }
+    }
+
+    ~GlobalMappingNode() override {
+        if (this->processing_timer_) {
+            this->processing_timer_->cancel();
+        }
+        std::lock_guard<std::mutex> lock(this->scan_queue_mutex_);
+        this->mapping_->flush();
+        this->log_diagnostics();
+    }
+
+private:
+    void on_mapping_scan(MappingScanMsg::ConstSharedPtr msg) {
+        ++this->received_;
+
+        const std::string& frame_id = msg->cloud.header.frame_id;
+        if (frame_id != this->parameters_.lidar_frame_id) {
+            ++this->dropped_frame_mismatch_;
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                                 "Dropping MappingScan: cloud frame '%s' does not match lidar_frame_id '%s'",
+                                 frame_id.c_str(), this->parameters_.lidar_frame_id.c_str());
+            return;
+        }
+
+        if (this->parameters_.require_deskewed && !msg->deskewed) {
+            ++this->dropped_deskew_;
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                                 "Dropping MappingScan: deskewed=false while require_deskewed is set");
+            return;
+        }
+
+        const double scan_stamp = stamp_seconds(msg->lidar_pose.header.stamp);
+        if (this->has_last_stamp_ && scan_stamp <= this->last_stamp_) {
+            ++this->dropped_stamp_;
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                                 "Dropping MappingScan: non-monotonic stamp %.9f (last %.9f)", scan_stamp,
+                                 this->last_stamp_);
+            return;
+        }
+
+        if (this->has_last_sequence_) {
+            if (msg->sequence < this->last_sequence_) {
+                // The frontend restarted. Close the current session and start a new one.
+                RCLCPP_WARN(this->get_logger(), "MappingScan sequence went backwards (%lu -> %lu). Restarting session.",
+                            static_cast<unsigned long>(this->last_sequence_),
+                            static_cast<unsigned long>(msg->sequence));
+                this->request_session_reset_ = true;
+            } else if (msg->sequence > this->last_sequence_ + 1U) {
+                this->sequence_gaps_ += msg->sequence - this->last_sequence_ - 1U;
+                RCLCPP_WARN_THROTTLE(
+                    this->get_logger(), *this->get_clock(), 5000, "MappingScan sequence gap: %lu -> %lu",
+                    static_cast<unsigned long>(this->last_sequence_), static_cast<unsigned long>(msg->sequence));
+            }
+        }
+        this->last_sequence_ = msg->sequence;
+        this->has_last_sequence_ = true;
+        this->last_stamp_ = scan_stamp;
+        this->has_last_stamp_ = true;
+
+        std::lock_guard<std::mutex> lock(this->scan_queue_mutex_);
+        if (this->parameters_.queue_capacity > 0 &&
+            this->scan_queue_.size() >= static_cast<size_t>(this->parameters_.queue_capacity)) {
+            this->scan_queue_.pop_front();
+            ++this->dropped_queue_;
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                                 "MappingScan queue is full. Dropping the oldest scan (total dropped: %lu)",
+                                 static_cast<unsigned long>(this->dropped_queue_));
+        }
+        this->scan_queue_.push_back(std::move(msg));
+    }
+
+    void process_queue() {
+        std::lock_guard<std::mutex> lock(this->scan_queue_mutex_);
+
+        if (this->request_session_reset_) {
+            this->request_session_reset_ = false;
+            this->mapping_->flush();
+            this->mapping_ = std::make_unique<pipeline::GlobalMapping>(*this->queue_, this->parameters_.mapping);
+            ++this->session_resets_;
+        }
+
+        const size_t batch_size = this->parameters_.max_scans_per_cycle > 0
+                                      ? static_cast<size_t>(this->parameters_.max_scans_per_cycle)
+                                      : this->scan_queue_.size();
+
+        size_t processed = 0U;
+        while (!this->scan_queue_.empty() && processed < batch_size) {
+            const auto msg = std::move(this->scan_queue_.front());
+            this->scan_queue_.pop_front();
+            this->process_scan(*msg);
+            ++processed;
+        }
+
+        this->publish_map_if_due();
+    }
+
+    void process_scan(const MappingScanMsg& msg) {
+        try {
+            auto cloud = fromROS2msg(*this->queue_, msg.cloud, this->msg_buffer_);
+            if (!cloud || cloud->size() == 0U) {
+                ++this->dropped_empty_cloud_;
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                                     "Dropping MappingScan: point cloud conversion returned no points");
+                return;
+            }
+            const Eigen::Isometry3f T_odom_lidar = pose_from_msg(msg.lidar_pose.pose);
+            const double scan_stamp = stamp_seconds(msg.lidar_pose.header.stamp);
+            this->mapping_->add_scan(*cloud, T_odom_lidar, msg.sequence, scan_stamp);
+            ++this->processed_;
+        } catch (const std::exception& e) {
+            ++this->dropped_invalid_pose_;
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000, "Dropping MappingScan: %s", e.what());
+        }
+    }
+
+    void publish_map_if_due() {
+        if (!this->parameters_.publish_map) {
+            return;
+        }
+
+        const auto now = this->now();
+        if (this->last_publish_time_.nanoseconds() > 0) {
+            const auto elapsed = now - this->last_publish_time_;
+            if (elapsed <
+                rclcpp::Duration::from_seconds(static_cast<double>(this->parameters_.publish_period_ms) * 1e-3)) {
+                return;
+            }
+        }
+
+        if (!this->mapping_->build_map_cloud(*this->map_cloud_,
+                                             static_cast<float>(this->parameters_.output_voxel_size))) {
+            return;
+        }
+
+        std_msgs::msg::Header header;
+        header.frame_id = this->parameters_.map_frame_id;
+        header.stamp = now;
+        this->map_pub_->publish(*toROS2msg(*this->map_cloud_, header));
+        this->last_publish_time_ = now;
+
+        geometry_msgs::msg::TransformStamped transform;
+        transform.header.stamp = now;
+        transform.header.frame_id = this->parameters_.map_frame_id;
+        transform.child_frame_id = this->parameters_.odom_frame_id;
+        transform.transform.rotation.w = 1.0;
+        // The initial version does not correct the odometry; loop closing will replace this value.
+        this->tf_broadcaster_->sendTransform(transform);
+    }
+
+    void log_diagnostics() const {
+        const auto& stats = this->mapping_->submaps();
+        RCLCPP_INFO(
+            this->get_logger(),
+            "Global mapping stopped: received=%lu processed=%lu submaps=%zu edges=%zu gaps=%lu "
+            "dropped[queue=%lu frame=%lu stamp=%lu deskew=%lu pose=%lu empty=%lu] resets=%lu",
+            static_cast<unsigned long>(this->received_), static_cast<unsigned long>(this->processed_), stats.size(),
+            this->mapping_->edges().size(), static_cast<unsigned long>(this->sequence_gaps_),
+            static_cast<unsigned long>(this->dropped_queue_), static_cast<unsigned long>(this->dropped_frame_mismatch_),
+            static_cast<unsigned long>(this->dropped_stamp_), static_cast<unsigned long>(this->dropped_deskew_),
+            static_cast<unsigned long>(this->dropped_invalid_pose_),
+            static_cast<unsigned long>(this->dropped_empty_cloud_), static_cast<unsigned long>(this->session_resets_));
+    }
+
+    Parameters parameters_;
+    std::unique_ptr<sycl_utils::DeviceQueue> queue_;
+    std::shared_ptr<shared_vector<uint8_t>> msg_buffer_;
+    std::unique_ptr<PointCloudShared> map_cloud_;
+    std::unique_ptr<pipeline::GlobalMapping> mapping_;
+
+    rclcpp::Subscription<MappingScanMsg>::SharedPtr subscription_;
+    rclcpp::Publisher<CloudMsg>::SharedPtr map_pub_;
+    std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+    rclcpp::CallbackGroup::SharedPtr subscription_group_;
+    rclcpp::CallbackGroup::SharedPtr processing_group_;
+    rclcpp::TimerBase::SharedPtr processing_timer_;
+
+    std::mutex scan_queue_mutex_;
+    std::deque<MappingScanMsg::ConstSharedPtr> scan_queue_;
+
+    uint64_t received_ = 0U;
+    uint64_t processed_ = 0U;
+    uint64_t dropped_queue_ = 0U;
+    uint64_t dropped_frame_mismatch_ = 0U;
+    uint64_t dropped_stamp_ = 0U;
+    uint64_t dropped_deskew_ = 0U;
+    uint64_t dropped_invalid_pose_ = 0U;
+    uint64_t dropped_empty_cloud_ = 0U;
+    uint64_t sequence_gaps_ = 0U;
+    uint64_t session_resets_ = 0U;
+
+    uint64_t last_sequence_ = 0U;
+    bool has_last_sequence_ = false;
+    double last_stamp_ = 0.0;
+    bool has_last_stamp_ = false;
+    std::atomic<bool> request_session_reset_{false};
+    rclcpp::Time last_publish_time_{0, 0, RCL_ROS_TIME};
+};
+
+}  // namespace sycl_points::ros2
+
+RCLCPP_COMPONENTS_REGISTER_NODE(sycl_points::ros2::GlobalMappingNode)

@@ -77,6 +77,41 @@ def generate_launch_description():
                     "visualization only."
                 ),
             ),
+            DeclareLaunchArgument(
+                "backend/enable",
+                default_value="false",
+                description="Start the global mapping backend component",
+            ),
+            DeclareLaunchArgument(
+                "backend/frontend",
+                default_value="lo",
+                description="Frontend producing MappingScan (lo or lio)",
+            ),
+            DeclareLaunchArgument(
+                "backend/topic",
+                default_value="",
+                description="MappingScan topic. Empty uses the frontend default.",
+            ),
+            DeclareLaunchArgument(
+                "backend/output_directory",
+                default_value="",
+                description="Directory for saved submaps. Empty disables saving.",
+            ),
+            DeclareLaunchArgument("backend/publish_map", default_value="true"),
+            DeclareLaunchArgument("backend/require_deskewed", default_value="false"),
+            DeclareLaunchArgument(
+                "mapping/output/qos_depth",
+                default_value="1",
+                description="QoS depth of the frontend MappingScan publisher",
+            ),
+            DeclareLaunchArgument("backend/submap/voxel_size", default_value="0.1"),
+            DeclareLaunchArgument(
+                "backend/submap/initial_capacity", default_value="1920001"
+            ),
+            DeclareLaunchArgument(
+                "backend/submap/restart_load_factor", default_value="0.5"
+            ),
+            DeclareLaunchArgument("backend/submap/overlap_frames", default_value="10"),
         ]
     )
     use_sim_time = LaunchConfiguration("use_sim_time")
@@ -184,7 +219,89 @@ def generate_launch_description():
                             name=package_name,
                             parameters=[
                                 node_args,
-                                {"use_sim_time": use_sim_time},
+                                {
+                                    "use_sim_time": use_sim_time,
+                                    "mapping/output/qos_depth": ParameterValue(
+                                        LaunchConfiguration(
+                                            "mapping/output/qos_depth"
+                                        ),
+                                        value_type=int,
+                                    ),
+                                },
+                            ],
+                            extra_arguments=[{"use_intra_process_comms": True}],
+                        ),
+                        ComposableNode(
+                            package=package_name,
+                            plugin="sycl_points::ros2::GlobalMappingNode",
+                            name="global_mapping",
+                            condition=IfCondition(
+                                LaunchConfiguration("backend/enable")
+                            ),
+                            parameters=[
+                                {
+                                    "backend/frontend": ParameterValue(
+                                        LaunchConfiguration("backend/frontend"),
+                                        value_type=str,
+                                    ),
+                                    "backend/topic": ParameterValue(
+                                        LaunchConfiguration("backend/topic"),
+                                        value_type=str,
+                                    ),
+                                    "backend/output_directory": ParameterValue(
+                                        LaunchConfiguration(
+                                            "backend/output_directory"
+                                        ),
+                                        value_type=str,
+                                    ),
+                                    "backend/publish_map": ParameterValue(
+                                        LaunchConfiguration("backend/publish_map"),
+                                        value_type=bool,
+                                    ),
+                                    "backend/require_deskewed": ParameterValue(
+                                        LaunchConfiguration(
+                                            "backend/require_deskewed"
+                                        ),
+                                        value_type=bool,
+                                    ),
+                                    "backend/submap/voxel_size": ParameterValue(
+                                        LaunchConfiguration(
+                                            "backend/submap/voxel_size"
+                                        ),
+                                        value_type=float,
+                                    ),
+                                    "backend/submap/initial_capacity": ParameterValue(
+                                        LaunchConfiguration(
+                                            "backend/submap/initial_capacity"
+                                        ),
+                                        value_type=int,
+                                    ),
+                                    "backend/submap/restart_load_factor": ParameterValue(
+                                        LaunchConfiguration(
+                                            "backend/submap/restart_load_factor"
+                                        ),
+                                        value_type=float,
+                                    ),
+                                    "backend/submap/overlap_frames": ParameterValue(
+                                        LaunchConfiguration(
+                                            "backend/submap/overlap_frames"
+                                        ),
+                                        value_type=int,
+                                    ),
+                                    "lidar_frame_id": LaunchConfiguration(
+                                        "lidar_frame_id"
+                                    ),
+                                    "odom_frame_id": LaunchConfiguration(
+                                        "odom_frame_id"
+                                    ),
+                                    "sycl/device_vendor": LaunchConfiguration(
+                                        "sycl/device_vendor"
+                                    ),
+                                    "sycl/device_type": LaunchConfiguration(
+                                        "sycl/device_type"
+                                    ),
+                                    "use_sim_time": use_sim_time,
+                                }
                             ],
                             extra_arguments=[{"use_intra_process_comms": True}],
                         ),
