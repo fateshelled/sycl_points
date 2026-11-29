@@ -286,7 +286,9 @@ private:
             this->process_scan(*item.msg);
         }
         this->log_storage_issues();
-        this->publish_map_if_due();
+        const auto now = this->now();
+        this->publish_map_to_odom(now);
+        this->publish_map_if_due(now);
     }
 
     void start_new_session() {
@@ -350,12 +352,11 @@ private:
         }
     }
 
-    void publish_map_if_due() {
+    void publish_map_if_due(const rclcpp::Time& now) {
         if (!this->parameters_.publish_map) {
             return;
         }
 
-        const auto now = this->now();
         if (this->last_publish_time_.nanoseconds() > 0) {
             const auto elapsed = now - this->last_publish_time_;
             if (elapsed <
@@ -377,13 +378,26 @@ private:
             this->last_published_submap_count_ = finalized_submaps;
         }
         this->last_publish_time_ = now;
+    }
 
+    void publish_map_to_odom(const rclcpp::Time& now) {
+        const auto T_map_odom = this->mapping_->map_to_odom();
+        if (!T_map_odom) {
+            return;
+        }
+        const Eigen::Vector3f translation = T_map_odom->translation();
+        const Eigen::Quaternionf rotation = Eigen::Quaternionf(T_map_odom->linear()).normalized();
         geometry_msgs::msg::TransformStamped transform;
         transform.header.stamp = now;
         transform.header.frame_id = this->parameters_.map_frame_id;
         transform.child_frame_id = this->parameters_.odom_frame_id;
-        transform.transform.rotation.w = 1.0;
-        // The initial version does not correct the odometry; loop closing will replace this value.
+        transform.transform.translation.x = translation.x();
+        transform.transform.translation.y = translation.y();
+        transform.transform.translation.z = translation.z();
+        transform.transform.rotation.x = rotation.x();
+        transform.transform.rotation.y = rotation.y();
+        transform.transform.rotation.z = rotation.z();
+        transform.transform.rotation.w = rotation.w();
         this->tf_broadcaster_->sendTransform(transform);
     }
 

@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iomanip>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -213,6 +214,17 @@ public:
     }
 
     const std::vector<SubmapRecord>& submaps() const { return this->submaps_; }
+
+    std::optional<Eigen::Isometry3f> map_to_odom() const {
+        if (this->active_map_ == nullptr) {
+            return std::nullopt;
+        }
+        const auto& active = this->submaps_[this->active_id_];
+        if (!active.has_T_map) {
+            return std::nullopt;
+        }
+        return active.T_map_S * active.T_odom_S.inverse();
+    }
     const std::vector<MappingEdge>& edges() const { return this->edges_; }
     const GlobalMappingParams& params() const { return this->params_; }
 
@@ -349,7 +361,7 @@ private:
         SubmapRecord record;
         record.id = 0U;
         record.T_odom_S = T_odom_lidar;
-        record.T_map_S = Eigen::Isometry3f::Identity();
+        record.T_map_S = T_odom_lidar;
         record.has_T_map = true;
         record.first_sequence = sequence;
         record.last_sequence = sequence;
@@ -451,11 +463,6 @@ private:
         map->extract_all_points(cloud);
         record.num_points = cloud.size();
         this->clouds_.emplace_back(id, cloud);
-
-        if (id == 0U) {
-            record.T_map_S = Eigen::Isometry3f::Identity();
-            record.has_T_map = true;
-        }
 
         if (connect && neighbor_id != id && record.has_T_map) {
             const auto edge = this->estimate_adjacent_edge(id, neighbor_id, cloud, neighbor_map);

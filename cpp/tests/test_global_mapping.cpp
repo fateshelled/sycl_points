@@ -61,21 +61,34 @@ TEST(GlobalMappingTest, SplitsSubmapsAndConnectsAdjacentEdges) {
         sycl_points::sycl_utils::DeviceQueue queue(device);
 
         sycl_points::pipeline::GlobalMapping mapping(queue, MakeTestParams());
+        EXPECT_FALSE(mapping.map_to_odom().has_value());
+
+        Eigen::Isometry3f T_odom_S0 = Eigen::Isometry3f::Identity();
+        T_odom_S0.linear() = Eigen::AngleAxisf(0.4f, Eigen::Vector3f::UnitZ()).toRotationMatrix();
+        T_odom_S0.translation() = Eigen::Vector3f(10.0f, -2.0f, 3.0f);
 
         for (int i = 0; i < 6; ++i) {
             auto cloud = MakePointCloud(queue, MakeScene(0.5f * static_cast<float>(i)));
-            Eigen::Isometry3f T_odom_lidar = Eigen::Isometry3f::Identity();
-            T_odom_lidar.translation() = Eigen::Vector3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
+            const Eigen::Isometry3f T_odom_lidar =
+                T_odom_S0 * Eigen::Translation3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
             mapping.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+            const auto correction = mapping.map_to_odom();
+            ASSERT_TRUE(correction.has_value());
+            if (i == 0) {
+                EXPECT_TRUE(correction->matrix().isApprox(Eigen::Matrix4f::Identity(), 1e-5f));
+            }
+            const auto& active = mapping.submaps().back();
+            EXPECT_TRUE((*correction * active.T_odom_S).matrix().isApprox(active.T_map_S.matrix(), 1e-5f));
         }
         mapping.flush();
+        EXPECT_FALSE(mapping.map_to_odom().has_value());
 
         ASSERT_GE(mapping.submaps().size(), 2U);
         EXPECT_TRUE(mapping.submaps()[0].finalized);
         EXPECT_TRUE(mapping.submaps()[0].has_T_map);
         EXPECT_GT(mapping.submaps()[0].num_points, 0U);
         EXPECT_GE(mapping.finalized_submap_count(), 2U);
-        EXPECT_TRUE(mapping.submaps()[0].T_map_S.matrix().isApprox(Eigen::Matrix4f::Identity(), 1e-5f));
+        EXPECT_TRUE(mapping.submaps()[0].T_map_S.matrix().isApprox(T_odom_S0.matrix(), 1e-5f));
 
         ASSERT_GE(mapping.edges().size(), 1U);
         const auto& edge = mapping.edges().front();
@@ -87,12 +100,15 @@ TEST(GlobalMappingTest, SplitsSubmapsAndConnectsAdjacentEdges) {
         EXPECT_TRUE(edge.Z.matrix().allFinite());
         // Submap 1 starts at scan 1 (0.5 m ahead), so the chain must place it at +0.5 m.
         EXPECT_NEAR(edge.Z.translation().x(), 0.5f, 0.1f);
-        EXPECT_NEAR(mapping.submaps()[1].T_map_S.translation().x(), 0.5f, 0.1f);
+        EXPECT_TRUE(mapping.submaps()[1].T_map_S.matrix().isApprox((T_odom_S0 * edge.Z).matrix(), 1e-5f));
 
         sycl_points::PointCloudShared map_cloud(queue);
         EXPECT_TRUE(mapping.build_map_cloud(map_cloud, 0.2f));
         EXPECT_GT(map_cloud.size(), 0U);
         EXPECT_TRUE(map_cloud.has_cov());
+        for (const auto& point : *map_cloud.points) {
+            EXPECT_GT(point.z(), 2.0f);
+        }
     } catch (const sycl::exception& e) {
         FAIL() << "SYCL exception caught: " << e.what();
     }
