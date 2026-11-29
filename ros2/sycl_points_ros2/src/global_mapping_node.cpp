@@ -242,6 +242,14 @@ public:
         this->processing_timer_ =
             this->create_wall_timer(period, [this] { this->process_queue(); }, this->processing_group_);
 
+        if (this->parameters_.publish_map) {
+            this->map_publish_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+            const auto publish_period =
+                std::chrono::milliseconds(std::max(1, this->parameters_.publish_period_ms));
+            this->map_publish_timer_ =
+                this->create_wall_timer(publish_period, [this] { this->publish_map(); }, this->map_publish_group_);
+        }
+
         RCLCPP_INFO(this->get_logger(),
                     "Global mapping backend: frontend=%s topic=%s lidar_frame=%s voxel=%.3f "
                     "box_filter=%s[%.2f, %.2f] device=%s (%s/%s)",
@@ -265,9 +273,13 @@ public:
         if (this->processing_timer_) {
             this->processing_timer_->cancel();
         }
+        if (this->map_publish_timer_) {
+            this->map_publish_timer_->cancel();
+        }
         try {
-            // The executor completes in-flight callbacks before destruction; this lock only guards the queue.
-            std::lock_guard<std::mutex> lock(this->scan_queue_mutex_);
+            // The executor completes in-flight callbacks before destruction; these locks preserve lock order.
+            std::lock_guard<std::mutex> mapping_lock(this->mapping_mutex_);
+            std::lock_guard<std::mutex> queue_lock(this->scan_queue_mutex_);
             this->mapping_->flush();
             this->log_optimization_warning();
             this->save_global_map();
@@ -359,30 +371,32 @@ private:
             }
         }
 
-        // Mapping and publishing run without the queue lock so subscriptions are never blocked.
+        // Mapping and TF publishing run without the queue lock so subscriptions are never blocked.
         std::vector<ProcessedScan> frames;
         frames.reserve(batch.size());
-        for (const auto& item : batch) {
-            if (item.epoch != this->mapping_epoch_) {
-                // Scans queued before the frontend restart must not enter the new session.
-                this->mapping_epoch_ = item.epoch;
-                this->start_new_session();
-            }
-            auto frame = this->process_scan(*item.msg);
-            if (frame.processed) {
-                frames.push_back(std::move(frame));
-            }
-        }
-        const auto now = this->now();
-
         double dt_publish = 0.0;
-        time_utils::measure_execution(
-            [&]() {
-                this->log_storage_issues();
-                this->publish_map_to_odom(now);
-                this->publish_map_if_due(now);
-            },
-            dt_publish);
+        {
+            std::lock_guard<std::mutex> lock(this->mapping_mutex_);
+            for (const auto& item : batch) {
+                if (item.epoch != this->mapping_epoch_) {
+                    // Scans queued before the frontend restart must not enter the new session.
+                    this->mapping_epoch_ = item.epoch;
+                    this->start_new_session();
+                }
+                auto frame = this->process_scan(*item.msg);
+                if (frame.processed) {
+                    frames.push_back(std::move(frame));
+                }
+            }
+
+            const auto now = this->now();
+            time_utils::measure_execution(
+                [&]() {
+                    this->log_storage_issues();
+                    this->publish_map_to_odom(now);
+                },
+                dt_publish);
+        }
 
         for (size_t i = 0; i < frames.size(); ++i) {
             // Publishing runs once per cycle, so attribute its cost to the last processed scan.
@@ -401,9 +415,6 @@ private:
         this->save_global_map();
         ++this->session_index_;
         ++this->session_resets_;
-        this->map_published_ = false;
-        this->last_published_submap_count_ = 0U;
-        this->last_published_graph_revision_ = 0U;
 
         auto params = this->parameters_.mapping;
         params.output_directory = this->session_output_directory();
@@ -430,8 +441,9 @@ private:
 
         // Persistence is best-effort; a shutdown or session switch must continue on a write failure.
         try {
+            PointCloudShared save_cloud(*this->queue_);
             const auto voxel_size = static_cast<float>(this->parameters_.output_voxel_size);
-            if (!this->mapping_->build_map_cloud(*this->map_cloud_, voxel_size)) {
+            if (!this->mapping_->build_map_cloud(save_cloud, voxel_size)) {
                 return;
             }
 
@@ -444,9 +456,8 @@ private:
             }
 
             const std::string path = this->parameters_.mapping.output_directory + "/global_map.pcd";
-            PointCloudWriter::writePCD(path, *this->map_cloud_, true);
-            RCLCPP_INFO(this->get_logger(), "Saved global map: %s (%zu points)", path.c_str(),
-                        this->map_cloud_->size());
+            PointCloudWriter::writePCD(path, save_cloud, true);
+            RCLCPP_INFO(this->get_logger(), "Saved global map: %s (%zu points)", path.c_str(), save_cloud.size());
         } catch (const std::exception& e) {
             RCLCPP_ERROR(this->get_logger(), "Failed to save the global map: %s", e.what());
         }
@@ -514,35 +525,58 @@ private:
         return frame;
     }
 
-    void publish_map_if_due(const rclcpp::Time& now) {
-        if (!this->parameters_.publish_map) {
+    bool has_map_subscribers() const {
+        return this->map_pub_ && (this->map_pub_->get_subscription_count() > 0U ||
+                                  this->map_pub_->get_intra_process_subscription_count() > 0U);
+    }
+
+    void publish_map() {
+        if (!this->parameters_.publish_map || !this->has_map_subscribers()) {
             return;
         }
 
-        if (this->last_publish_time_.nanoseconds() > 0) {
-            const auto elapsed = now - this->last_publish_time_;
-            if (elapsed <
-                rclcpp::Duration::from_seconds(static_cast<double>(this->parameters_.publish_period_ms) * 1e-3)) {
+        size_t session_index = 0U;
+        size_t finalized_submaps = 0U;
+        uint64_t graph_revision = 0U;
+        bool built = false;
+        {
+            std::lock_guard<std::mutex> lock(this->mapping_mutex_);
+            session_index = this->session_index_;
+            finalized_submaps = this->mapping_->finalized_submap_count();
+            graph_revision = this->mapping_->graph_revision();
+
+            // Rebuild the assembled cloud when a new session/submap is finalized or the pose graph updates.
+            const bool up_to_date = this->map_published_ && session_index == this->last_published_session_index_ &&
+                                    finalized_submaps == this->last_published_submap_count_ &&
+                                    graph_revision == this->last_published_graph_revision_;
+            if (up_to_date || finalized_submaps == 0U) {
                 return;
             }
+
+            built = this->mapping_->build_map_cloud(*this->map_cloud_,
+                                                    static_cast<float>(this->parameters_.output_voxel_size));
         }
 
-        // Rebuild the assembled cloud when a new submap is finalized or the pose graph updates.
-        const size_t finalized_submaps = this->mapping_->finalized_submap_count();
-        const uint64_t graph_revision = this->mapping_->graph_revision();
-        if ((!this->map_published_ || finalized_submaps != this->last_published_submap_count_ ||
-             graph_revision != this->last_published_graph_revision_) &&
-            this->mapping_->build_map_cloud(*this->map_cloud_,
-                                            static_cast<float>(this->parameters_.output_voxel_size))) {
-            std_msgs::msg::Header header;
-            header.frame_id = this->parameters_.map_frame_id;
-            header.stamp = now;
-            this->map_pub_->publish(*toROS2msg(*this->map_cloud_, header));
-            this->map_published_ = true;
-            this->last_published_submap_count_ = finalized_submaps;
-            this->last_published_graph_revision_ = graph_revision;
+        if (!built || !this->has_map_subscribers()) {
+            return;
         }
-        this->last_publish_time_ = now;
+
+        std_msgs::msg::Header header;
+        header.frame_id = this->parameters_.map_frame_id;
+        auto msg = toROS2msg(*this->map_cloud_, header);
+
+        // Keep the session check and publishing atomic with respect to a session change.
+        std::lock_guard<std::mutex> lock(this->mapping_mutex_);
+        if (session_index != this->session_index_ || !this->has_map_subscribers()) {
+            return;
+        }
+        msg->header.stamp = this->now();
+        this->map_pub_->publish(*msg);
+
+        this->map_published_ = true;
+        this->last_published_session_index_ = session_index;
+        this->last_published_submap_count_ = finalized_submaps;
+        this->last_published_graph_revision_ = graph_revision;
     }
 
     void publish_map_to_odom(const rclcpp::Time& now) {
@@ -681,9 +715,12 @@ private:
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
     rclcpp::CallbackGroup::SharedPtr subscription_group_;
     rclcpp::CallbackGroup::SharedPtr processing_group_;
+    rclcpp::CallbackGroup::SharedPtr map_publish_group_;
     rclcpp::TimerBase::SharedPtr processing_timer_;
+    rclcpp::TimerBase::SharedPtr map_publish_timer_;
 
     std::mutex scan_queue_mutex_;
+    std::mutex mapping_mutex_;
     std::deque<QueuedScan> scan_queue_;
 
     std::map<std::string, std::vector<double>> processing_times_;
@@ -706,8 +743,8 @@ private:
     bool has_last_sequence_ = false;
     double last_stamp_ = 0.0;
     bool has_last_stamp_ = false;
-    rclcpp::Time last_publish_time_{0, 0, RCL_ROS_TIME};
     bool map_published_ = false;
+    size_t last_published_session_index_ = 0U;
     size_t last_published_submap_count_ = 0U;
     uint64_t last_published_graph_revision_ = 0U;
 };
