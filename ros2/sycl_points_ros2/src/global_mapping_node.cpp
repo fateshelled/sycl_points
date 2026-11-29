@@ -186,6 +186,7 @@ public:
             this->processing_timer_->cancel();
         }
         try {
+            // The executor completes in-flight callbacks before destruction; this lock only guards the queue.
             std::lock_guard<std::mutex> lock(this->scan_queue_mutex_);
             this->mapping_->flush();
             this->log_diagnostics();
@@ -215,10 +216,10 @@ private:
         }
 
         if (this->has_last_sequence_ && msg->sequence < this->last_sequence_) {
-            // The frontend restarted. Close the current session and start a new one.
+            // The frontend restarted. Extra scans before this point keep the previous epoch.
             RCLCPP_WARN(this->get_logger(), "MappingScan sequence went backwards (%lu -> %lu). Restarting session.",
                         static_cast<unsigned long>(this->last_sequence_), static_cast<unsigned long>(msg->sequence));
-            this->request_session_reset_ = true;
+            ++this->scan_epoch_;
             // Drop the previous session baselines so the restarted stream is accepted.
             this->has_last_stamp_ = false;
             this->has_last_sequence_ = false;
@@ -253,16 +254,18 @@ private:
                                  "MappingScan queue is full. Dropping the oldest scan (total dropped: %lu)",
                                  static_cast<unsigned long>(this->dropped_queue_));
         }
-        this->scan_queue_.push_back(std::move(msg));
+        this->scan_queue_.push_back({std::move(msg), this->scan_epoch_.load()});
     }
 
+    struct QueuedScan {
+        MappingScanMsg::ConstSharedPtr msg;
+        uint64_t epoch = 0U;
+    };
+
     void process_queue() {
-        std::vector<MappingScanMsg::ConstSharedPtr> batch;
-        bool reset = false;
+        std::vector<QueuedScan> batch;
         {
             std::lock_guard<std::mutex> lock(this->scan_queue_mutex_);
-            reset = this->request_session_reset_.exchange(false);
-
             const size_t batch_size = this->parameters_.max_scans_per_cycle > 0
                                           ? static_cast<size_t>(this->parameters_.max_scans_per_cycle)
                                           : this->scan_queue_.size();
@@ -274,11 +277,13 @@ private:
         }
 
         // Mapping and publishing run without the queue lock so subscriptions are never blocked.
-        if (reset) {
-            this->start_new_session();
-        }
-        for (const auto& msg : batch) {
-            this->process_scan(*msg);
+        for (const auto& item : batch) {
+            if (item.epoch != this->mapping_epoch_) {
+                // Scans queued before the frontend restart must not enter the new session.
+                this->mapping_epoch_ = item.epoch;
+                this->start_new_session();
+            }
+            this->process_scan(*item.msg);
         }
         this->log_storage_issues();
         this->publish_map_if_due();
@@ -287,15 +292,13 @@ private:
     void start_new_session() {
         try {
             this->mapping_->flush();
-        } catch (const std::exception&) {
-            // A failed flush must not prevent the new session from starting.
+        } catch (const std::exception& e) {
+            RCLCPP_WARN(this->get_logger(), "Failed to finalize the previous mapping session: %s", e.what());
         }
         ++this->session_index_;
         ++this->session_resets_;
         this->map_published_ = false;
         this->last_published_submap_count_ = 0U;
-        this->last_logged_insertion_failures_ = 0U;
-        this->last_logged_rehash_failures_ = 0U;
 
         auto params = this->parameters_.mapping;
         params.output_directory = this->session_output_directory();
@@ -316,16 +319,15 @@ private:
 
     void log_storage_issues() {
         const auto snapshot = this->mapping_->storage_snapshot();
-        if (snapshot.insertion_failures > this->last_logged_insertion_failures_) {
-            RCLCPP_ERROR(this->get_logger(),
-                         "Global mapping dropped %lu voxels (insertion failures) in the current session",
-                         static_cast<unsigned long>(snapshot.insertion_failures));
-            this->last_logged_insertion_failures_ = snapshot.insertion_failures;
+        if (snapshot.insertion_failures > 0U) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 10000,
+                                 "Global mapping dropped %lu voxels (insertion failures) in the current session",
+                                 static_cast<unsigned long>(snapshot.insertion_failures));
         }
-        if (snapshot.rehash_failures > this->last_logged_rehash_failures_) {
-            RCLCPP_ERROR(this->get_logger(), "Global mapping aborted %lu rehashes in the current session",
-                         static_cast<unsigned long>(snapshot.rehash_failures));
-            this->last_logged_rehash_failures_ = snapshot.rehash_failures;
+        if (snapshot.rehash_failures > 0U) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 10000,
+                                 "Global mapping aborted %lu rehashes in the current session",
+                                 static_cast<unsigned long>(snapshot.rehash_failures));
         }
     }
 
@@ -420,7 +422,7 @@ private:
     rclcpp::TimerBase::SharedPtr processing_timer_;
 
     std::mutex scan_queue_mutex_;
-    std::deque<MappingScanMsg::ConstSharedPtr> scan_queue_;
+    std::deque<QueuedScan> scan_queue_;
 
     uint64_t received_ = 0U;
     uint64_t processed_ = 0U;
@@ -432,14 +434,14 @@ private:
     uint64_t dropped_empty_cloud_ = 0U;
     uint64_t sequence_gaps_ = 0U;
     uint64_t session_resets_ = 0U;
-    uint64_t last_logged_insertion_failures_ = 0U;
-    uint64_t last_logged_rehash_failures_ = 0U;
+
+    std::atomic<uint64_t> scan_epoch_{0U};
+    uint64_t mapping_epoch_ = 0U;
 
     uint64_t last_sequence_ = 0U;
     bool has_last_sequence_ = false;
     double last_stamp_ = 0.0;
     bool has_last_stamp_ = false;
-    std::atomic<bool> request_session_reset_{false};
     rclcpp::Time last_publish_time_{0, 0, RCL_ROS_TIME};
     bool map_published_ = false;
     size_t last_published_submap_count_ = 0U;
