@@ -32,14 +32,25 @@ public:
     /// @brief Construct the occupancy grid map.
     /// @param queue Device queue used for all kernels.
     /// @param voxel_size Edge length of a voxel in meters.
-    OccupancyGridMap(const sycl_utils::DeviceQueue& queue, const float voxel_size) : queue_(queue) {
+    OccupancyGridMap(const sycl_utils::DeviceQueue& queue, const float voxel_size)
+        : OccupancyGridMap(queue, voxel_size, kCapacityCandidates.front()) {}
+
+    /// @brief Construct the occupancy grid map with a preallocated hash table.
+    /// @param queue Device queue used for all kernels.
+    /// @param voxel_size Edge length of a voxel in meters.
+    /// @param initial_capacity Requested number of hash slots. The smallest supported capacity
+    ///        that can hold this value is used.
+    OccupancyGridMap(const sycl_utils::DeviceQueue& queue, const float voxel_size, const size_t initial_capacity)
+        : queue_(queue) {
         this->set_voxel_size(voxel_size);
+        this->capacity_ = this->select_capacity(initial_capacity);
         this->allocate_storage(this->capacity_);
         this->extract_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->overlap_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->rehash_voxel_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
-        this->rehash_failure_flag_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
+        this->rehash_failure_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->integrate_voxel_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
+        this->insertion_failure_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->origin_hit_flag_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->expected_visit_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->free_space_voxel_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
@@ -47,38 +58,50 @@ public:
         this->occupied_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->map_mutex_ = std::make_shared<std::mutex>();
 
-        this->clear();
+        this->reset_data_locked();
     }
 
-    /// @brief Reset the map data.
+    /// @brief Reset the map data and shrink the hash table to the smallest capacity.
     void clear() {
         std::lock_guard<std::mutex> lock(*this->map_mutex_);
-        this->capacity_ = kCapacityCandidates[0];
-        this->voxel_num_ = 0;
-        this->has_cov_data_ = false;
-        this->has_rgb_data_ = false;
-        this->has_intensity_data_ = false;
-        this->frame_index_ = 0;
+        this->capacity_ = kCapacityCandidates.front();
+        this->reset_data_locked();
+    }
 
-        this->key_ptr_->resize(this->capacity_);
-        this->core_data_ptr_->resize(this->capacity_);
-        this->covariance_data_ptr_->resize(this->capacity_);
-        this->color_data_ptr_->resize(this->capacity_);
-        this->intensity_data_ptr_->resize(this->capacity_);
+    /// @brief Reset the map data while keeping the current hash table capacity.
+    /// @note The allocated device memory is reused, so repeated submap construction does not
+    ///       shrink and regrow the hash table between segments.
+    void clear_preserving_capacity() {
+        std::lock_guard<std::mutex> lock(*this->map_mutex_);
+        this->reset_data_locked();
+    }
 
-        // Reset the hash table content before the next integration round.
-        sycl_utils::events evs;
-        evs += this->queue_.ptr->fill<uint64_t>(this->key_ptr_->data(), VoxelConstants::invalid_coord,
-                                                this->key_ptr_->size());
-        evs += this->queue_.ptr->fill<VoxelCoreData>(this->core_data_ptr_->data(), VoxelCoreData{},
-                                                     this->core_data_ptr_->size());
-        evs += this->queue_.ptr->fill<VoxelCovarianceData>(this->covariance_data_ptr_->data(), VoxelCovarianceData{},
-                                                           this->covariance_data_ptr_->size());
-        evs += this->queue_.ptr->fill<VoxelColorData>(this->color_data_ptr_->data(), VoxelColorData{},
-                                                      this->color_data_ptr_->size());
-        evs += this->queue_.ptr->fill<VoxelIntensityData>(this->intensity_data_ptr_->data(), VoxelIntensityData{},
-                                                          this->intensity_data_ptr_->size());
-        evs.wait_and_throw();
+    /// @brief Snapshot of the hash table storage diagnostics.
+    struct StorageStats {
+        size_t num_voxels = 0;               ///< Number of stored voxels.
+        size_t capacity = 0;                 ///< Number of allocated hash slots.
+        float load_factor = 0.0f;            ///< num_voxels / capacity.
+        uint64_t rehash_count = 0;           ///< Number of successful table migrations.
+        uint64_t rehash_failure_count = 0;   ///< Number of aborted migrations. The previous table was kept.
+        uint64_t last_rehash_voxels = 0;     ///< Number of voxels stored after the last successful migration.
+        uint64_t insertion_failure_count = 0;  ///< Number of points that could not be assigned a slot.
+    };
+
+    /// @brief Get a consistent snapshot of the storage diagnostics.
+    StorageStats storage_stats() const {
+        std::lock_guard<std::mutex> lock(*this->map_mutex_);
+        StorageStats stats;
+        stats.num_voxels = this->voxel_num_;
+        stats.capacity = this->capacity_;
+        stats.load_factor =
+            this->capacity_ == 0U
+                ? 0.0f
+                : static_cast<float>(this->voxel_num_) / static_cast<float>(this->capacity_);
+        stats.rehash_count = this->rehash_count_;
+        stats.rehash_failure_count = this->rehash_failure_count_;
+        stats.last_rehash_voxels = this->last_rehash_voxels_;
+        stats.insertion_failure_count = this->insertion_failure_count_;
+        return stats;
     }
 
     /// @brief Set the voxel size.
@@ -639,6 +662,39 @@ private:
         return (voxel_hash + probe * hash2(voxel_hash, capacity)) % capacity;
     }
 
+    /// @brief Reset the table contents. The caller must hold the map mutex.
+    void reset_data_locked() {
+        this->voxel_num_ = 0;
+        this->has_cov_data_ = false;
+        this->has_rgb_data_ = false;
+        this->has_intensity_data_ = false;
+        this->frame_index_ = 0;
+        this->rehash_count_ = 0;
+        this->rehash_failure_count_ = 0;
+        this->last_rehash_voxels_ = 0;
+        this->insertion_failure_count_ = 0;
+
+        this->key_ptr_->resize(this->capacity_);
+        this->core_data_ptr_->resize(this->capacity_);
+        this->covariance_data_ptr_->resize(this->capacity_);
+        this->color_data_ptr_->resize(this->capacity_);
+        this->intensity_data_ptr_->resize(this->capacity_);
+
+        // Reset the hash table content before the next integration round.
+        sycl_utils::events evs;
+        evs += this->queue_.ptr->fill<uint64_t>(this->key_ptr_->data(), VoxelConstants::invalid_coord,
+                                                this->key_ptr_->size());
+        evs += this->queue_.ptr->fill<VoxelCoreData>(this->core_data_ptr_->data(), VoxelCoreData{},
+                                                     this->core_data_ptr_->size());
+        evs += this->queue_.ptr->fill<VoxelCovarianceData>(this->covariance_data_ptr_->data(), VoxelCovarianceData{},
+                                                           this->covariance_data_ptr_->size());
+        evs += this->queue_.ptr->fill<VoxelColorData>(this->color_data_ptr_->data(), VoxelColorData{},
+                                                      this->color_data_ptr_->size());
+        evs += this->queue_.ptr->fill<VoxelIntensityData>(this->intensity_data_ptr_->data(), VoxelIntensityData{},
+                                                          this->intensity_data_ptr_->size());
+        evs.wait_and_throw();
+    }
+
     void allocate_storage(size_t new_capacity) {
         this->key_ptr_ =
             std::make_shared<shared_vector<uint64_t>>(new_capacity, VoxelConstants::invalid_coord, *this->queue_.ptr);
@@ -658,9 +714,20 @@ private:
         if (this->rehash_threshold_ < static_cast<float>(this->voxel_num_) / static_cast<float>(this->capacity_)) {
             const size_t next_capacity = this->get_next_capacity_value();
             if (next_capacity > this->capacity_) {
-                this->rehash(next_capacity);
+                // On failure the current table is kept; insertions that cannot find a slot are counted.
+                (void)this->rehash(next_capacity);
             }
         }
+    }
+
+    /// @brief Pick the smallest supported capacity that can hold the requested slot count.
+    static size_t select_capacity(const size_t requested) {
+        for (const auto candidate : kCapacityCandidates) {
+            if (candidate >= requested) {
+                return candidate;
+            }
+        }
+        return kCapacityCandidates.back();
     }
 
     size_t get_next_capacity_value() const {
@@ -672,7 +739,14 @@ private:
         return this->capacity_;
     }
 
-    void rehash(const size_t new_capacity) {
+    /// @brief Migrate the hash table to a larger capacity.
+    /// @return true when every voxel was migrated and the new table replaced the old one.
+    /// @note On failure the previous table is kept intact and the failure is counted.
+    bool rehash(const size_t new_capacity) {
+        if (new_capacity <= this->capacity_) {
+            return false;
+        }
+
         const auto old_capacity = this->capacity_;
         auto old_keys = this->key_ptr_;
         auto old_core_data = this->core_data_ptr_;
@@ -680,10 +754,20 @@ private:
         auto old_color_data = this->color_data_ptr_;
         auto old_intensity_data = this->intensity_data_ptr_;
 
-        this->allocate_storage(new_capacity);
+        // Build the enlarged table in temporary storage so a failed migration leaves the map intact.
+        auto new_keys = std::make_shared<shared_vector<uint64_t>>(new_capacity, VoxelConstants::invalid_coord,
+                                                                  *this->queue_.ptr);
+        auto new_core_data = std::make_shared<shared_vector<VoxelCoreData>>(new_capacity, VoxelCoreData{},
+                                                                            *this->queue_.ptr);
+        auto new_covariance_data =
+            std::make_shared<shared_vector<VoxelCovarianceData>>(new_capacity, VoxelCovarianceData{}, *this->queue_.ptr);
+        auto new_color_data = std::make_shared<shared_vector<VoxelColorData>>(new_capacity, VoxelColorData{},
+                                                                              *this->queue_.ptr);
+        auto new_intensity_data = std::make_shared<shared_vector<VoxelIntensityData>>(new_capacity, VoxelIntensityData{},
+                                                                                      *this->queue_.ptr);
 
         this->rehash_voxel_counter_->at(0) = 0U;
-        this->rehash_failure_flag_->at(0) = 0U;
+        this->rehash_failure_counter_->at(0) = 0U;
 
         auto event = this->queue_.ptr->submit([&](sycl::handler& h) {
             const size_t N = old_capacity;
@@ -695,15 +779,15 @@ private:
             const auto old_covariance_ptr = old_covariance_data->data();
             const auto old_color_ptr = old_color_data->data();
             const auto old_intensity_ptr = old_intensity_data->data();
-            auto new_key_ptr = this->key_ptr_->data();
-            auto new_core_ptr = this->core_data_ptr_->data();
-            auto new_covariance_ptr = this->covariance_data_ptr_->data();
-            auto new_color_ptr = this->color_data_ptr_->data();
-            auto new_intensity_ptr = this->intensity_data_ptr_->data();
-            const size_t new_capacity_local = this->capacity_;
+            auto new_key_ptr = new_keys->data();
+            auto new_core_ptr = new_core_data->data();
+            auto new_covariance_ptr = new_covariance_data->data();
+            auto new_color_ptr = new_color_data->data();
+            auto new_intensity_ptr = new_intensity_data->data();
+            const size_t new_capacity_local = new_capacity;
             const size_t max_probe = this->max_probe_length_;
             auto voxel_num_ptr = this->rehash_voxel_counter_->data();
-            auto failure_ptr = this->rehash_failure_flag_->data();
+            auto failure_ptr = this->rehash_failure_counter_->data();
             auto range = sycl::nd_range<1>(global_size, work_group_size);
 
             const auto has_cov = this->has_cov_data_;
@@ -749,7 +833,7 @@ private:
                     }
 
                     if (!inserted) {
-                        atomic_ref_uint32_t(failure_ptr[0]).store(1U);
+                        atomic_ref_uint32_t(failure_ptr[0]).fetch_add(1U);
                     }
                 });
             } else {
@@ -788,20 +872,36 @@ private:
                     }
 
                     if (!inserted) {
-                        atomic_ref_uint32_t(failure_ptr[0]).store(1U);
+                        atomic_ref_uint32_t(failure_ptr[0]).fetch_add(1U);
                     }
                 });
             }
         });
 
+        bool failed = false;
+        size_t migrated_voxels = 0;
         auto host_event = sycl_utils::submit_host_task(*this->queue_.ptr, {event}, [&]() {  //
-            if (this->rehash_failure_flag_->at(0) != 0U) {
-                std::cerr << "Could not find slot for " << this->rehash_failure_flag_->at(0) << " voxel" << std::endl;
-                // throw std::runtime_error("Rehash failed: could not find a slot for a voxel.");
-            }
-            this->voxel_num_ = static_cast<size_t>(this->rehash_voxel_counter_->at(0));
+            failed = this->rehash_failure_counter_->at(0) != 0U;
+            migrated_voxels = static_cast<size_t>(this->rehash_voxel_counter_->at(0));
         });
         host_event.wait_and_throw();
+
+        if (failed) {
+            // Keep the previous table. The mapper detects this through the storage statistics.
+            ++this->rehash_failure_count_;
+            return false;
+        }
+
+        this->key_ptr_ = new_keys;
+        this->core_data_ptr_ = new_core_data;
+        this->covariance_data_ptr_ = new_covariance_data;
+        this->color_data_ptr_ = new_color_data;
+        this->intensity_data_ptr_ = new_intensity_data;
+        this->capacity_ = new_capacity;
+        this->voxel_num_ = migrated_voxels;
+        this->last_rehash_voxels_ = migrated_voxels;
+        ++this->rehash_count_;
+        return true;
     }
 
     template <typename CounterFunc>
@@ -809,12 +909,13 @@ private:
                                  VoxelCovarianceData* covariance_ptr, VoxelColorData* color_ptr,
                                  VoxelIntensityData* intensity_ptr, const uint32_t current_frame,
                                  const size_t max_probe, const size_t capacity, CounterFunc counter, bool has_cov,
-                                 bool has_rgb, bool has_intensity) {
+                                 bool has_rgb, bool has_intensity, uint32_t* insertion_failure_ptr) {
         const uint64_t voxel_hash = data.voxel_idx;
         if (voxel_hash == VoxelConstants::invalid_coord) {
             return;
         }
 
+        bool resolved = false;
         for (size_t probe = 0; probe < max_probe; ++probe) {
             const size_t slot_idx = compute_slot_id(voxel_hash, probe, capacity);
             auto key_ref = atomic_ref_uint64_t(key_ptr[slot_idx]);
@@ -827,6 +928,7 @@ private:
                                           core_ptr[slot_idx], covariance_ptr[slot_idx], color_ptr[slot_idx],
                                           intensity_ptr[slot_idx], has_cov, has_rgb, has_intensity);
                     atomic_ref_uint32_t(core_ptr[slot_idx].last_updated).store(current_frame);
+                    resolved = true;
                     break;
                 }
             }
@@ -836,8 +938,13 @@ private:
                                       core_ptr[slot_idx], covariance_ptr[slot_idx], color_ptr[slot_idx],
                                       intensity_ptr[slot_idx], has_cov, has_rgb, has_intensity);
                 atomic_ref_uint32_t(core_ptr[slot_idx].last_updated).store(current_frame);
+                resolved = true;
                 break;
             }
+        }
+        if (!resolved) {
+            // The probe limit was reached without finding a slot or the existing entry.
+            atomic_ref_uint32_t(insertion_failure_ptr[0]).fetch_add(1U);
         }
     }
 
@@ -1096,6 +1203,7 @@ private:
                           const bool has_rgb, const bool has_intensity) {
         const size_t N = cloud.size();
         this->integrate_voxel_counter_->at(0) = static_cast<uint32_t>(this->voxel_num_);
+        this->insertion_failure_counter_->at(0) = 0U;
 
         // Parallel reduction merges per-point contributions into hashed voxels.
         auto event = this->queue_.ptr->submit([&](sycl::handler& h) {
@@ -1120,6 +1228,7 @@ private:
             auto covariance_ptr = this->covariance_data_ptr_->data();
             auto color_ptr = this->color_data_ptr_->data();
             auto intensity_data_ptr = this->intensity_data_ptr_->data();
+            auto insertion_failure_ptr = this->insertion_failure_counter_->data();
             const auto voxel_size_inv = this->inv_voxel_size_;
             const auto current_frame = this->frame_index_;
             const auto max_probe = this->max_probe_length_;
@@ -1223,7 +1332,7 @@ private:
                         global_reduction(
                             local, key_ptr, core_ptr, covariance_ptr, color_ptr, intensity_data_ptr, current_frame,
                             max_probe, capacity, [&](uint32_t add) { voxel_num_arg += add; }, has_cov, has_rgb,
-                            has_intensity);
+                            has_intensity, insertion_failure_ptr);
                     });
             } else {
                 auto voxel_ptr_counter = this->integrate_voxel_counter_->data();
@@ -1244,13 +1353,14 @@ private:
                             local, key_ptr, core_ptr, covariance_ptr, color_ptr, intensity_data_ptr, current_frame,
                             max_probe, capacity,
                             [&](uint32_t add) { atomic_ref_uint32_t(voxel_ptr_counter[0]).fetch_add(add); }, has_cov,
-                            has_rgb, has_intensity);
+                            has_rgb, has_intensity, insertion_failure_ptr);
                     });
             }
         });
 
         auto host_event = sycl_utils::submit_host_task(*this->queue_.ptr, {event}, [&]() {  //
             this->voxel_num_ = static_cast<size_t>(this->integrate_voxel_counter_->at(0));
+            this->insertion_failure_count_ += static_cast<uint64_t>(this->insertion_failure_counter_->at(0));
         });
         host_event.wait_and_throw();
     }
@@ -1374,10 +1484,13 @@ private:
             if (next_capacity <= this->capacity_) {
                 break;
             }
-            this->rehash(next_capacity);
+            if (!this->rehash(next_capacity)) {
+                break;
+            }
         }
 
         this->free_space_voxel_counter_->at(0) = static_cast<uint32_t>(this->voxel_num_);
+        this->insertion_failure_counter_->at(0) = 0U;
 
         auto event = this->queue_.ptr->submit([&](sycl::handler& h) {
             h.depends_on(hit_event);
@@ -1392,6 +1505,7 @@ private:
             auto color_ptr = this->color_data_ptr_->data();
             auto intensity_ptr = this->intensity_data_ptr_->data();
             auto counter_ptr = this->free_space_voxel_counter_->data();
+            auto insertion_failure_ptr = this->insertion_failure_counter_->data();
             auto origin_hit_ptr = this->origin_hit_flag_->data();
 
             const auto local_points_ptr = cloud.points_ptr();
@@ -1444,7 +1558,7 @@ private:
                     global_reduction(
                         local, key_ptr, core_ptr, covariance_ptr, color_ptr, intensity_ptr, current_frame, max_probe,
                         capacity, [=](uint32_t add) { atomic_ref_uint32_t(counter_ptr[0]).fetch_add(add); }, has_cov,
-                        has_rgb, has_intensity);
+                        has_rgb, has_intensity, insertion_failure_ptr);
                 };
 
                 const bool skip_origin_miss = has_origin_key ? origin_hit_ptr[0] != 0U : false;
@@ -1473,6 +1587,7 @@ private:
 
         auto host_event = sycl_utils::submit_host_task(*this->queue_.ptr, {event}, [&]() {  //
             this->voxel_num_ = static_cast<size_t>(this->free_space_voxel_counter_->at(0));
+            this->insertion_failure_count_ += static_cast<uint64_t>(this->insertion_failure_counter_->at(0));
         });
         host_event.wait_and_throw();
     }
@@ -1686,6 +1801,10 @@ private:
         30029, 60013, 120011, 240007, 480013, 960017, 1920001, 3840007, 7680017, 15360013, 30720007};
     size_t capacity_ = kCapacityCandidates[0];
     size_t voxel_num_ = 0;
+    uint64_t rehash_count_ = 0;
+    uint64_t rehash_failure_count_ = 0;
+    uint64_t last_rehash_voxels_ = 0;
+    uint64_t insertion_failure_count_ = 0;
 
     const size_t max_probe_length_ = 128;
     const float rehash_threshold_ = 0.7f;
@@ -1698,8 +1817,9 @@ private:
     shared_vector_ptr<uint32_t> extract_counter_ = nullptr;
     shared_vector_ptr<uint32_t> overlap_counter_ = nullptr;
     shared_vector_ptr<uint32_t> rehash_voxel_counter_ = nullptr;
-    shared_vector_ptr<uint32_t> rehash_failure_flag_ = nullptr;
+    shared_vector_ptr<uint32_t> rehash_failure_counter_ = nullptr;
     shared_vector_ptr<uint32_t> integrate_voxel_counter_ = nullptr;
+    shared_vector_ptr<uint32_t> insertion_failure_counter_ = nullptr;
     shared_vector_ptr<uint32_t> origin_hit_flag_ = nullptr;
     shared_vector_ptr<uint32_t> expected_visit_counter_ = nullptr;
     shared_vector_ptr<uint32_t> free_space_voxel_counter_ = nullptr;

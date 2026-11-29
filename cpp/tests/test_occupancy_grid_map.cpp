@@ -625,3 +625,90 @@ TEST(OccupancyGridMapTest, ExtractVisiblePointsRespectsOcclusion) {
         FAIL() << "SYCL exception caught: " << e.what();
     }
 }
+
+TEST(OccupancyGridMapTest, ReportsStorageStatsAndKeepsCapacityOnReset) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        // Request a capacity between two supported candidates; the next larger one is used.
+        sycl_points::algorithms::mapping::OccupancyGridMap map(queue, 0.1f, 40000U);
+        map.set_free_space_updates_enabled(false);
+
+        auto stats = map.storage_stats();
+        EXPECT_EQ(stats.capacity, 60013U);
+        EXPECT_EQ(stats.num_voxels, 0U);
+        EXPECT_FLOAT_EQ(stats.load_factor, 0.0f);
+        EXPECT_EQ(stats.rehash_count, 0U);
+
+        const std::vector<Eigen::Vector3f> positions = {
+            {0.0f, 0.0f, 0.0f},
+            {0.4f, 0.0f, 0.0f},
+        };
+        auto cloud = MakePointCloud(queue, positions);
+        map.add_point_cloud(cloud, Eigen::Isometry3f::Identity());
+
+        stats = map.storage_stats();
+        EXPECT_EQ(stats.num_voxels, 2U);
+        EXPECT_GT(stats.load_factor, 0.0f);
+        EXPECT_FLOAT_EQ(stats.load_factor, 2.0f / 60013.0f);
+
+        // Resetting for the next segment must keep the enlarged table.
+        map.clear_preserving_capacity();
+        stats = map.storage_stats();
+        EXPECT_EQ(stats.capacity, 60013U);
+        EXPECT_EQ(stats.num_voxels, 0U);
+        EXPECT_EQ(stats.rehash_count, 0U);
+        EXPECT_EQ(stats.insertion_failure_count, 0U);
+
+        map.clear();
+        EXPECT_EQ(map.storage_stats().capacity, 30029U);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(OccupancyGridMapTest, RehashMigratesAllVoxelsWithoutLoss) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        sycl_points::algorithms::mapping::OccupancyGridMap map(queue, 0.1f);
+        map.set_free_space_updates_enabled(false);
+
+        // Exceed 70% of the smallest capacity so that the next insertion triggers a migration.
+        constexpr int kVoxelCount = 21100;
+        // 0.5 m spacing is exactly representable and keeps every point in a distinct 0.1 m voxel.
+        constexpr float kSpacing = 0.5f;
+        std::vector<Eigen::Vector3f> positions;
+        positions.reserve(kVoxelCount);
+        for (int i = 0; i < kVoxelCount; ++i) {
+            positions.emplace_back(kSpacing * static_cast<float>(i), 0.0f, 0.0f);
+        }
+        auto cloud = MakePointCloud(queue, positions);
+        map.add_point_cloud(cloud, Eigen::Isometry3f::Identity());
+
+        auto stats = map.storage_stats();
+        ASSERT_GT(stats.load_factor, 0.7f);
+
+        const std::vector<Eigen::Vector3f> extra = {
+            {0.1f, 1.0f, 0.0f},
+        };
+        auto extra_cloud = MakePointCloud(queue, extra);
+        map.add_point_cloud(extra_cloud, Eigen::Isometry3f::Identity());
+
+        stats = map.storage_stats();
+        EXPECT_EQ(stats.rehash_count, 1U);
+        EXPECT_EQ(stats.rehash_failure_count, 0U);
+        EXPECT_EQ(stats.capacity, 60013U);
+        EXPECT_EQ(stats.last_rehash_voxels, static_cast<uint64_t>(kVoxelCount));
+        EXPECT_EQ(stats.num_voxels, static_cast<size_t>(kVoxelCount + 1));
+        EXPECT_EQ(stats.insertion_failure_count, 0U);
+
+        // The migrated voxels remain queryable after the table swap.
+        EXPECT_GT(map.voxel_probability(Eigen::Vector3f(0.0f, 0.0f, 0.0f)), 0.5f);
+        EXPECT_GT(map.voxel_probability(Eigen::Vector3f(0.5f * (kVoxelCount - 1), 0.0f, 0.0f)), 0.5f);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
