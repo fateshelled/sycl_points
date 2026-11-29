@@ -27,6 +27,15 @@ find_package(Eigen3 REQUIRED)
 # ROS 2
 ament_auto_find_build_dependencies()
 
+# Do not link these packages to all component libraries.
+# tf2_ros exports tf2_ros::static_transform_broadcaster_node in the same export
+# set as tf2_ros::tf2_ros. rosbag2_transport contains the Player and Recorder
+# components. The class loader gives the plugin factories to the loader that
+# starts the load. Thus, a component library that links a component library
+# makes the load of the other component fail. Link the packages to each target
+# directly instead.
+list(REMOVE_ITEM ${PROJECT_NAME}_FOUND_BUILD_DEPENDS tf2_ros rosbag2_transport)
+
 ament_auto_add_library(lidar_odometry SHARED
   src/lidar_odometry_base_node.cpp
   src/lidar_odometry_bag_eval_node.cpp
@@ -37,6 +46,7 @@ ament_auto_add_library(lidar_odometry SHARED
   src/graph_odometry_base_node.cpp
   src/graph_odometry_node.cpp
   src/graph_odometry_bag_eval_node.cpp
+  NO_TARGET_LINK_LIBRARIES
 )
 
 target_include_directories(lidar_odometry PUBLIC
@@ -45,16 +55,20 @@ target_include_directories(lidar_odometry PUBLIC
 
 target_link_libraries(lidar_odometry
   Eigen3::Eigen
+  tf2_ros::tf2_ros
+  rosbag2_transport::rosbag2_transport
 )
 
 apply_sycl_settings(lidar_odometry)
 
-ament_auto_add_library(prior_map_localization SHARED src/prior_map_localization_node.cpp)
-target_link_libraries(prior_map_localization Eigen3::Eigen)
+ament_auto_add_library(prior_map_localization SHARED src/prior_map_localization_node.cpp
+  NO_TARGET_LINK_LIBRARIES)
+target_link_libraries(prior_map_localization Eigen3::Eigen tf2_ros::tf2_ros)
 apply_sycl_settings(prior_map_localization)
 
-ament_auto_add_library(global_mapping SHARED src/global_mapping_node.cpp)
-target_link_libraries(global_mapping Eigen3::Eigen)
+ament_auto_add_library(global_mapping SHARED src/global_mapping_node.cpp
+  NO_TARGET_LINK_LIBRARIES)
+target_link_libraries(global_mapping Eigen3::Eigen tf2_ros::tf2_ros)
 apply_sycl_settings(global_mapping)
 
 rclcpp_components_register_node(
