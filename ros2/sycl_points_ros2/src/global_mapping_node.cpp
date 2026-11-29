@@ -84,6 +84,13 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
         node->declare_parameter<int>("backend/max_scans_per_cycle", params.max_scans_per_cycle);
     params.require_deskewed = node->declare_parameter<bool>("backend/require_deskewed", params.require_deskewed);
 
+    params.mapping.scan_box_filter.enable =
+        node->declare_parameter<bool>("backend/scan/preprocess/box_filter/enable", params.mapping.scan_box_filter.enable);
+    params.mapping.scan_box_filter.min = static_cast<float>(
+        node->declare_parameter<double>("backend/scan/preprocess/box_filter/min", params.mapping.scan_box_filter.min));
+    params.mapping.scan_box_filter.max = static_cast<float>(
+        node->declare_parameter<double>("backend/scan/preprocess/box_filter/max", params.mapping.scan_box_filter.max));
+
     params.mapping.voxel_size =
         static_cast<float>(node->declare_parameter<double>("backend/submap/voxel_size", params.mapping.voxel_size));
     params.mapping.free_space_updates_enabled =
@@ -236,9 +243,13 @@ public:
             this->create_wall_timer(period, [this] { this->process_queue(); }, this->processing_group_);
 
         RCLCPP_INFO(this->get_logger(),
-                    "Global mapping backend: frontend=%s topic=%s lidar_frame=%s voxel=%.3f device=%s (%s/%s)",
+                    "Global mapping backend: frontend=%s topic=%s lidar_frame=%s voxel=%.3f "
+                    "box_filter=%s[%.2f, %.2f] device=%s (%s/%s)",
                     this->parameters_.frontend.c_str(), this->parameters_.topic.c_str(),
                     this->parameters_.lidar_frame_id.c_str(), this->parameters_.mapping.voxel_size,
+                    this->parameters_.mapping.scan_box_filter.enable ? "on" : "off",
+                    this->parameters_.mapping.scan_box_filter.min,
+                    this->parameters_.mapping.scan_box_filter.max,
                     device.get_info<sycl::info::device::name>().c_str(), this->parameters_.device_vendor.c_str(),
                     this->parameters_.device_type.c_str());
         if (!this->parameters_.mapping.output_directory.empty()) {

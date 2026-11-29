@@ -15,6 +15,10 @@ global_mapping:
     backend/max_scans_per_cycle: 10
     backend/require_deskewed: false
 
+    backend/scan/preprocess/box_filter/enable: true
+    backend/scan/preprocess/box_filter/min: 0.4
+    backend/scan/preprocess/box_filter/max: 100.0
+
     backend/submap/voxel_size: 0.1
     backend/submap/initial_capacity: 1920001
     backend/submap/free_space_updates: true

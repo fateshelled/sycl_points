@@ -5,7 +5,9 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -281,6 +283,165 @@ TEST(GlobalMappingTest, RejectsLoopEdgeWithoutValidGicpInformation) {
         far_guess.translation() = Eigen::Vector3f(50.0f, 50.0f, 50.0f);
         EXPECT_FALSE(mapping.register_and_add_loop_edge(0U, 2U, far_guess, true).has_value());
         EXPECT_EQ(mapping.edges().size(), edges_before);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(GlobalMappingTest, BoxFilterRemovesOutOfRangeScanPoints) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        auto params = MakeTestParams();
+        params.scan_box_filter.enable = true;
+        params.scan_box_filter.min = 0.5f;
+        params.scan_box_filter.max = 10.0f;
+        sycl_points::pipeline::GlobalMapping mapping(queue, params);
+
+        auto positions = MakeScene(-1.0f);  // x in {1.0, 5.0}, y in [-1.0, 0.8], z in [0.0, 1.8]
+        positions.emplace_back(0.1f, -0.2f, 0.1f);
+        positions.emplace_back(12.0f, 0.0f, 0.0f);
+        positions.emplace_back(std::numeric_limits<float>::quiet_NaN(), 1.0f, 1.0f);
+        auto cloud = MakePointCloud(queue, positions);
+
+        Eigen::Isometry3f T_odom_lidar = Eigen::Isometry3f::Identity();
+        T_odom_lidar.linear() = Eigen::AngleAxisf(0.4f, Eigen::Vector3f::UnitZ()).toRotationMatrix();
+        T_odom_lidar.translation() = Eigen::Vector3f(50.0f, -30.0f, 10.0f);
+
+        mapping.add_scan(cloud, T_odom_lidar, 0U, 1.0);
+        mapping.flush();
+
+        sycl_points::PointCloudShared map_cloud(queue);
+        ASSERT_TRUE(mapping.build_map_cloud(map_cloud, 0.0f));
+        ASSERT_GT(map_cloud.size(), 0U);
+
+        const Eigen::Isometry3f T_lidar_map = T_odom_lidar.inverse();
+        for (const auto& point : *map_cloud.points) {
+            ASSERT_TRUE(point.head<3>().allFinite());
+            const Eigen::Vector3f p_lidar = T_lidar_map * point.head<3>();
+            const float linf = p_lidar.cwiseAbs().maxCoeff();
+            EXPECT_GE(linf, 0.5f - 1e-3f);
+            EXPECT_LE(linf, 10.0f + 1e-3f);
+        }
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(GlobalMappingTest, BoxFilterDisabledRetainsAllFiniteScanPoints) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        auto params = MakeTestParams();
+        params.scan_box_filter.enable = false;
+        params.scan_box_filter.min = 0.5f;
+        params.scan_box_filter.max = 10.0f;
+        sycl_points::pipeline::GlobalMapping mapping(queue, params);
+
+        auto positions = MakeScene(-1.0f);
+        const Eigen::Vector3f near_pt(0.1f, 0.0f, 0.0f);
+        const Eigen::Vector3f far_pt(12.0f, 0.0f, 0.0f);
+        positions.push_back(near_pt);
+        positions.push_back(far_pt);
+        positions.emplace_back(std::numeric_limits<float>::quiet_NaN(), 1.0f, 1.0f);
+        auto cloud = MakePointCloud(queue, positions);
+
+        Eigen::Isometry3f T_odom_lidar = Eigen::Isometry3f::Identity();
+        T_odom_lidar.linear() = Eigen::AngleAxisf(0.4f, Eigen::Vector3f::UnitZ()).toRotationMatrix();
+        T_odom_lidar.translation() = Eigen::Vector3f(50.0f, -30.0f, 10.0f);
+
+        mapping.add_scan(cloud, T_odom_lidar, 0U, 1.0);
+        mapping.flush();
+
+        sycl_points::PointCloudShared map_cloud(queue);
+        ASSERT_TRUE(mapping.build_map_cloud(map_cloud, 0.0f));
+        ASSERT_GT(map_cloud.size(), 0U);
+
+        const Eigen::Isometry3f T_lidar_map = T_odom_lidar.inverse();
+        bool found_near = false;
+        bool found_far = false;
+        for (const auto& point : *map_cloud.points) {
+            ASSERT_TRUE(point.head<3>().allFinite());
+            const Eigen::Vector3f p_lidar = T_lidar_map * point.head<3>();
+            if ((p_lidar - near_pt).norm() < params.voxel_size) {
+                found_near = true;
+            }
+            if ((p_lidar - far_pt).norm() < params.voxel_size) {
+                found_far = true;
+            }
+        }
+        EXPECT_TRUE(found_near);
+        EXPECT_TRUE(found_far);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(GlobalMappingTest, BoxFilterAllPointsFilteredSkipsScanSafely) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        auto params = MakeTestParams();
+        params.scan_box_filter.enable = true;
+        params.scan_box_filter.min = 0.5f;
+        params.scan_box_filter.max = 10.0f;
+        sycl_points::pipeline::GlobalMapping mapping(queue, params);
+
+        auto out_of_range = MakePointCloud(
+            queue, {Eigen::Vector3f(0.1f, 0.0f, 0.0f), Eigen::Vector3f(20.0f, 0.0f, 0.0f),
+                    Eigen::Vector3f(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f)});
+        EXPECT_NO_THROW(mapping.add_scan(out_of_range, Eigen::Isometry3f::Identity(), 0U, 1.0));
+        EXPECT_TRUE(mapping.submaps().empty());
+        EXPECT_FALSE(mapping.map_to_odom().has_value());
+
+        auto valid_cloud = MakePointCloud(queue, MakeScene(-1.0f));
+        mapping.add_scan(valid_cloud, Eigen::Isometry3f::Identity(), 1U, 1.1);
+        EXPECT_EQ(mapping.submaps().size(), 1U);
+        mapping.flush();
+        EXPECT_EQ(mapping.finalized_submap_count(), 1U);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(GlobalMappingTest, RejectsInvalidBoxFilterParams) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        {
+            auto params = MakeTestParams();
+            params.scan_box_filter = {true, -0.1f, 10.0f};
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+        {
+            auto params = MakeTestParams();
+            params.scan_box_filter = {true, 0.0f, 0.0f};
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+        {
+            auto params = MakeTestParams();
+            params.scan_box_filter = {true, 5.0f, 5.0f};
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+        {
+            auto params = MakeTestParams();
+            params.scan_box_filter = {true, 10.0f, 5.0f};
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+        {
+            auto params = MakeTestParams();
+            params.scan_box_filter = {true, std::numeric_limits<float>::quiet_NaN(), 10.0f};
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+        {
+            auto params = MakeTestParams();
+            params.scan_box_filter = {true, 0.5f, std::numeric_limits<float>::infinity()};
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
     } catch (const sycl::exception& e) {
         FAIL() << "SYCL exception caught: " << e.what();
     }

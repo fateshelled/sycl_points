@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "sycl_points/algorithms/feature/covariance.hpp"
+#include "sycl_points/algorithms/filter/preprocess_filter.hpp"
 #include "sycl_points/algorithms/filter/voxel_downsampling.hpp"
 #include "sycl_points/algorithms/graph/pose_graph_solver.hpp"
 #include "sycl_points/algorithms/knn/kdtree.hpp"
@@ -70,6 +71,13 @@ struct GlobalMappingParams {
     float gicp_information_scale = 1.0f;
     /// @brief Sparse pose-graph optimizer parameters.
     algorithms::graph::PoseGraphSolverParams graph_solver;
+    /// @brief L-infinity box filter applied to incoming scans in the LiDAR frame.
+    struct BoxFilter {
+        bool enable = true;
+        float min = 0.4f;
+        float max = 100.0f;
+    };
+    BoxFilter scan_box_filter;
     /// @brief Directory for saved submaps. Empty disables persistence.
     std::string output_directory;
 };
@@ -123,6 +131,7 @@ public:
           registration_source_cloud_(queue),
           registration_target_cloud_(queue),
           assembled_map_cloud_(queue),
+          preprocess_filter_(queue),
           registration_voxel_grid_(queue, params.registration_voxel_size > 0.0f ? params.registration_voxel_size : 1.0f),
           map_voxel_grid_(queue, params.voxel_size > 0.0f ? params.voxel_size : 1.0f),
           registration_(queue) {
@@ -148,9 +157,9 @@ public:
         // Covariance is estimated once per scan and reused for every submap it contributes to.
         this->copy_cloud(cloud, this->scan_cloud_);
         {
-            double dt_filter = 0.0;
-            time_utils::measure_execution([&]() { this->filter_invalid_points(this->scan_cloud_); }, dt_filter);
-            this->add_delta_time(ProcessName::filter_invalid_points, dt_filter);
+            double dt_preprocess = 0.0;
+            time_utils::measure_execution([&]() { this->preprocess_scan(this->scan_cloud_); }, dt_preprocess);
+            this->add_delta_time(ProcessName::preprocessing, dt_preprocess);
         }
         if (this->scan_cloud_.size() == 0U) {
             return;
@@ -549,6 +558,17 @@ private:
             this->params_.loop_max_rotation_change_deg <= 0.0f) {
             throw std::invalid_argument("GlobalMappingParams::loop_max_rotation_change_deg must be positive");
         }
+        if (this->params_.scan_box_filter.enable) {
+            if (!std::isfinite(this->params_.scan_box_filter.min) || this->params_.scan_box_filter.min < 0.0f) {
+                throw std::invalid_argument("GlobalMappingParams::scan_box_filter.min must be non-negative");
+            }
+            if (!std::isfinite(this->params_.scan_box_filter.max) || this->params_.scan_box_filter.max <= 0.0f) {
+                throw std::invalid_argument("GlobalMappingParams::scan_box_filter.max must be positive");
+            }
+            if (this->params_.scan_box_filter.min >= this->params_.scan_box_filter.max) {
+                throw std::invalid_argument("GlobalMappingParams::scan_box_filter.min must be less than max");
+            }
+        }
         algorithms::graph::PoseGraphSolver validate_solver(this->params_.graph_solver);
     }
 
@@ -557,6 +577,16 @@ private:
                                                                       this->params_.initial_capacity);
         map->set_free_space_updates_enabled(this->params_.free_space_updates_enabled);
         map->set_voxel_pruning_enabled(this->params_.voxel_pruning_enabled);
+    }
+
+    /// @brief Apply scan-level preprocessing (L-infinity box filter or finite-point filtering).
+    void preprocess_scan(PointCloudShared& cloud) {
+        if (this->params_.scan_box_filter.enable) {
+            this->preprocess_filter_.box_filter(cloud, this->params_.scan_box_filter.min,
+                                                this->params_.scan_box_filter.max);
+        } else {
+            this->filter_invalid_points(cloud);
+        }
     }
 
     /// @brief Drop points with non-finite coordinates before hashing and covariance estimation.
@@ -1095,6 +1125,7 @@ private:
     PointCloudShared registration_source_cloud_;
     PointCloudShared registration_target_cloud_;
     mutable PointCloudShared assembled_map_cloud_;
+    algorithms::filter::PreprocessFilter preprocess_filter_;
     algorithms::filter::VoxelGrid registration_voxel_grid_;
     mutable algorithms::filter::VoxelGrid map_voxel_grid_;
     algorithms::registration::Registration registration_;
@@ -1122,7 +1153,7 @@ private:
     static constexpr float kPoseChangeRotationEps = 1e-5f;     // [rad]
 
     enum class ProcessName {
-        filter_invalid_points = 0,
+        preprocessing = 0,
         compute_covariances,
         insert_scan,
         update_submap,
@@ -1130,7 +1161,7 @@ private:
         optimize_graph,
     };
     const std::map<ProcessName, std::string> pn_map_ = {
-        {ProcessName::filter_invalid_points, "1. filter invalid points"},
+        {ProcessName::preprocessing, "1. preprocessing"},
         {ProcessName::compute_covariances, "2. compute covariances"},
         {ProcessName::insert_scan, "3. insert scan"},
         {ProcessName::update_submap, "4. update submap"},
