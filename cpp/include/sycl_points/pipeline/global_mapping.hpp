@@ -97,6 +97,10 @@ struct SubmapRecord {
     size_t num_points = 0U;
     /// @brief Finalized submap point cloud in the submap local frame. Null until finalized.
     PointCloudShared::ConstPtr cloud = nullptr;
+    /// @brief Lazily prepared cloud used for registration (aliases `cloud` when registration_voxel_size <= voxel_size).
+    PointCloudShared::ConstPtr registration_cloud = nullptr;
+    /// @brief Lazily built KDTree over `registration_cloud` for repeated registration as a target.
+    std::shared_ptr<const algorithms::knn::KDTree> registration_kdtree = nullptr;
 };
 
 /// @brief Measurement connecting two submaps.
@@ -129,7 +133,6 @@ public:
           params_(params),
           scan_cloud_(queue),
           adjacent_target_cloud_(queue),
-          registration_source_cloud_(queue),
           registration_target_cloud_(queue),
           assembled_map_cloud_(queue),
           preprocess_filter_(queue),
@@ -355,14 +358,20 @@ public:
             return std::nullopt;
         }
 
-        const auto& from_cloud = this->submaps_[from_id].cloud;
-        const auto& to_cloud = this->submaps_[to_id].cloud;
-        if (!from_cloud || !to_cloud) {
+        const auto from_cloud = this->get_or_build_registration_cloud(this->submaps_[from_id]);
+        const auto to_cloud = this->get_or_build_registration_cloud(this->submaps_[to_id]);
+        if (!from_cloud || !to_cloud || from_cloud->size() < 4U || to_cloud->size() < 4U ||
+            !from_cloud->has_cov() || !to_cloud->has_cov()) {
             return std::nullopt;
         }
 
-        const MappingEdge edge = this->register_submap_pair(from_id, to_id, *from_cloud, *to_cloud, initial_Z_from_to,
-                                                            MappingEdge::Kind::LoopGICP);
+        const auto target_tree = this->get_or_build_registration_kdtree(this->submaps_[to_id]);
+        if (!target_tree) {
+            return std::nullopt;
+        }
+
+        const MappingEdge edge = this->register_submap_pair(from_id, to_id, *from_cloud, *to_cloud, *target_tree,
+                                                            initial_Z_from_to, MappingEdge::Kind::LoopGICP);
         if (!edge.verified || !edge.has_gicp_information) {
             return std::nullopt;
         }
@@ -758,7 +767,7 @@ private:
         record.cloud = cloud;
 
         if (connect && neighbor_id != id && record.has_T_map) {
-            const auto edge = this->estimate_adjacent_edge(id, neighbor_id, *cloud, neighbor_map);
+            const auto edge = this->estimate_adjacent_edge(id, neighbor_id, neighbor_map);
             this->edges_.push_back(edge);
 
             auto& neighbor = this->submaps_[neighbor_id];
@@ -775,9 +784,40 @@ private:
             static_cast<double>(this->params_.odom_fallback_sigma_translation));
     }
 
-    MappingEdge register_submap_pair(const size_t from_id, const size_t to_id, const PointCloudShared& from_cloud,
-                                     const PointCloudShared& to_cloud, const Eigen::Isometry3f& initial_Z_from_to,
-                                     const MappingEdge::Kind gicp_kind) {
+    PointCloudShared::ConstPtr get_or_build_registration_cloud(SubmapRecord& record) {
+        if (!record.finalized || !record.cloud) {
+            return nullptr;
+        }
+        if (record.registration_cloud) {
+            return record.registration_cloud;
+        }
+        if (this->params_.registration_voxel_size > this->params_.voxel_size) {
+            // Lightweight clouds keep registration bounded and suppress density differences.
+            auto downsampled = std::make_shared<PointCloudShared>(this->queue_);
+            this->registration_voxel_grid_.set_voxel_size(this->params_.registration_voxel_size);
+            this->registration_voxel_grid_.downsampling(*record.cloud, *downsampled);
+            record.registration_cloud = std::move(downsampled);
+        } else {
+            record.registration_cloud = record.cloud;
+        }
+        return record.registration_cloud;
+    }
+
+    std::shared_ptr<const algorithms::knn::KDTree> get_or_build_registration_kdtree(SubmapRecord& record) {
+        if (record.registration_kdtree) {
+            return record.registration_kdtree;
+        }
+        const auto reg_cloud = this->get_or_build_registration_cloud(record);
+        if (!reg_cloud || reg_cloud->size() < 4U) {
+            return nullptr;
+        }
+        record.registration_kdtree = algorithms::knn::KDTree::build(this->queue_, *reg_cloud);
+        return record.registration_kdtree;
+    }
+
+    MappingEdge register_submap_pair(const size_t from_id, const size_t to_id, const PointCloudShared& source_cloud,
+                                     const PointCloudShared& target_cloud, const algorithms::knn::KDTree& target_tree,
+                                     const Eigen::Isometry3f& initial_Z_from_to, const MappingEdge::Kind gicp_kind) {
         MappingEdge edge;
         edge.from = from_id;
         edge.to = to_id;
@@ -785,42 +825,26 @@ private:
         edge.information = this->fallback_information();
         edge.has_gicp_information = false;
 
-        if (from_cloud.size() < 4U || to_cloud.size() < 4U) {
-            return edge;
-        }
-
-        const PointCloudShared* source_cloud = &from_cloud;
-        const PointCloudShared* target_cloud = &to_cloud;
-        if (this->params_.registration_voxel_size > this->params_.voxel_size) {
-            // Lightweight clouds keep registration bounded and suppress density differences.
-            this->registration_voxel_grid_.set_voxel_size(this->params_.registration_voxel_size);
-            this->registration_voxel_grid_.downsampling(from_cloud, this->registration_source_cloud_);
-            this->registration_voxel_grid_.downsampling(to_cloud, this->registration_target_cloud_);
-            source_cloud = &this->registration_source_cloud_;
-            target_cloud = &this->registration_target_cloud_;
-        }
-        if (source_cloud->size() < 4U || target_cloud->size() < 4U) {
+        if (source_cloud.size() < 4U || target_cloud.size() < 4U) {
             return edge;
         }
         // The registration solver requires covariances on both clouds.
-        if (!source_cloud->has_cov() || !target_cloud->has_cov()) {
+        if (!source_cloud.has_cov() || !target_cloud.has_cov()) {
             return edge;
         }
-
-        auto target_tree = algorithms::knn::KDTree::build(this->queue_, *target_cloud);
 
         algorithms::registration::RegistrationResult result;
         // align() returns T_target_source, so the initial guess must map from the source frame to the target frame.
         const Eigen::Isometry3f guess = initial_Z_from_to.inverse();
         try {
-            result = this->registration_.align(*source_cloud, *target_cloud, *target_tree, guess.matrix());
+            result = this->registration_.align(source_cloud, target_cloud, target_tree, guess.matrix());
         } catch (const std::exception&) {
             // Keep the chain connected through the initial relative pose.
             return edge;
         }
 
-        edge.inlier_ratio = source_cloud->size() > 0U
-                                ? static_cast<float>(result.inlier) / static_cast<float>(source_cloud->size())
+        edge.inlier_ratio = source_cloud.size() > 0U
+                                ? static_cast<float>(result.inlier) / static_cast<float>(source_cloud.size())
                                 : 0.0f;
         edge.error = result.error;
 
@@ -851,7 +875,7 @@ private:
             final_lin.error = result.error_raw;
             final_lin.inlier = result.inlier;
             try {
-                final_lin = this->registration_.compute_linearized_result(*source_cloud, *target_cloud, *target_tree,
+                final_lin = this->registration_.compute_linearized_result(source_cloud, target_cloud, target_tree,
                                                                           measured.matrix());
             } catch (const std::exception&) {
                 // Fall back to the last iteration's linearization from align().
@@ -880,21 +904,38 @@ private:
         return edge;
     }
 
-    MappingEdge estimate_adjacent_edge(const size_t from_id, const size_t to_id, const PointCloudShared& from_cloud,
+    MappingEdge estimate_adjacent_edge(const size_t from_id, const size_t to_id,
                                        algorithms::mapping::OccupancyGridMap* to_map) {
         const Eigen::Isometry3f odom_relative =
             this->submaps_[from_id].T_odom_S.inverse() * this->submaps_[to_id].T_odom_S;
-        if (to_map == nullptr || from_cloud.size() < 4U) {
+        auto make_fallback_edge = [&]() {
             MappingEdge edge;
             edge.from = from_id;
             edge.to = to_id;
             edge.Z = odom_relative;
             edge.information = this->fallback_information();
             return edge;
+        };
+
+        const auto from_cloud = this->get_or_build_registration_cloud(this->submaps_[from_id]);
+        if (to_map == nullptr || !from_cloud || from_cloud->size() < 4U || !from_cloud->has_cov()) {
+            return make_fallback_edge();
         }
 
         to_map->extract_all_points(this->adjacent_target_cloud_);
-        return this->register_submap_pair(from_id, to_id, from_cloud, this->adjacent_target_cloud_, odom_relative,
+        const PointCloudShared* target_cloud = &this->adjacent_target_cloud_;
+        if (this->params_.registration_voxel_size > this->params_.voxel_size) {
+            this->registration_voxel_grid_.set_voxel_size(this->params_.registration_voxel_size);
+            this->registration_voxel_grid_.downsampling(this->adjacent_target_cloud_, this->registration_target_cloud_);
+            target_cloud = &this->registration_target_cloud_;
+        }
+        if (target_cloud->size() < 4U || !target_cloud->has_cov()) {
+            return make_fallback_edge();
+        }
+
+        // The target submap is still active and unfinalized, so build a temporary KDTree instead of caching it.
+        auto target_tree = algorithms::knn::KDTree::build(this->queue_, *target_cloud);
+        return this->register_submap_pair(from_id, to_id, *from_cloud, *target_cloud, *target_tree, odom_relative,
                                           MappingEdge::Kind::GICP);
     }
 
@@ -1108,7 +1149,6 @@ private:
 
     PointCloudShared scan_cloud_;
     PointCloudShared adjacent_target_cloud_;
-    PointCloudShared registration_source_cloud_;
     PointCloudShared registration_target_cloud_;
     mutable PointCloudShared assembled_map_cloud_;
     algorithms::filter::PreprocessFilter preprocess_filter_;

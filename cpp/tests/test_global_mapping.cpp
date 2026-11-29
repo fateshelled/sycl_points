@@ -485,6 +485,55 @@ TEST(GlobalMappingTest, SkipsRegistrationDownsamplingWhenVoxelSizeMatchesSubmap)
         EXPECT_TRUE(loop_edge->verified);
         EXPECT_TRUE(loop_edge->has_gicp_information);
         EXPECT_NEAR(loop_edge->Z.translation().x(), T_0_2_true.translation().x(), 0.1f);
+        EXPECT_EQ(mapping.submaps()[2].registration_cloud, mapping.submaps()[2].cloud);
+        EXPECT_NE(mapping.submaps()[2].registration_kdtree, nullptr);
+
+        mapping.flush();
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(GlobalMappingTest, ReusesCachedRegistrationCloudAndKDTreeForLoopTargets) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        const auto params = MakeTestParams();  // voxel_size = 0.2f, registration_voxel_size = 0.4f
+        sycl_points::pipeline::GlobalMapping mapping(queue, params);
+
+        for (int i = 0; i < 12 && mapping.finalized_submap_count() < 3U; ++i) {
+            auto cloud = MakePointCloud(queue, MakeScene(0.5f * static_cast<float>(i)));
+            Eigen::Isometry3f T_odom_lidar = Eigen::Isometry3f::Identity();
+            T_odom_lidar.translation() = Eigen::Vector3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
+            mapping.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        ASSERT_GE(mapping.finalized_submap_count(), 3U);
+        EXPECT_EQ(mapping.submaps()[2].registration_kdtree, nullptr);
+
+        const Eigen::Isometry3f T_0_2_true =
+            mapping.submaps()[0].T_map_S.inverse() * mapping.submaps()[2].T_map_S;
+        Eigen::Isometry3f T_0_2_guess = T_0_2_true;
+        T_0_2_guess.translation().x() += 0.3f;
+        const auto loop_0_2 = mapping.register_and_add_loop_edge(0U, 2U, T_0_2_guess, false);
+        ASSERT_TRUE(loop_0_2.has_value());
+        EXPECT_TRUE(loop_0_2->verified);
+
+        const auto cached_cloud = mapping.submaps()[2].registration_cloud;
+        const auto cached_tree = mapping.submaps()[2].registration_kdtree;
+        ASSERT_NE(cached_cloud, nullptr);
+        EXPECT_NE(cached_cloud, mapping.submaps()[2].cloud);
+        ASSERT_NE(cached_tree, nullptr);
+
+        const Eigen::Isometry3f T_1_2_true =
+            mapping.submaps()[1].T_map_S.inverse() * mapping.submaps()[2].T_map_S;
+        Eigen::Isometry3f T_1_2_guess = T_1_2_true;
+        T_1_2_guess.translation().x() += 0.3f;
+        const auto loop_1_2 = mapping.register_and_add_loop_edge(1U, 2U, T_1_2_guess, true);
+        ASSERT_TRUE(loop_1_2.has_value());
+        EXPECT_TRUE(loop_1_2->verified);
+        EXPECT_EQ(mapping.submaps()[2].registration_cloud, cached_cloud);
+        EXPECT_EQ(mapping.submaps()[2].registration_kdtree, cached_tree);
 
         mapping.flush();
     } catch (const sycl::exception& e) {
