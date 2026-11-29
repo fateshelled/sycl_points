@@ -60,6 +60,11 @@ def generate_launch_description():
                 default_value="warn",
                 description="Frontend node log level.",
             ),
+            DeclareLaunchArgument(
+                "rviz2_config",
+                default_value=os.path.join(package_dir, "rviz2", "rviz2_slam.rviz"),
+                description="Path to RViz2 configuration file.",
+            ),
         ]
     )
     odometry_launches = [
@@ -67,6 +72,7 @@ def generate_launch_description():
             PythonLaunchDescriptionSource(str(launch_dir / filename)),
             launch_arguments=[
                 ("log_level", LaunchConfiguration("frontend/log_level")),
+                ("rviz2_config", LaunchConfiguration("rviz2_config")),
             ],
             condition=IfCondition(EqualsSubstitution(frontend, name)),
         )

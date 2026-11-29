@@ -89,6 +89,11 @@ def generate_launch_description():
                 default_value="1",
                 description="QoS depth of the frontend MappingScan publisher",
             ),
+            DeclareLaunchArgument(
+                "rviz2_config",
+                default_value=os.path.join(package_dir, "rviz2", "rviz2_lio.rviz"),
+                description="Path to RViz2 configuration file",
+            ),
         ]
     )
     use_sim_time = LaunchConfiguration("use_sim_time")
@@ -222,7 +227,7 @@ def generate_launch_description():
     rviz = Node(
         package="rviz2",
         executable="rviz2",
-        arguments=["-d", os.path.join(package_dir, "rviz2", "rviz2_lio.rviz")],
+        arguments=["-d", LaunchConfiguration("rviz2_config")],
         condition=IfCondition(LaunchConfiguration("rviz2")),
     )
 
