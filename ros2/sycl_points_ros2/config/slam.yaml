@@ -28,4 +28,23 @@ global_mapping:
     backend/registration/max_translation_change: 0.5
     backend/registration/max_rotation_change_deg: 2.0
 
+    backend/loop/inlier_ratio_threshold: 0.5
+    backend/loop/max_translation_change: 5.0
+    backend/loop/max_rotation_change_deg: 20.0
+
+    backend/graph/odom_fallback_sigma_rotation: 0.05
+    backend/graph/odom_fallback_sigma_translation: 0.1
+    backend/graph/gicp_information_scale: 1.0
+    backend/graph/max_iterations: 30
+    backend/graph/max_inner_iterations: 10
+    backend/graph/init_lambda: 0.0001
+    backend/graph/min_lambda: 0.000000001
+    backend/graph/max_lambda: 1000000000.0
+    backend/graph/lambda_factor: 10.0
+    backend/graph/convergence_rotation: 0.00001
+    backend/graph/convergence_translation: 0.00001
+    backend/graph/convergence_relative_cost: 0.0000001
+    backend/graph/robust_loss: "none"
+    backend/graph/robust_scale: 1.0
+
     backend/output_directory: ""

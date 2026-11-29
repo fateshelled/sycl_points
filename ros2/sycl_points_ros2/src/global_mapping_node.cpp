@@ -96,8 +96,52 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
         "backend/registration/max_translation_change", params.mapping.registration_max_translation_change));
     params.mapping.registration_max_rotation_change_deg = static_cast<float>(node->declare_parameter<double>(
         "backend/registration/max_rotation_change_deg", params.mapping.registration_max_rotation_change_deg));
+    params.mapping.loop_inlier_ratio_threshold = static_cast<float>(node->declare_parameter<double>(
+        "backend/loop/inlier_ratio_threshold", params.mapping.loop_inlier_ratio_threshold));
+    params.mapping.loop_max_translation_change = static_cast<float>(node->declare_parameter<double>(
+        "backend/loop/max_translation_change", params.mapping.loop_max_translation_change));
+    params.mapping.loop_max_rotation_change_deg = static_cast<float>(node->declare_parameter<double>(
+        "backend/loop/max_rotation_change_deg", params.mapping.loop_max_rotation_change_deg));
+    params.mapping.odom_fallback_sigma_rotation = static_cast<float>(node->declare_parameter<double>(
+        "backend/graph/odom_fallback_sigma_rotation", params.mapping.odom_fallback_sigma_rotation));
+    params.mapping.odom_fallback_sigma_translation = static_cast<float>(node->declare_parameter<double>(
+        "backend/graph/odom_fallback_sigma_translation", params.mapping.odom_fallback_sigma_translation));
+    params.mapping.gicp_information_scale = static_cast<float>(
+        node->declare_parameter<double>("backend/graph/gicp_information_scale", params.mapping.gicp_information_scale));
+    const int64_t graph_max_iterations = node->declare_parameter<int64_t>(
+        "backend/graph/max_iterations", static_cast<int64_t>(params.mapping.graph_solver.max_iterations));
+    const int64_t graph_max_inner_iterations = node->declare_parameter<int64_t>(
+        "backend/graph/max_inner_iterations", static_cast<int64_t>(params.mapping.graph_solver.max_inner_iterations));
+    params.mapping.graph_solver.init_lambda =
+        node->declare_parameter<double>("backend/graph/init_lambda", params.mapping.graph_solver.init_lambda);
+    params.mapping.graph_solver.min_lambda =
+        node->declare_parameter<double>("backend/graph/min_lambda", params.mapping.graph_solver.min_lambda);
+    params.mapping.graph_solver.max_lambda =
+        node->declare_parameter<double>("backend/graph/max_lambda", params.mapping.graph_solver.max_lambda);
+    params.mapping.graph_solver.lambda_factor =
+        node->declare_parameter<double>("backend/graph/lambda_factor", params.mapping.graph_solver.lambda_factor);
+    params.mapping.graph_solver.convergence_rotation = node->declare_parameter<double>(
+        "backend/graph/convergence_rotation", params.mapping.graph_solver.convergence_rotation);
+    params.mapping.graph_solver.convergence_translation = node->declare_parameter<double>(
+        "backend/graph/convergence_translation", params.mapping.graph_solver.convergence_translation);
+    params.mapping.graph_solver.convergence_relative_cost = node->declare_parameter<double>(
+        "backend/graph/convergence_relative_cost", params.mapping.graph_solver.convergence_relative_cost);
+    const std::string graph_robust_loss = node->declare_parameter<std::string>("backend/graph/robust_loss", "none");
+    params.mapping.graph_solver.robust_scale =
+        node->declare_parameter<double>("backend/graph/robust_scale", params.mapping.graph_solver.robust_scale);
     params.mapping.output_directory =
         node->declare_parameter<std::string>("backend/output_directory", params.mapping.output_directory);
+
+    if (graph_max_iterations <= 0) {
+        throw std::invalid_argument("backend/graph/max_iterations must be positive");
+    }
+    if (graph_max_inner_iterations <= 0) {
+        throw std::invalid_argument("backend/graph/max_inner_iterations must be positive");
+    }
+    params.mapping.graph_solver.max_iterations = static_cast<size_t>(graph_max_iterations);
+    params.mapping.graph_solver.max_inner_iterations = static_cast<size_t>(graph_max_inner_iterations);
+    params.mapping.graph_solver.robust_loss =
+        algorithms::graph::pose_graph_robust_loss_from_string(graph_robust_loss);
 
     const int64_t initial_capacity = node->declare_parameter<int64_t>(
         "backend/submap/initial_capacity", static_cast<int64_t>(params.mapping.initial_capacity));
@@ -213,6 +257,7 @@ public:
             // The executor completes in-flight callbacks before destruction; this lock only guards the queue.
             std::lock_guard<std::mutex> lock(this->scan_queue_mutex_);
             this->mapping_->flush();
+            this->log_optimization_warning();
             this->save_global_map();
             this->log_diagnostics();
             this->log_processing_times();
@@ -337,6 +382,7 @@ private:
     void start_new_session() {
         try {
             this->mapping_->flush();
+            this->log_optimization_warning();
         } catch (const std::exception& e) {
             RCLCPP_WARN(this->get_logger(), "Failed to finalize the previous mapping session: %s", e.what());
         }
@@ -345,6 +391,7 @@ private:
         ++this->session_resets_;
         this->map_published_ = false;
         this->last_published_submap_count_ = 0U;
+        this->last_published_graph_revision_ = 0U;
 
         auto params = this->parameters_.mapping;
         params.output_directory = this->session_output_directory();
@@ -390,6 +437,17 @@ private:
                         this->map_cloud_->size());
         } catch (const std::exception& e) {
             RCLCPP_ERROR(this->get_logger(), "Failed to save the global map: %s", e.what());
+        }
+    }
+
+    void log_optimization_warning() const {
+        const auto& opt = this->mapping_->last_optimization_result();
+        if (!opt.valid()) {
+            RCLCPP_WARN(this->get_logger(),
+                        "Pose graph optimization finished with invalid status=%s (iterations=%zu, initial_cost=%.3f, "
+                        "final_cost=%.3f); keeping previous submap poses",
+                        algorithms::graph::PoseGraphSolverResult::status_name(opt.status), opt.iterations,
+                        opt.initial_cost, opt.final_cost);
         }
     }
 
@@ -456,9 +514,11 @@ private:
             }
         }
 
-        // Rebuild the assembled cloud only when a new submap was finalized.
+        // Rebuild the assembled cloud when a new submap is finalized or the pose graph updates.
         const size_t finalized_submaps = this->mapping_->finalized_submap_count();
-        if ((!this->map_published_ || finalized_submaps != this->last_published_submap_count_) &&
+        const uint64_t graph_revision = this->mapping_->graph_revision();
+        if ((!this->map_published_ || finalized_submaps != this->last_published_submap_count_ ||
+             graph_revision != this->last_published_graph_revision_) &&
             this->mapping_->build_map_cloud(*this->map_cloud_,
                                             static_cast<float>(this->parameters_.output_voxel_size))) {
             std_msgs::msg::Header header;
@@ -467,6 +527,7 @@ private:
             this->map_pub_->publish(*toROS2msg(*this->map_cloud_, header));
             this->map_published_ = true;
             this->last_published_submap_count_ = finalized_submaps;
+            this->last_published_graph_revision_ = graph_revision;
         }
         this->last_publish_time_ = now;
     }
@@ -496,11 +557,13 @@ private:
         const auto& stats = this->mapping_->submaps();
         const auto storage = this->mapping_->storage_snapshot();
         RCLCPP_INFO(this->get_logger(),
-                    "Global mapping stopped: received=%lu processed=%lu submaps=%zu edges=%zu gaps=%lu "
-                    "dropped[queue=%lu frame=%lu stamp=%lu deskew=%lu pose=%lu empty=%lu] resets=%lu "
+                    "Global mapping stopped: received=%lu processed=%lu submaps=%zu edges=%zu graph_revision=%lu "
+                    "gaps=%lu dropped[queue=%lu frame=%lu stamp=%lu deskew=%lu pose=%lu empty=%lu] resets=%lu "
                     "storage[active=%zu/%zu old=%zu/%zu rehash_failures=%lu insertion_failures=%lu]",
                     static_cast<unsigned long>(this->received_), static_cast<unsigned long>(this->processed_),
-                    stats.size(), this->mapping_->edges().size(), static_cast<unsigned long>(this->sequence_gaps_),
+                    stats.size(), this->mapping_->edges().size(),
+                    static_cast<unsigned long>(this->mapping_->graph_revision()),
+                    static_cast<unsigned long>(this->sequence_gaps_),
                     static_cast<unsigned long>(this->dropped_queue_),
                     static_cast<unsigned long>(this->dropped_frame_mismatch_),
                     static_cast<unsigned long>(this->dropped_stamp_), static_cast<unsigned long>(this->dropped_deskew_),
@@ -518,15 +581,15 @@ private:
         for (const auto& [process_name, time] : frame.pipeline_processing_times) {
             this->add_delta_time(process_name, time);
         }
-        this->add_delta_time("6. publish ROS 2 msg", publish_time);
-        this->add_delta_time("7. total", total_time);
+        this->add_delta_time("7. publish ROS 2 msg", publish_time);
+        this->add_delta_time("8. total", total_time);
 
         this->print_processing_times("0. from ROS 2 msg", frame.dt_from_ros2_msg);
         for (const auto& [process_name, time] : frame.pipeline_processing_times) {
             this->print_processing_times(process_name, time);
         }
-        this->print_processing_times("6. publish ROS 2 msg", publish_time);
-        this->print_processing_times("7. total", total_time);
+        this->print_processing_times("7. publish ROS 2 msg", publish_time);
+        this->print_processing_times("8. total", total_time);
         RCLCPP_INFO(this->get_logger(), "");
     }
 
@@ -632,6 +695,7 @@ private:
     rclcpp::Time last_publish_time_{0, 0, RCL_ROS_TIME};
     bool map_published_ = false;
     size_t last_published_submap_count_ = 0U;
+    uint64_t last_published_graph_revision_ = 0U;
 };
 
 }  // namespace sycl_points::ros2

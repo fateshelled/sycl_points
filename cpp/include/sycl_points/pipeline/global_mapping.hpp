@@ -19,6 +19,7 @@
 
 #include "sycl_points/algorithms/feature/covariance.hpp"
 #include "sycl_points/algorithms/filter/voxel_downsampling.hpp"
+#include "sycl_points/algorithms/graph/pose_graph_solver.hpp"
 #include "sycl_points/algorithms/knn/kdtree.hpp"
 #include "sycl_points/algorithms/mapping/occupancy_grid_map.hpp"
 #include "sycl_points/algorithms/registration/registration.hpp"
@@ -54,6 +55,20 @@ struct GlobalMappingParams {
     float registration_max_translation_change = 0.5f;
     /// @brief Maximum rotation change from the frontend relative pose in degrees.
     float registration_max_rotation_change_deg = 2.0f;
+    /// @brief Minimum inlier ratio of an accepted loop-closure registration.
+    float loop_inlier_ratio_threshold = 0.5f;
+    /// @brief Maximum translation change from the initial loop guess in meters.
+    float loop_max_translation_change = 5.0f;
+    /// @brief Maximum rotation change from the initial loop guess in degrees.
+    float loop_max_rotation_change_deg = 20.0f;
+    /// @brief Fallback rotation sigma [rad] when GICP registration fails or cannot provide a Hessian.
+    float odom_fallback_sigma_rotation = 0.05f;
+    /// @brief Fallback translation sigma [m] when GICP registration fails or cannot provide a Hessian.
+    float odom_fallback_sigma_translation = 0.1f;
+    /// @brief Scale multiplier applied to the GICP Hessian when forming edge information matrices.
+    float gicp_information_scale = 1.0f;
+    /// @brief Sparse pose-graph optimizer parameters.
+    algorithms::graph::PoseGraphSolverParams graph_solver;
     /// @brief Directory for saved submaps. Empty disables persistence.
     std::string output_directory;
 };
@@ -74,19 +89,25 @@ struct SubmapRecord {
     size_t num_points = 0U;
 };
 
-/// @brief Measurement connecting two adjacent submaps.
+/// @brief Measurement connecting two submaps.
 struct MappingEdge {
-    enum class Kind { GICP, OdomFallback };
+    enum class Kind { GICP, OdomFallback, LoopGICP };
 
     size_t from = 0U;
     size_t to = 0U;
     Kind kind = Kind::OdomFallback;
     bool verified = false;
     Eigen::Isometry3f Z = Eigen::Isometry3f::Identity();
+    Eigen::Matrix<double, 6, 6> information = Eigen::Matrix<double, 6, 6>::Identity();
+    bool has_gicp_information = false;
     float inlier_ratio = 0.0f;
     float translation_change = 0.0f;
     float rotation_change_deg = 0.0f;
     float error = 0.0f;
+
+    bool is_loop() const { return this->kind == Kind::LoopGICP; }
+
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
 
 /// @brief Builds segment submaps from accepted frontend scans and connects adjacent submaps.
@@ -161,7 +182,7 @@ public:
         }
     }
 
-    /// @brief Finalize the submaps that are still in progress.
+    /// @brief Finalize the submaps that are still in progress and optimize the pose graph.
     /// @note After this call the object must not be reused.
     void flush() {
         this->clear_current_processing_time();
@@ -175,6 +196,17 @@ public:
             time_utils::measure_execution([&]() { this->finalize_active_submap(); }, dt_finalize);
         }
         this->add_delta_time(ProcessName::finalize_submap, dt_finalize);
+
+        this->optimize_pose_graph();
+
+        if (this->metadata_dirty_ && !this->params_.output_directory.empty()) {
+            for (const auto& record : this->submaps_) {
+                if (record.finalized) {
+                    this->save_submap_metadata(record);
+                }
+            }
+            this->metadata_dirty_ = false;
+        }
     }
 
     /// @brief Assemble the finalized submaps into one point cloud in the map frame.
@@ -256,6 +288,176 @@ public:
     }
     const std::vector<MappingEdge>& edges() const { return this->edges_; }
     const GlobalMappingParams& params() const { return this->params_; }
+    uint64_t graph_revision() const { return this->graph_revision_; }
+    const algorithms::graph::PoseGraphSolverResult& last_optimization_result() const {
+        return this->last_optimization_result_;
+    }
+
+    /// @brief Add a pre-computed non-adjacent (loop) edge between finalized submaps and optionally
+    ///        solve the pose graph.
+    /// @note Both endpoints must be finalized submaps with valid PSD, non-zero information matrices.
+    ///       When `optimize_now` is true, optimization runs synchronously in the calling thread over
+    ///       all submaps (cost grows with submap and edge count). Pass `optimize_now = false` to batch
+    ///       multiple edges before calling `optimize_pose_graph()`.
+    bool add_loop_edge(const size_t from_id, const size_t to_id, const Eigen::Isometry3f& Z_from_to,
+                       const Eigen::Matrix<double, 6, 6>& information, const bool optimize_now = true) {
+        if (from_id >= this->submaps_.size() || to_id >= this->submaps_.size() || from_id == to_id ||
+            !this->submaps_[from_id].finalized || !this->submaps_[to_id].finalized ||
+            !this->submaps_[from_id].has_T_map || !this->submaps_[to_id].has_T_map ||
+            !Z_from_to.matrix().allFinite()) {
+            return false;
+        }
+        const auto sanitized_info =
+            algorithms::graph::PoseGraphSolver::sanitize_information_matrix(information, true);
+        if (!sanitized_info.has_value()) {
+            return false;
+        }
+
+        MappingEdge edge;
+        edge.from = from_id;
+        edge.to = to_id;
+        edge.kind = MappingEdge::Kind::LoopGICP;
+        edge.verified = true;
+        edge.Z = Z_from_to;
+        edge.information = *sanitized_info;
+        edge.has_gicp_information = true;
+        this->edges_.push_back(edge);
+        this->metadata_dirty_ = true;
+
+        if (optimize_now) {
+            this->optimize_pose_graph();
+        }
+        return true;
+    }
+
+    /// @brief Register two finalized submap clouds via GICP and add a loop edge if verified with a
+    ///        valid GICP-derived information matrix.
+    /// @note When `optimize_now` is true, optimization runs synchronously in the calling thread over
+    ///       all submaps. Pass `optimize_now = false` to batch multiple loop additions.
+    std::optional<MappingEdge> register_and_add_loop_edge(const size_t from_id, const size_t to_id,
+                                                          const Eigen::Isometry3f& initial_Z_from_to,
+                                                          const bool optimize_now = true) {
+        if (from_id >= this->submaps_.size() || to_id >= this->submaps_.size() || from_id == to_id ||
+            !this->submaps_[from_id].finalized || !this->submaps_[to_id].finalized ||
+            !this->submaps_[from_id].has_T_map || !this->submaps_[to_id].has_T_map ||
+            !initial_Z_from_to.matrix().allFinite()) {
+            return std::nullopt;
+        }
+
+        const PointCloudShared* from_cloud = this->find_finalized_cloud(from_id);
+        const PointCloudShared* to_cloud = this->find_finalized_cloud(to_id);
+        if (from_cloud == nullptr || to_cloud == nullptr) {
+            return std::nullopt;
+        }
+
+        const MappingEdge edge = this->register_submap_pair(from_id, to_id, *from_cloud, *to_cloud, initial_Z_from_to,
+                                                            MappingEdge::Kind::LoopGICP);
+        if (!edge.verified || !edge.has_gicp_information) {
+            return std::nullopt;
+        }
+
+        this->edges_.push_back(edge);
+        this->metadata_dirty_ = true;
+        if (optimize_now) {
+            this->optimize_pose_graph();
+        }
+        return edge;
+    }
+
+    /// @brief Solve the submap pose graph synchronously in the current processing thread.
+    /// @note Runtime scales with the total number of submaps and edges; call at loop closure or
+    ///       flush() rather than per scan.
+    algorithms::graph::PoseGraphSolverResult optimize_pose_graph() {
+        algorithms::graph::PoseGraphSolverResult result;
+        double dt_optimize = 0.0;
+        time_utils::measure_execution(
+            [&]() {
+                if (this->submaps_.size() < 2U || this->edges_.empty()) {
+                    result.status = algorithms::graph::PoseGraphSolverResult::Status::CONVERGED;
+                    result.converged = true;
+                    return;
+                }
+
+                std::vector<Eigen::Isometry3d> poses(this->submaps_.size(), Eigen::Isometry3d::Identity());
+                for (size_t i = 0; i < this->submaps_.size(); ++i) {
+                    if (!this->submaps_[i].has_T_map) {
+                        result.status = algorithms::graph::PoseGraphSolverResult::Status::INVALID_INPUT;
+                        return;
+                    }
+                    poses[i] = this->submaps_[i].T_map_S.cast<double>();
+                    algorithms::graph::detail::normalize_isometry_d(poses[i]);
+                }
+
+                std::vector<algorithms::graph::PoseGraphEdge> graph_edges;
+                graph_edges.reserve(this->edges_.size());
+                std::vector<bool> node_has_edge(this->submaps_.size(), false);
+                const bool robust_enabled =
+                    this->params_.graph_solver.robust_loss != algorithms::graph::PoseGraphRobustLoss::NONE;
+                for (const auto& edge : this->edges_) {
+                    if (edge.from >= this->submaps_.size() || edge.to >= this->submaps_.size() ||
+                        edge.from == edge.to) {
+                        continue;
+                    }
+                    algorithms::graph::PoseGraphEdge ge;
+                    ge.from = edge.from;
+                    ge.to = edge.to;
+                    ge.Z = edge.Z.cast<double>();
+                    algorithms::graph::detail::normalize_isometry_d(ge.Z);
+                    ge.information = edge.information;
+                    ge.use_robust_loss = edge.is_loop() && robust_enabled;
+                    graph_edges.push_back(ge);
+                    node_has_edge[edge.from] = true;
+                    node_has_edge[edge.to] = true;
+                }
+
+                algorithms::graph::PoseGraphSolver solver(this->params_.graph_solver);
+                result = solver.optimize(poses, graph_edges, {0U});
+                if (result.valid() && result.accepted_steps > 0U) {
+                    auto pose_changed = [](const Eigen::Isometry3f& a, const Eigen::Isometry3f& b) {
+                        const float dt = (a.translation() - b.translation()).norm();
+                        const float dr =
+                            std::abs(Eigen::AngleAxisf(a.linear().transpose() * b.linear()).angle());
+                        return dt > kPoseChangeTranslationEps || dr > kPoseChangeRotationEps;
+                    };
+
+                    bool any_pose_changed = false;
+                    for (size_t i = 0; i < this->submaps_.size(); ++i) {
+                        const Eigen::Isometry3f next_T = poses[i].cast<float>();
+                        if (!this->submaps_[i].has_T_map || pose_changed(this->submaps_[i].T_map_S, next_T)) {
+                            any_pose_changed = true;
+                        }
+                        this->submaps_[i].T_map_S = next_T;
+                        this->submaps_[i].has_T_map = true;
+                    }
+
+                    // Keep an unconnected active submap in an overlap window aligned with its predecessor.
+                    if (this->old_map_ != nullptr && this->active_map_ != nullptr &&
+                        this->active_id_ < this->submaps_.size() && this->old_id_ < this->submaps_.size() &&
+                        this->active_id_ != this->old_id_ && !node_has_edge[this->active_id_]) {
+                        const auto& old_record = this->submaps_[this->old_id_];
+                        auto& active_record = this->submaps_[this->active_id_];
+                        if (old_record.has_T_map) {
+                            const Eigen::Isometry3f propagated =
+                                old_record.T_map_S * (old_record.T_odom_S.inverse() * active_record.T_odom_S);
+                            if (!active_record.has_T_map || pose_changed(active_record.T_map_S, propagated)) {
+                                any_pose_changed = true;
+                            }
+                            active_record.T_map_S = propagated;
+                            active_record.has_T_map = true;
+                        }
+                    }
+
+                    if (any_pose_changed) {
+                        ++this->graph_revision_;
+                        this->metadata_dirty_ = true;
+                    }
+                }
+            },
+            dt_optimize);
+        this->add_delta_time(ProcessName::optimize_graph, dt_optimize);
+        this->last_optimization_result_ = result;
+        return result;
+    }
 
     const auto& get_current_processing_time() const { return this->current_processing_time_; }
     const auto& get_total_processing_times() const { return this->total_processing_times_; }
@@ -313,6 +515,32 @@ private:
         if (this->params_.covariance_neighbor_num < 4U) {
             throw std::invalid_argument("GlobalMappingParams::covariance_neighbor_num must be at least 4");
         }
+        if (!std::isfinite(this->params_.odom_fallback_sigma_rotation) ||
+            this->params_.odom_fallback_sigma_rotation <= 0.0f) {
+            throw std::invalid_argument("GlobalMappingParams::odom_fallback_sigma_rotation must be positive");
+        }
+        if (!std::isfinite(this->params_.odom_fallback_sigma_translation) ||
+            this->params_.odom_fallback_sigma_translation <= 0.0f) {
+            throw std::invalid_argument("GlobalMappingParams::odom_fallback_sigma_translation must be positive");
+        }
+        if (!std::isfinite(this->params_.gicp_information_scale) ||
+            this->params_.gicp_information_scale <= 0.0f) {
+            throw std::invalid_argument("GlobalMappingParams::gicp_information_scale must be positive");
+        }
+        if (!std::isfinite(this->params_.loop_inlier_ratio_threshold) ||
+            this->params_.loop_inlier_ratio_threshold < 0.0f ||
+            this->params_.loop_inlier_ratio_threshold > 1.0f) {
+            throw std::invalid_argument("GlobalMappingParams::loop_inlier_ratio_threshold must be in [0, 1]");
+        }
+        if (!std::isfinite(this->params_.loop_max_translation_change) ||
+            this->params_.loop_max_translation_change <= 0.0f) {
+            throw std::invalid_argument("GlobalMappingParams::loop_max_translation_change must be positive");
+        }
+        if (!std::isfinite(this->params_.loop_max_rotation_change_deg) ||
+            this->params_.loop_max_rotation_change_deg <= 0.0f) {
+            throw std::invalid_argument("GlobalMappingParams::loop_max_rotation_change_deg must be positive");
+        }
+        algorithms::graph::PoseGraphSolver validate_solver(this->params_.graph_solver);
     }
 
     void create_map(std::unique_ptr<algorithms::mapping::OccupancyGridMap>& map) {
@@ -508,27 +736,36 @@ private:
         this->save_submap(record, cloud);
     }
 
-    MappingEdge estimate_adjacent_edge(const size_t from_id, const size_t to_id, const PointCloudShared& from_cloud,
-                                       algorithms::mapping::OccupancyGridMap* to_map) {
+    const PointCloudShared* find_finalized_cloud(const size_t submap_id) const {
+        for (const auto& entry : this->clouds_) {
+            if (entry.first == submap_id) {
+                return &entry.second;
+            }
+        }
+        return nullptr;
+    }
+
+    Eigen::Matrix<double, 6, 6> fallback_information() const {
+        return algorithms::graph::PoseGraphSolver::make_diagonal_information(
+            static_cast<double>(this->params_.odom_fallback_sigma_rotation),
+            static_cast<double>(this->params_.odom_fallback_sigma_translation));
+    }
+
+    MappingEdge register_submap_pair(const size_t from_id, const size_t to_id, const PointCloudShared& from_cloud,
+                                     const PointCloudShared& to_cloud, const Eigen::Isometry3f& initial_Z_from_to,
+                                     const MappingEdge::Kind gicp_kind) {
         MappingEdge edge;
         edge.from = from_id;
         edge.to = to_id;
+        edge.Z = initial_Z_from_to;
+        edge.information = this->fallback_information();
+        edge.has_gicp_information = false;
 
-        const Eigen::Isometry3f odom_relative =
-            this->submaps_[from_id].T_odom_S.inverse() * this->submaps_[to_id].T_odom_S;
-        edge.Z = odom_relative;
-
-        if (to_map == nullptr || from_cloud.size() < 4U) {
+        if (from_cloud.size() < 4U || to_cloud.size() < 4U) {
             return edge;
         }
 
-        PointCloudShared to_cloud(this->queue_);
-        to_map->extract_all_points(to_cloud);
-        if (to_cloud.size() < 4U) {
-            return edge;
-        }
-
-        // Lightweight clouds keep adjacent registration bounded and suppress density differences.
+        // Lightweight clouds keep registration bounded and suppress density differences.
         algorithms::filter::VoxelGrid grid(this->queue_, this->params_.registration_voxel_size);
         PointCloudShared source(this->queue_);
         PointCloudShared target(this->queue_);
@@ -547,11 +784,11 @@ private:
         algorithms::registration::Registration registration(this->queue_);
         algorithms::registration::RegistrationResult result;
         // align() returns T_target_source, so the initial guess must map from the source frame to the target frame.
-        const Eigen::Isometry3f guess = odom_relative.inverse();
+        const Eigen::Isometry3f guess = initial_Z_from_to.inverse();
         try {
             result = registration.align(source, target, *target_tree, guess.matrix());
         } catch (const std::exception&) {
-            // Keep the chain connected through the frontend relative pose.
+            // Keep the chain connected through the initial relative pose.
             return edge;
         }
 
@@ -560,20 +797,89 @@ private:
         edge.error = result.error;
 
         const Eigen::Isometry3f measured = result.T;  // T_target_source
-        const Eigen::Isometry3f delta = odom_relative * measured;
+        const Eigen::Isometry3f delta = initial_Z_from_to * measured;
         edge.translation_change = delta.translation().norm();
         constexpr float kRadToDeg = 57.29577951308232f;
         edge.rotation_change_deg = Eigen::AngleAxisf(delta.rotation()).angle() * kRadToDeg;
 
-        edge.verified = result.converged && edge.inlier_ratio >= this->params_.registration_inlier_ratio_threshold &&
-                        edge.translation_change <= this->params_.registration_max_translation_change &&
-                        edge.rotation_change_deg <= this->params_.registration_max_rotation_change_deg;
-        edge.kind = edge.verified ? MappingEdge::Kind::GICP : MappingEdge::Kind::OdomFallback;
+        const bool is_loop = (gicp_kind == MappingEdge::Kind::LoopGICP);
+        const float inlier_threshold =
+            is_loop ? this->params_.loop_inlier_ratio_threshold : this->params_.registration_inlier_ratio_threshold;
+        const float max_translation_change =
+            is_loop ? this->params_.loop_max_translation_change : this->params_.registration_max_translation_change;
+        const float max_rotation_change_deg = is_loop ? this->params_.loop_max_rotation_change_deg
+                                                      : this->params_.registration_max_rotation_change_deg;
+
+        edge.verified = result.converged && edge.inlier_ratio >= inlier_threshold &&
+                        edge.translation_change <= max_translation_change &&
+                        edge.rotation_change_deg <= max_rotation_change_deg;
+        edge.kind = edge.verified ? gicp_kind : MappingEdge::Kind::OdomFallback;
         if (edge.verified) {
-            // The chain uses T_from_to, while align() measured T_to_from.
+            // The graph edge uses T_from_to, while align() measured T_to_from.
             edge.Z = measured.inverse();
+
+            algorithms::registration::LinearizedResult final_lin;
+            final_lin.H = result.H_raw;
+            final_lin.error = result.error_raw;
+            final_lin.inlier = result.inlier;
+            try {
+                final_lin = registration.compute_linearized_result(source, target, *target_tree, measured.matrix());
+            } catch (const std::exception&) {
+                // Fall back to the last iteration's linearization from align().
+            }
+
+            const auto s_sq = algorithms::graph::PoseGraphSolver::reduced_chi2_scale(
+                static_cast<double>(final_lin.error), final_lin.inlier);
+            if (s_sq.has_value()) {
+                const double calibrated_scale = static_cast<double>(this->params_.gicp_information_scale) / (*s_sq);
+                const auto info = algorithms::graph::PoseGraphSolver::information_from_gicp_hessian(
+                    final_lin.H, edge.Z, calibrated_scale);
+                if (info.has_value()) {
+                    // Adjacent edges carry a frontend odometry prior, so add fallback_information() to
+                    // keep degenerate directions constrained; loop edges keep pure geometric information.
+                    // Note: this double-counts the odometry prior along well-constrained axes, so keep
+                    // odom_fallback_sigma_* conservative when tuning relative weights.
+                    edge.information = is_loop ? *info : (*info + this->fallback_information());
+                    edge.has_gicp_information = true;
+                }
+            }
+            if (is_loop && !edge.has_gicp_information) {
+                edge.verified = false;
+                edge.kind = MappingEdge::Kind::OdomFallback;
+            }
         }
         return edge;
+    }
+
+    MappingEdge estimate_adjacent_edge(const size_t from_id, const size_t to_id, const PointCloudShared& from_cloud,
+                                       algorithms::mapping::OccupancyGridMap* to_map) {
+        const Eigen::Isometry3f odom_relative =
+            this->submaps_[from_id].T_odom_S.inverse() * this->submaps_[to_id].T_odom_S;
+        if (to_map == nullptr || from_cloud.size() < 4U) {
+            MappingEdge edge;
+            edge.from = from_id;
+            edge.to = to_id;
+            edge.Z = odom_relative;
+            edge.information = this->fallback_information();
+            return edge;
+        }
+
+        PointCloudShared to_cloud(this->queue_);
+        to_map->extract_all_points(to_cloud);
+        return this->register_submap_pair(from_id, to_id, from_cloud, to_cloud, odom_relative,
+                                          MappingEdge::Kind::GICP);
+    }
+
+    static const char* edge_kind_name(const MappingEdge::Kind kind) {
+        switch (kind) {
+            case MappingEdge::Kind::GICP:
+                return "gicp";
+            case MappingEdge::Kind::OdomFallback:
+                return "odom_fallback";
+            case MappingEdge::Kind::LoopGICP:
+                return "loop_gicp";
+        }
+        return "odom_fallback";
     }
 
     void save_submap(const SubmapRecord& record, const PointCloudShared& cloud) {
@@ -594,6 +900,26 @@ private:
 
             const std::string pcd_path = base.str() + ".pcd";
             PointCloudWriter::writePCD(pcd_path, cloud, true);
+            this->save_submap_metadata(record);
+        } catch (const std::exception&) {
+            // Persistence is best-effort; the submap state machine must keep running.
+        }
+    }
+
+    void save_submap_metadata(const SubmapRecord& record) {
+        if (this->params_.output_directory.empty()) {
+            return;
+        }
+
+        try {
+            std::error_code ec;
+            std::filesystem::create_directories(this->params_.output_directory, ec);
+            if (ec) {
+                return;
+            }
+
+            std::ostringstream base;
+            base << this->params_.output_directory << "/submap_" << std::setw(6) << std::setfill('0') << record.id;
 
             std::ofstream json(base.str() + ".json");
             if (!json) {
@@ -624,13 +950,16 @@ private:
                 }
                 first_edge = false;
                 json << "\n    {\"from\": " << edge.from << ", \"to\": " << edge.to << ", \"kind\": \""
-                     << (edge.kind == MappingEdge::Kind::GICP ? "gicp" : "odom_fallback") << "\""
+                     << edge_kind_name(edge.kind) << "\""
                      << ", \"verified\": " << (edge.verified ? "true" : "false")
+                     << ", \"has_gicp_information\": " << (edge.has_gicp_information ? "true" : "false")
                      << ", \"inlier_ratio\": " << edge.inlier_ratio
                      << ", \"translation_change\": " << edge.translation_change
                      << ", \"rotation_change_deg\": " << edge.rotation_change_deg << ", \"error\": " << edge.error
                      << ", \"Z\": ";
                 this->write_matrix_value(json, edge.Z.matrix());
+                json << ", \"information\": ";
+                this->write_matrix_value(json, edge.information);
                 json << "}";
             }
             json << "\n  ]\n}\n";
@@ -645,14 +974,15 @@ private:
         stream << ",\n";
     }
 
-    static void write_matrix_value(std::ostream& stream, const Eigen::Matrix4f& matrix) {
+    template <typename Derived>
+    static void write_matrix_value(std::ostream& stream, const Eigen::MatrixBase<Derived>& matrix) {
         stream << "[";
-        for (int row = 0; row < 4; ++row) {
+        for (Eigen::Index row = 0; row < matrix.rows(); ++row) {
             if (row > 0) {
                 stream << ", ";
             }
             stream << "[";
-            for (int col = 0; col < 4; ++col) {
+            for (Eigen::Index col = 0; col < matrix.cols(); ++col) {
                 if (col > 0) {
                     stream << ", ";
                 }
@@ -713,6 +1043,12 @@ private:
     std::vector<SubmapRecord> submaps_;
     std::vector<MappingEdge> edges_;
     std::deque<std::pair<size_t, PointCloudShared>> clouds_;
+    uint64_t graph_revision_ = 0U;
+    bool metadata_dirty_ = false;
+    algorithms::graph::PoseGraphSolverResult last_optimization_result_;
+
+    static constexpr float kPoseChangeTranslationEps = 1e-5f;  // [m]
+    static constexpr float kPoseChangeRotationEps = 1e-5f;     // [rad]
 
     enum class ProcessName {
         filter_invalid_points = 0,
@@ -720,6 +1056,7 @@ private:
         insert_scan,
         update_submap,
         finalize_submap,
+        optimize_graph,
     };
     const std::map<ProcessName, std::string> pn_map_ = {
         {ProcessName::filter_invalid_points, "1. filter invalid points"},
@@ -727,6 +1064,7 @@ private:
         {ProcessName::insert_scan, "3. insert scan"},
         {ProcessName::update_submap, "4. update submap"},
         {ProcessName::finalize_submap, "5. finalize submap"},
+        {ProcessName::optimize_graph, "6. optimize graph"},
     };
 
     std::map<std::string, double> current_processing_time_;
@@ -735,8 +1073,8 @@ private:
     void clear_current_processing_time() {
         this->current_processing_time_.clear();
         for (const auto& item : this->pn_map_) {
-            // The finalize stage completes only in flush(), so it is not part of a scan.
-            if (item.first == ProcessName::finalize_submap) {
+            // The finalize and graph optimization stages do not run on every scan.
+            if (item.first == ProcessName::finalize_submap || item.first == ProcessName::optimize_graph) {
                 continue;
             }
             this->current_processing_time_[item.second] = 0.0;

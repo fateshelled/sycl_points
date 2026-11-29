@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <Eigen/Dense>
 #include <Eigen/Geometry>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -97,10 +100,16 @@ TEST(GlobalMappingTest, SplitsSubmapsAndConnectsAdjacentEdges) {
         // The corrected GICP direction must be accepted, not silently replaced by the odometry fallback.
         EXPECT_EQ(edge.kind, sycl_points::pipeline::MappingEdge::Kind::GICP);
         EXPECT_TRUE(edge.verified);
+        EXPECT_TRUE(edge.has_gicp_information);
+        EXPECT_TRUE(edge.information.allFinite());
+        EXPECT_TRUE(edge.information.isApprox(edge.information.transpose(), 1e-9));
+        const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> eig(edge.information);
+        EXPECT_GT(eig.eigenvalues().minCoeff(), 0.0);
+        EXPECT_GT(eig.eigenvalues().maxCoeff(), 0.0);
         EXPECT_TRUE(edge.Z.matrix().allFinite());
         // Submap 1 starts at scan 1 (0.5 m ahead), so the chain must place it at +0.5 m.
         EXPECT_NEAR(edge.Z.translation().x(), 0.5f, 0.1f);
-        EXPECT_TRUE(mapping.submaps()[1].T_map_S.matrix().isApprox((T_odom_S0 * edge.Z).matrix(), 1e-5f));
+        EXPECT_TRUE(mapping.submaps()[1].T_map_S.matrix().isApprox((T_odom_S0 * edge.Z).matrix(), 1e-4f));
 
         sycl_points::PointCloudShared map_cloud(queue);
         EXPECT_TRUE(mapping.build_map_cloud(map_cloud, 0.2f));
@@ -135,7 +144,143 @@ TEST(GlobalMappingTest, SavesSubmapPointCloudAndMetadata) {
         EXPECT_TRUE(std::filesystem::exists(output_directory / "submap_000000.pcd"));
         EXPECT_TRUE(std::filesystem::exists(output_directory / "submap_000000.json"));
 
+        std::ifstream json_file(output_directory / "submap_000000.json");
+        std::stringstream buffer;
+        buffer << json_file.rdbuf();
+        const std::string json_text = buffer.str();
+        EXPECT_NE(json_text.find("\"has_gicp_information\""), std::string::npos);
+        EXPECT_NE(json_text.find("\"information\""), std::string::npos);
+
         std::filesystem::remove_all(output_directory, ec);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(GlobalMappingTest, OptimizesPoseGraphOnLoopEdgeAndUpdatesMapAndMetadata) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        const auto output_directory =
+            std::filesystem::temp_directory_path() / "sycl_points_global_mapping_loop_opt_test";
+        std::error_code ec;
+        std::filesystem::remove_all(output_directory, ec);
+
+        auto params = MakeTestParams(output_directory.string());
+        // Keep tight adjacent threshold (0.5 m) and verify loop edges use loop-specific limits.
+        params.registration_max_translation_change = 0.5f;
+        params.loop_max_translation_change = 5.0f;
+        sycl_points::pipeline::GlobalMapping mapping(queue, params);
+
+        for (int i = 0; i < 12 && mapping.finalized_submap_count() < 3U; ++i) {
+            auto cloud = MakePointCloud(queue, MakeScene(0.5f * static_cast<float>(i)));
+            Eigen::Isometry3f T_odom_lidar = Eigen::Isometry3f::Identity();
+            T_odom_lidar.translation() = Eigen::Vector3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
+            mapping.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        ASSERT_GE(mapping.finalized_submap_count(), 3U);
+
+        // Register a verified GICP loop edge between submap 0 and submap 2 with >0.5 m initial error
+        // (would be rejected by adjacent registration_max_translation_change=0.5f, accepted by loop limit).
+        const Eigen::Isometry3f T_0_2_true =
+            mapping.submaps()[0].T_map_S.inverse() * mapping.submaps()[2].T_map_S;
+        Eigen::Isometry3f T_0_2_guess = T_0_2_true;
+        T_0_2_guess.translation().x() += 0.65f;
+        const auto reg_loop = mapping.register_and_add_loop_edge(0U, 2U, T_0_2_guess, true);
+        ASSERT_TRUE(reg_loop.has_value());
+        EXPECT_EQ(reg_loop->kind, sycl_points::pipeline::MappingEdge::Kind::LoopGICP);
+        EXPECT_TRUE(reg_loop->verified);
+        EXPECT_TRUE(reg_loop->has_gicp_information);
+        EXPECT_GT(reg_loop->translation_change, 0.5f);
+        EXPECT_NEAR(reg_loop->Z.translation().x(), T_0_2_true.translation().x(), 0.1f);
+        EXPECT_TRUE(mapping.last_optimization_result().valid());
+
+        // Re-optimizing without pose changes must not spuriously bump graph_revision().
+        const uint64_t rev_stable = mapping.graph_revision();
+        const auto noop_res = mapping.optimize_pose_graph();
+        EXPECT_TRUE(noop_res.valid());
+        EXPECT_EQ(mapping.graph_revision(), rev_stable);
+
+        // Add a strong loop edge pulling submap 2 by +0.20 m along X while an active submap is in
+        // its overlap window (not yet connected by any edge), and verify active submap propagation.
+        const Eigen::Isometry3f before_s1 = mapping.submaps()[1].T_map_S;
+        const Eigen::Isometry3f before_s2 = mapping.submaps()[2].T_map_S;
+        const Eigen::Isometry3f before_active = mapping.submaps().back().T_map_S;
+        Eigen::Isometry3f Z_pull = before_s2;
+        Z_pull.translation().x() += 0.20f;
+        const Eigen::Matrix<double, 6, 6> strong_info =
+            sycl_points::algorithms::graph::PoseGraphSolver::make_diagonal_information(1e-3, 1e-3);
+
+        const uint64_t rev_before_pull = mapping.graph_revision();
+        // Unfinalized active submap or invalid (negative/zero) information matrices must be rejected.
+        const size_t active_id = mapping.submaps().size() - 1U;
+        ASSERT_FALSE(mapping.submaps()[active_id].finalized);
+        EXPECT_FALSE(mapping.add_loop_edge(0U, active_id, Z_pull, strong_info, true));
+        EXPECT_FALSE(mapping.register_and_add_loop_edge(0U, active_id, Z_pull, true).has_value());
+        EXPECT_FALSE(
+            mapping.add_loop_edge(0U, 2U, Z_pull, -0.5 * Eigen::Matrix<double, 6, 6>::Identity(), true));
+        EXPECT_FALSE(mapping.add_loop_edge(0U, 2U, Z_pull, Eigen::Matrix<double, 6, 6>::Zero(), true));
+        EXPECT_EQ(mapping.graph_revision(), rev_before_pull);
+
+        EXPECT_TRUE(mapping.add_loop_edge(0U, 2U, Z_pull, strong_info, true));
+        EXPECT_EQ(mapping.graph_revision(), rev_before_pull + 1U);
+        EXPECT_TRUE(mapping.last_optimization_result().valid());
+        EXPECT_TRUE(mapping.last_optimization_result().converged);
+
+        // Anchor submap 0 stays fixed; intermediate and active submaps move smoothly toward the loop constraint.
+        EXPECT_TRUE(mapping.submaps()[0].T_map_S.matrix().isApprox(Eigen::Matrix4f::Identity(), 1e-5f));
+        EXPECT_GT(mapping.submaps()[1].T_map_S.translation().x(), before_s1.translation().x() + 0.01f);
+        EXPECT_GT(mapping.submaps()[2].T_map_S.translation().x(), before_s2.translation().x() + 0.05f);
+        EXPECT_GT(mapping.submaps().back().T_map_S.translation().x(), before_active.translation().x() + 0.05f);
+
+        const auto correction = mapping.map_to_odom();
+        ASSERT_TRUE(correction.has_value());
+        const auto& active = mapping.submaps().back();
+        EXPECT_TRUE((*correction * active.T_odom_S).matrix().isApprox(active.T_map_S.matrix(), 1e-4f));
+
+        mapping.flush();
+        EXPECT_EQ(mapping.graph_revision(), rev_before_pull + 1U);
+
+        std::ifstream json_s2(output_directory / "submap_000002.json");
+        ASSERT_TRUE(json_s2.is_open());
+        std::stringstream buffer;
+        buffer << json_s2.rdbuf();
+        const std::string json_text = buffer.str();
+        EXPECT_NE(json_text.find("\"loop_gicp\""), std::string::npos);
+        EXPECT_NE(json_text.find("\"information\""), std::string::npos);
+
+        std::filesystem::remove_all(output_directory, ec);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(GlobalMappingTest, RejectsLoopEdgeWithoutValidGicpInformation) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        auto params = MakeTestParams();
+        // Permissive thresholds so only the missing GICP Hessian / zero inliers rejects the bad guess.
+        params.loop_inlier_ratio_threshold = 0.0f;
+        params.loop_max_translation_change = 100.0f;
+        params.loop_max_rotation_change_deg = 180.0f;
+        sycl_points::pipeline::GlobalMapping mapping(queue, params);
+
+        for (int i = 0; i < 12 && mapping.finalized_submap_count() < 3U; ++i) {
+            auto cloud = MakePointCloud(queue, MakeScene(0.5f * static_cast<float>(i)));
+            Eigen::Isometry3f T_odom_lidar = Eigen::Isometry3f::Identity();
+            T_odom_lidar.translation() = Eigen::Vector3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
+            mapping.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        ASSERT_GE(mapping.finalized_submap_count(), 3U);
+
+        const size_t edges_before = mapping.edges().size();
+        Eigen::Isometry3f far_guess = Eigen::Isometry3f::Identity();
+        far_guess.translation() = Eigen::Vector3f(50.0f, 50.0f, 50.0f);
+        EXPECT_FALSE(mapping.register_and_add_loop_edge(0U, 2U, far_guess, true).has_value());
+        EXPECT_EQ(mapping.edges().size(), edges_before);
     } catch (const sycl::exception& e) {
         FAIL() << "SYCL exception caught: " << e.what();
     }
