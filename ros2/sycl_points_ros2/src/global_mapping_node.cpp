@@ -441,9 +441,9 @@ private:
 
         // Persistence is best-effort; a shutdown or session switch must continue on a write failure.
         try {
-            PointCloudShared save_cloud(*this->queue_);
+            std::lock_guard<std::mutex> cloud_lock(this->map_cloud_mutex_);
             const auto voxel_size = static_cast<float>(this->parameters_.output_voxel_size);
-            if (!this->mapping_->build_map_cloud(save_cloud, voxel_size)) {
+            if (!this->mapping_->build_map_cloud(*this->map_cloud_, voxel_size)) {
                 return;
             }
 
@@ -456,8 +456,9 @@ private:
             }
 
             const std::string path = this->parameters_.mapping.output_directory + "/global_map.pcd";
-            PointCloudWriter::writePCD(path, save_cloud, true);
-            RCLCPP_INFO(this->get_logger(), "Saved global map: %s (%zu points)", path.c_str(), save_cloud.size());
+            PointCloudWriter::writePCD(path, *this->map_cloud_, true);
+            RCLCPP_INFO(this->get_logger(), "Saved global map: %s (%zu points)", path.c_str(),
+                        this->map_cloud_->size());
         } catch (const std::exception& e) {
             RCLCPP_ERROR(this->get_logger(), "Failed to save the global map: %s", e.what());
         }
@@ -538,9 +539,9 @@ private:
         size_t session_index = 0U;
         size_t finalized_submaps = 0U;
         uint64_t graph_revision = 0U;
-        bool built = false;
+        sensor_msgs::msg::PointCloud2::SharedPtr msg;
         {
-            std::lock_guard<std::mutex> lock(this->mapping_mutex_);
+            std::unique_lock<std::mutex> mapping_lock(this->mapping_mutex_);
             session_index = this->session_index_;
             finalized_submaps = this->mapping_->finalized_submap_count();
             graph_revision = this->mapping_->graph_revision();
@@ -553,17 +554,21 @@ private:
                 return;
             }
 
-            built = this->mapping_->build_map_cloud(*this->map_cloud_,
-                                                    static_cast<float>(this->parameters_.output_voxel_size));
-        }
+            std::lock_guard<std::mutex> cloud_lock(this->map_cloud_mutex_);
+            const auto voxel_size = static_cast<float>(this->parameters_.output_voxel_size);
+            if (!this->mapping_->build_map_cloud(*this->map_cloud_, voxel_size)) {
+                return;
+            }
+            mapping_lock.unlock();
 
-        if (!built || !this->has_map_subscribers()) {
-            return;
-        }
+            if (!this->has_map_subscribers()) {
+                return;
+            }
 
-        std_msgs::msg::Header header;
-        header.frame_id = this->parameters_.map_frame_id;
-        auto msg = toROS2msg(*this->map_cloud_, header);
+            std_msgs::msg::Header header;
+            header.frame_id = this->parameters_.map_frame_id;
+            msg = toROS2msg(*this->map_cloud_, header);
+        }
 
         // Keep the session check and publishing atomic with respect to a session change.
         std::lock_guard<std::mutex> lock(this->mapping_mutex_);
@@ -721,6 +726,8 @@ private:
 
     std::mutex scan_queue_mutex_;
     std::mutex mapping_mutex_;
+    // If both locks are necessary, lock mapping_mutex_ before map_cloud_mutex_.
+    std::mutex map_cloud_mutex_;
     std::deque<QueuedScan> scan_queue_;
 
     std::map<std::string, std::vector<double>> processing_times_;
