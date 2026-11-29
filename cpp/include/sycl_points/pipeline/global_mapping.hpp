@@ -14,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -115,7 +116,16 @@ struct MappingEdge {
 class GlobalMapping {
 public:
     GlobalMapping(const sycl_utils::DeviceQueue& queue, const GlobalMappingParams& params = GlobalMappingParams())
-        : queue_(queue), params_(params) {
+        : queue_(queue),
+          params_(params),
+          scan_cloud_(queue),
+          adjacent_target_cloud_(queue),
+          registration_source_cloud_(queue),
+          registration_target_cloud_(queue),
+          assembled_map_cloud_(queue),
+          registration_voxel_grid_(queue, params.registration_voxel_size > 0.0f ? params.registration_voxel_size : 1.0f),
+          map_voxel_grid_(queue, params.voxel_size > 0.0f ? params.voxel_size : 1.0f),
+          registration_(queue) {
         this->validate_params();
         this->create_map(this->map_a_);
         this->create_map(this->map_b_);
@@ -136,36 +146,36 @@ public:
         }
 
         // Covariance is estimated once per scan and reused for every submap it contributes to.
-        PointCloudShared scan_cloud(this->queue_, cloud);
+        this->copy_cloud(cloud, this->scan_cloud_);
         {
             double dt_filter = 0.0;
-            time_utils::measure_execution([&]() { this->filter_invalid_points(scan_cloud); }, dt_filter);
+            time_utils::measure_execution([&]() { this->filter_invalid_points(this->scan_cloud_); }, dt_filter);
             this->add_delta_time(ProcessName::filter_invalid_points, dt_filter);
         }
-        if (scan_cloud.size() == 0U) {
+        if (this->scan_cloud_.size() == 0U) {
             return;
         }
         {
             double dt_covariance = 0.0;
-            time_utils::measure_execution([&]() { this->estimate_covariances(scan_cloud); }, dt_covariance);
+            time_utils::measure_execution([&]() { this->estimate_covariances(this->scan_cloud_); }, dt_covariance);
             this->add_delta_time(ProcessName::compute_covariances, dt_covariance);
         }
 
         if (this->active_map_ == nullptr) {
             double dt_start = 0.0;
             time_utils::measure_execution(
-                [&]() { this->start_first_submap(scan_cloud, T_odom_lidar, sequence, stamp); }, dt_start);
+                [&]() { this->start_first_submap(this->scan_cloud_, T_odom_lidar, sequence, stamp); }, dt_start);
             this->add_delta_time(ProcessName::insert_scan, dt_start);
             return;
         }
 
         double dt_insert = 0.0;
-        time_utils::measure_execution([&]() { this->insert_into_active(scan_cloud, T_odom_lidar, sequence, stamp); },
-                                      dt_insert);
+        time_utils::measure_execution(
+            [&]() { this->insert_into_active(this->scan_cloud_, T_odom_lidar, sequence, stamp); }, dt_insert);
 
         if (this->overlap_frames_left_ > 0U) {
-            time_utils::measure_execution([&]() { this->insert_into_old(scan_cloud, T_odom_lidar, sequence, stamp); },
-                                          dt_insert);
+            time_utils::measure_execution(
+                [&]() { this->insert_into_old(this->scan_cloud_, T_odom_lidar, sequence, stamp); }, dt_insert);
             --this->overlap_frames_left_;
             if (this->overlap_frames_left_ == 0U) {
                 // The overlap insert and the old submap finalization share the insert stage.
@@ -177,7 +187,7 @@ public:
         {
             double dt_update = 0.0;
             time_utils::measure_execution(
-                [&]() { this->maybe_start_next_submap(scan_cloud, T_odom_lidar, sequence, stamp); }, dt_update);
+                [&]() { this->maybe_start_next_submap(this->scan_cloud_, T_odom_lidar, sequence, stamp); }, dt_update);
             this->add_delta_time(ProcessName::update_submap, dt_update);
         }
     }
@@ -234,8 +244,7 @@ public:
             return false;
         }
 
-        PointCloudShared assembled(this->queue_);
-        PointCloudShared* target = voxel_size > 0.0f ? &assembled : &result;
+        PointCloudShared* target = voxel_size > 0.0f ? &this->assembled_map_cloud_ : &result;
 
         target->resize_points(total);
         if (with_cov) {
@@ -268,8 +277,8 @@ public:
         }
 
         if (voxel_size > 0.0f) {
-            algorithms::filter::VoxelGrid grid(this->queue_, voxel_size);
-            grid.downsampling(assembled, result);
+            this->map_voxel_grid_.set_voxel_size(voxel_size);
+            this->map_voxel_grid_.downsampling(this->assembled_map_cloud_, result);
         }
         return true;
     }
@@ -613,7 +622,8 @@ private:
 
         cloud.resize_covs(N);
         auto tree = algorithms::knn::KDTree::build(this->queue_, cloud);
-        algorithms::covariance::estimate_async(*tree, cloud, k).wait_and_throw();
+        auto knn_events = tree->knn_search_async(cloud, k, this->covariance_knn_result_);
+        algorithms::covariance::estimate_async(this->covariance_knn_result_, cloud, knn_events.evs).wait_and_throw();
     }
 
     void start_first_submap(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
@@ -719,10 +729,12 @@ private:
         auto& record = this->submaps_[id];
         record.finalized = true;
 
-        PointCloudShared cloud(this->queue_);
+        auto& cloud = this->clouds_
+                          .emplace_back(std::piecewise_construct, std::forward_as_tuple(id),
+                                        std::forward_as_tuple(this->queue_))
+                          .second;
         map->extract_all_points(cloud);
         record.num_points = cloud.size();
-        this->clouds_.emplace_back(id, cloud);
 
         if (connect && neighbor_id != id && record.has_T_map) {
             const auto edge = this->estimate_adjacent_edge(id, neighbor_id, cloud, neighbor_map);
@@ -766,34 +778,34 @@ private:
         }
 
         // Lightweight clouds keep registration bounded and suppress density differences.
-        algorithms::filter::VoxelGrid grid(this->queue_, this->params_.registration_voxel_size);
-        PointCloudShared source(this->queue_);
-        PointCloudShared target(this->queue_);
-        grid.downsampling(from_cloud, source);
-        grid.downsampling(to_cloud, target);
-        if (source.size() < 4U || target.size() < 4U) {
+        this->registration_voxel_grid_.set_voxel_size(this->params_.registration_voxel_size);
+        this->registration_voxel_grid_.downsampling(from_cloud, this->registration_source_cloud_);
+        this->registration_voxel_grid_.downsampling(to_cloud, this->registration_target_cloud_);
+        if (this->registration_source_cloud_.size() < 4U || this->registration_target_cloud_.size() < 4U) {
             return edge;
         }
         // The registration solver requires covariances on both clouds.
-        if (!source.has_cov() || !target.has_cov()) {
+        if (!this->registration_source_cloud_.has_cov() || !this->registration_target_cloud_.has_cov()) {
             return edge;
         }
 
-        auto target_tree = algorithms::knn::KDTree::build(this->queue_, target);
+        auto target_tree = algorithms::knn::KDTree::build(this->queue_, this->registration_target_cloud_);
 
-        algorithms::registration::Registration registration(this->queue_);
         algorithms::registration::RegistrationResult result;
         // align() returns T_target_source, so the initial guess must map from the source frame to the target frame.
         const Eigen::Isometry3f guess = initial_Z_from_to.inverse();
         try {
-            result = registration.align(source, target, *target_tree, guess.matrix());
+            result = this->registration_.align(this->registration_source_cloud_, this->registration_target_cloud_,
+                                               *target_tree, guess.matrix());
         } catch (const std::exception&) {
             // Keep the chain connected through the initial relative pose.
             return edge;
         }
 
         edge.inlier_ratio =
-            source.size() > 0U ? static_cast<float>(result.inlier) / static_cast<float>(source.size()) : 0.0f;
+            this->registration_source_cloud_.size() > 0U
+                ? static_cast<float>(result.inlier) / static_cast<float>(this->registration_source_cloud_.size())
+                : 0.0f;
         edge.error = result.error;
 
         const Eigen::Isometry3f measured = result.T;  // T_target_source
@@ -823,7 +835,8 @@ private:
             final_lin.error = result.error_raw;
             final_lin.inlier = result.inlier;
             try {
-                final_lin = registration.compute_linearized_result(source, target, *target_tree, measured.matrix());
+                final_lin = this->registration_.compute_linearized_result(
+                    this->registration_source_cloud_, this->registration_target_cloud_, *target_tree, measured.matrix());
             } catch (const std::exception&) {
                 // Fall back to the last iteration's linearization from align().
             }
@@ -864,9 +877,8 @@ private:
             return edge;
         }
 
-        PointCloudShared to_cloud(this->queue_);
-        to_map->extract_all_points(to_cloud);
-        return this->register_submap_pair(from_id, to_id, from_cloud, to_cloud, odom_relative,
+        to_map->extract_all_points(this->adjacent_target_cloud_);
+        return this->register_submap_pair(from_id, to_id, from_cloud, this->adjacent_target_cloud_, odom_relative,
                                           MappingEdge::Kind::GICP);
     }
 
@@ -1026,8 +1038,67 @@ private:
         return offset + N;
     }
 
+    void copy_cloud(const PointCloudShared& src, PointCloudShared& dst) const {
+        if (!dst.queue.ptr) {
+            throw std::runtime_error("[GlobalMapping] Destination point cloud queue is not initialised");
+        }
+        if (!src.queue.ptr) {
+            throw std::runtime_error("[GlobalMapping] Source point cloud queue is not initialised");
+        }
+        if (!src.points) {
+            throw std::runtime_error("[GlobalMapping] Source point cloud points are not initialised");
+        }
+
+        const size_t N = src.size();
+        const bool same_context = dst.queue.ptr->get_context() == src.queue.ptr->get_context();
+        sycl_utils::events copy_events;
+        sycl::queue& copy_queue = *src.queue.ptr;
+
+        this->copy_attribute(dst.covs, src.covs, N, src.has_cov(), same_context, copy_queue, copy_events);
+        this->copy_attribute(dst.normals, src.normals, N, src.has_normal(), same_context, copy_queue, copy_events);
+        this->copy_attribute(dst.rgb, src.rgb, N, src.has_rgb(), same_context, copy_queue, copy_events);
+        this->copy_attribute(dst.intensities, src.intensities, N, src.has_intensity(), same_context, copy_queue,
+                             copy_events);
+        this->copy_attribute(dst.points, src.points, N, true, same_context, copy_queue, copy_events);
+        this->copy_attribute(dst.timestamp_offsets, src.timestamp_offsets, N, src.has_timestamps(), same_context,
+                             copy_queue, copy_events);
+        dst.start_time_ms = src.has_timestamps() ? src.start_time_ms : 0.0;
+        dst.end_time_ms = src.has_timestamps() ? src.end_time_ms : 0.0;
+
+        copy_events.wait_and_throw();
+    }
+
+    template <typename Container>
+    void copy_attribute(std::shared_ptr<Container>& dest, const std::shared_ptr<Container>& src, const size_t count,
+                        const bool should_copy, const bool same_context, sycl::queue& copy_queue,
+                        sycl_utils::events& copy_events) const {
+        if (!dest) {
+            dest = std::make_shared<Container>(0, *this->queue_.ptr);
+        }
+        if (!should_copy || count == 0U || !src) {
+            dest->resize(0);
+            return;
+        }
+        dest->resize(count);
+        if (same_context) {
+            copy_events += copy_queue.memcpy(dest->data(), src->data(), count * sizeof(typename Container::value_type));
+        } else {
+            std::copy(src->begin(), src->end(), dest->begin());
+        }
+    }
+
     sycl_utils::DeviceQueue queue_;
     GlobalMappingParams params_;
+
+    PointCloudShared scan_cloud_;
+    PointCloudShared adjacent_target_cloud_;
+    PointCloudShared registration_source_cloud_;
+    PointCloudShared registration_target_cloud_;
+    mutable PointCloudShared assembled_map_cloud_;
+    algorithms::filter::VoxelGrid registration_voxel_grid_;
+    mutable algorithms::filter::VoxelGrid map_voxel_grid_;
+    algorithms::registration::Registration registration_;
+    mutable algorithms::knn::KNNResult covariance_knn_result_;
 
     std::unique_ptr<algorithms::mapping::OccupancyGridMap> map_a_;
     std::unique_ptr<algorithms::mapping::OccupancyGridMap> map_b_;

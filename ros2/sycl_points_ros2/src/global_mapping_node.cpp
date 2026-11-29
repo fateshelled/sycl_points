@@ -210,6 +210,7 @@ public:
         this->queue_->print_device_info();
 
         this->msg_buffer_ = std::make_shared<shared_vector<uint8_t>>(*this->queue_->ptr);
+        this->scan_cloud_ = std::make_shared<PointCloudShared>(*this->queue_);
         this->map_cloud_ = std::make_unique<PointCloudShared>(*this->queue_);
 
         // Saved submaps are grouped per session so a frontend restart cannot overwrite them.
@@ -475,9 +476,10 @@ private:
     ProcessedScan process_scan(const MappingScanMsg& msg) {
         ProcessedScan frame;
         try {
-            auto cloud = time_utils::measure_execution(
-                [&]() { return fromROS2msg(*this->queue_, msg.cloud, this->msg_buffer_); }, frame.dt_from_ros2_msg);
-            if (!cloud || cloud->size() == 0U) {
+            const bool converted = time_utils::measure_execution(
+                [&]() { return fromROS2msg(*this->queue_, msg.cloud, this->scan_cloud_, this->msg_buffer_); },
+                frame.dt_from_ros2_msg);
+            if (!converted || !this->scan_cloud_ || this->scan_cloud_->size() == 0U) {
                 ++this->dropped_empty_cloud_;
                 RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
                                      "Dropping MappingScan: point cloud conversion returned no points");
@@ -485,7 +487,7 @@ private:
             }
             const Eigen::Isometry3f T_odom_lidar = pose_from_msg(msg.lidar_pose.pose);
             const double scan_stamp = stamp_seconds(msg.lidar_pose.header.stamp);
-            this->mapping_->add_scan(*cloud, T_odom_lidar, msg.sequence, scan_stamp);
+            this->mapping_->add_scan(*this->scan_cloud_, T_odom_lidar, msg.sequence, scan_stamp);
             ++this->processed_;
 
             frame.processed = true;
@@ -659,6 +661,7 @@ private:
     size_t session_index_ = 0U;
     std::unique_ptr<sycl_utils::DeviceQueue> queue_;
     std::shared_ptr<shared_vector<uint8_t>> msg_buffer_;
+    PointCloudShared::Ptr scan_cloud_;
     std::unique_ptr<PointCloudShared> map_cloud_;
     std::unique_ptr<pipeline::GlobalMapping> mapping_;
 
