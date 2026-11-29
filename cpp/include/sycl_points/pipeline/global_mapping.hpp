@@ -64,7 +64,6 @@ struct SubmapRecord {
     Eigen::Isometry3f T_map_S = Eigen::Isometry3f::Identity();
     bool has_T_map = false;
     bool finalized = false;
-    bool saved = false;
     uint64_t first_sequence = 0U;
     uint64_t last_sequence = 0U;
     double first_stamp = 0.0;
@@ -153,9 +152,19 @@ public:
     /// @param voxel_size If positive, the assembled cloud is downsampled before output.
     /// @return true when at least one finalized submap contributed points.
     bool build_map_cloud(PointCloudShared& result, const float voxel_size = 0.0f) const {
+        // Count only the submap clouds that are actually placed in the map frame.
         size_t total = 0U;
+        bool with_cov = true;
         for (const auto& entry : this->clouds_) {
+            if (entry.first >= this->submaps_.size()) {
+                continue;
+            }
+            const auto& record = this->submaps_[entry.first];
+            if (!record.finalized || !record.has_T_map) {
+                continue;
+            }
             total += entry.second.size();
+            with_cov = with_cov && entry.second.has_cov();
         }
         if (total == 0U) {
             result.resize_points(0);
@@ -165,12 +174,6 @@ public:
 
         PointCloudShared assembled(this->queue_);
         PointCloudShared* target = voxel_size > 0.0f ? &assembled : &result;
-
-        // Only allocate covariances when every contributing submap has them.
-        bool with_cov = true;
-        for (const auto& entry : this->clouds_) {
-            with_cov = with_cov && entry.second.has_cov();
-        }
 
         target->resize_points(total);
         if (with_cov) {
@@ -253,17 +256,9 @@ public:
 
 private:
     void validate_params() const {
-        if (!(this->params_.voxel_size > 0.0f)) {
-            throw std::invalid_argument("GlobalMappingParams::voxel_size must be positive");
-        }
-        if (!(this->params_.registration_voxel_size > 0.0f)) {
-            throw std::invalid_argument("GlobalMappingParams::registration_voxel_size must be positive");
-        }
+        // Voxel sizes are validated by the map and filter constructors.
         if (!(this->params_.submap_restart_load_factor > 0.0f) || this->params_.submap_restart_load_factor >= 1.0f) {
             throw std::invalid_argument("GlobalMappingParams::submap_restart_load_factor must be in (0, 1)");
-        }
-        if (this->params_.initial_capacity == 0U) {
-            throw std::invalid_argument("GlobalMappingParams::initial_capacity must be positive");
         }
         if (this->params_.covariance_neighbor_num < 4U) {
             throw std::invalid_argument("GlobalMappingParams::covariance_neighbor_num must be at least 4");
@@ -536,7 +531,7 @@ private:
         return edge;
     }
 
-    void save_submap(SubmapRecord& record, const PointCloudShared& cloud) {
+    void save_submap(const SubmapRecord& record, const PointCloudShared& cloud) {
         if (this->params_.output_directory.empty()) {
             return;
         }
@@ -546,7 +541,6 @@ private:
             std::error_code ec;
             std::filesystem::create_directories(this->params_.output_directory, ec);
             if (ec) {
-                record.saved = false;
                 return;
             }
 
@@ -558,7 +552,6 @@ private:
 
             std::ofstream json(base.str() + ".json");
             if (!json) {
-                record.saved = false;
                 return;
             }
             const auto T_odom = record.T_odom_S.matrix();
@@ -596,9 +589,8 @@ private:
                 json << "}";
             }
             json << "\n  ]\n}\n";
-            record.saved = json.good();
         } catch (const std::exception&) {
-            record.saved = false;
+            // Persistence is best-effort; the submap state machine must keep running.
         }
     }
 
