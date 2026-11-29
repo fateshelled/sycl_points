@@ -186,7 +186,7 @@ def generate_launch_description():
                         ComposableNode(
                             package=package_name,
                             plugin="sycl_points::ros2::LiDAROdometryNode",
-                            name=package_name,
+                            name=node_name,
                             parameters=[
                                 node_args,
                                 {
