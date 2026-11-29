@@ -9,8 +9,10 @@
 #include <deque>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <iomanip>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_components/register_node_macro.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -24,6 +26,7 @@
 #include "sycl_points/pipeline/global_mapping.hpp"
 #include "sycl_points/ros2/convert.hpp"
 #include "sycl_points/utils/sycl_utils.hpp"
+#include "sycl_points/utils/time_utils.hpp"
 
 namespace sycl_points::ros2 {
 namespace {
@@ -190,6 +193,7 @@ public:
             std::lock_guard<std::mutex> lock(this->scan_queue_mutex_);
             this->mapping_->flush();
             this->log_diagnostics();
+            this->log_processing_times();
         } catch (const std::exception& e) {
             RCLCPP_ERROR(this->get_logger(), "Global mapping shutdown failed: %s", e.what());
         }
@@ -277,18 +281,35 @@ private:
         }
 
         // Mapping and publishing run without the queue lock so subscriptions are never blocked.
+        std::vector<ProcessedScan> frames;
+        frames.reserve(batch.size());
         for (const auto& item : batch) {
             if (item.epoch != this->mapping_epoch_) {
                 // Scans queued before the frontend restart must not enter the new session.
                 this->mapping_epoch_ = item.epoch;
                 this->start_new_session();
             }
-            this->process_scan(*item.msg);
+            auto frame = this->process_scan(*item.msg);
+            if (frame.processed) {
+                frames.push_back(std::move(frame));
+            }
         }
-        this->log_storage_issues();
         const auto now = this->now();
-        this->publish_map_to_odom(now);
-        this->publish_map_if_due(now);
+
+        double dt_publish = 0.0;
+        time_utils::measure_execution(
+            [&]() {
+                this->log_storage_issues();
+                this->publish_map_to_odom(now);
+                this->publish_map_if_due(now);
+            },
+            dt_publish);
+
+        for (size_t i = 0; i < frames.size(); ++i) {
+            // Publishing runs once per cycle, so attribute its cost to the last processed scan.
+            const bool is_last = (i + 1U == frames.size());
+            this->record_processing_times(frames[i], is_last ? dt_publish : 0.0);
+        }
     }
 
     void start_new_session() {
@@ -333,23 +354,40 @@ private:
         }
     }
 
-    void process_scan(const MappingScanMsg& msg) {
+    struct ProcessedScan {
+        bool processed = false;
+        double dt_from_ros2_msg = 0.0;
+        std::map<std::string, double> pipeline_processing_times;
+        double processing_subtotal = 0.0;
+    };
+
+    ProcessedScan process_scan(const MappingScanMsg& msg) {
+        ProcessedScan frame;
         try {
-            auto cloud = fromROS2msg(*this->queue_, msg.cloud, this->msg_buffer_);
+            auto cloud = time_utils::measure_execution(
+                [&]() { return fromROS2msg(*this->queue_, msg.cloud, this->msg_buffer_); }, frame.dt_from_ros2_msg);
             if (!cloud || cloud->size() == 0U) {
                 ++this->dropped_empty_cloud_;
                 RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
                                      "Dropping MappingScan: point cloud conversion returned no points");
-                return;
+                return frame;
             }
             const Eigen::Isometry3f T_odom_lidar = pose_from_msg(msg.lidar_pose.pose);
             const double scan_stamp = stamp_seconds(msg.lidar_pose.header.stamp);
             this->mapping_->add_scan(*cloud, T_odom_lidar, msg.sequence, scan_stamp);
             ++this->processed_;
+
+            frame.processed = true;
+            frame.pipeline_processing_times = this->mapping_->get_current_processing_time();
+            frame.processing_subtotal = frame.dt_from_ros2_msg;
+            for (const auto& [process_name, time] : frame.pipeline_processing_times) {
+                frame.processing_subtotal += time;
+            }
         } catch (const std::exception& e) {
             ++this->dropped_invalid_pose_;
             RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000, "Dropping MappingScan: %s", e.what());
         }
+        return frame;
     }
 
     void publish_map_if_due(const rclcpp::Time& now) {
@@ -420,6 +458,86 @@ private:
                     static_cast<unsigned long>(storage.insertion_failures));
     }
 
+    void record_processing_times(const ProcessedScan& frame, const double publish_time) {
+        const double total_time = frame.processing_subtotal + publish_time;
+
+        this->add_delta_time("0. from ROS 2 msg", frame.dt_from_ros2_msg);
+        for (const auto& [process_name, time] : frame.pipeline_processing_times) {
+            this->add_delta_time(process_name, time);
+        }
+        this->add_delta_time("6. publish ROS 2 msg", publish_time);
+        this->add_delta_time("7. total", total_time);
+
+        this->print_processing_times("0. from ROS 2 msg", frame.dt_from_ros2_msg);
+        for (const auto& [process_name, time] : frame.pipeline_processing_times) {
+            this->print_processing_times(process_name, time);
+        }
+        this->print_processing_times("6. publish ROS 2 msg", publish_time);
+        this->print_processing_times("7. total", total_time);
+        RCLCPP_INFO(this->get_logger(), "");
+    }
+
+    void add_delta_time(const std::string& name, const double dt) {
+        if (this->processing_times_.count(name) > 0) {
+            this->processing_times_[name].push_back(dt);
+        } else {
+            this->processing_times_[name] = {dt};
+        }
+    }
+
+    void print_processing_times(const std::string& name, const double dt) {
+        constexpr size_t LENGTH = 24;
+        std::string log = name + ": ";
+        for (size_t i = name.length(); i < LENGTH; ++i) {
+            log += " ";
+        }
+        log += "%9.2f us";
+        RCLCPP_INFO(this->get_logger(), log.c_str(), dt);
+    }
+
+    void log_processing_times() {
+        if (this->processing_times_.empty()) {
+            return;
+        }
+
+        // Pipeline totals add the stages that never complete inside a scan, such as flush().
+        const auto total_processing_times = this->mapping_->get_total_processing_times();
+        this->processing_times_.insert(total_processing_times.begin(), total_processing_times.end());
+
+        RCLCPP_INFO(this->get_logger(), "");
+        RCLCPP_INFO(this->get_logger(), "MAX processing time");
+        for (auto& item : this->processing_times_) {
+            if (item.second.empty()) {
+                continue;
+            }
+            const double max = *std::max_element(item.second.begin(), item.second.end());
+            this->print_processing_times(item.first, max);
+        }
+
+        RCLCPP_INFO(this->get_logger(), "");
+        RCLCPP_INFO(this->get_logger(), "MEAN processing time");
+        for (auto& item : this->processing_times_) {
+            if (item.second.empty()) {
+                continue;
+            }
+            const double avg =
+                std::accumulate(item.second.begin(), item.second.end(), 0.0) / static_cast<double>(item.second.size());
+            this->print_processing_times(item.first, avg);
+        }
+
+        RCLCPP_INFO(this->get_logger(), "");
+        RCLCPP_INFO(this->get_logger(), "MEDIAN processing time");
+        for (auto& item : this->processing_times_) {
+            if (item.second.empty()) {
+                continue;
+            }
+            std::sort(item.second.begin(), item.second.end());
+            const double median = item.second[item.second.size() / 2];
+            this->print_processing_times(item.first, median);
+        }
+        RCLCPP_INFO(this->get_logger(), "");
+    }
+
     Parameters parameters_;
     std::string base_output_directory_;
     size_t session_index_ = 0U;
@@ -437,6 +555,8 @@ private:
 
     std::mutex scan_queue_mutex_;
     std::deque<QueuedScan> scan_queue_;
+
+    std::map<std::string, std::vector<double>> processing_times_;
 
     uint64_t received_ = 0U;
     uint64_t processed_ = 0U;

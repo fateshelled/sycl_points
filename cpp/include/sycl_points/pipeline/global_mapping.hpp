@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -24,6 +25,7 @@
 #include "sycl_points/io/point_cloud_writer.hpp"
 #include "sycl_points/points/point_cloud.hpp"
 #include "sycl_points/utils/eigen_utils.hpp"
+#include "sycl_points/utils/time_utils.hpp"
 
 namespace sycl_points {
 namespace pipeline {
@@ -106,46 +108,73 @@ public:
     /// @param stamp Scan reference time in seconds.
     void add_scan(const PointCloudShared& cloud, const Eigen::Isometry3f& T_odom_lidar, const uint64_t sequence,
                   const double stamp) {
+        this->clear_current_processing_time();
+
         if (!cloud.points || cloud.points->empty()) {
             return;
         }
 
         // Covariance is estimated once per scan and reused for every submap it contributes to.
         PointCloudShared scan_cloud(this->queue_, cloud);
-        this->filter_invalid_points(scan_cloud);
+        {
+            double dt_filter = 0.0;
+            time_utils::measure_execution([&]() { this->filter_invalid_points(scan_cloud); }, dt_filter);
+            this->add_delta_time(ProcessName::filter_invalid_points, dt_filter);
+        }
         if (scan_cloud.size() == 0U) {
             return;
         }
-        this->estimate_covariances(scan_cloud);
+        {
+            double dt_covariance = 0.0;
+            time_utils::measure_execution([&]() { this->estimate_covariances(scan_cloud); }, dt_covariance);
+            this->add_delta_time(ProcessName::compute_covariances, dt_covariance);
+        }
 
         if (this->active_map_ == nullptr) {
-            this->start_first_submap(scan_cloud, T_odom_lidar, sequence, stamp);
+            double dt_start = 0.0;
+            time_utils::measure_execution(
+                [&]() { this->start_first_submap(scan_cloud, T_odom_lidar, sequence, stamp); }, dt_start);
+            this->add_delta_time(ProcessName::insert_scan, dt_start);
             return;
         }
 
-        this->insert_into_active(scan_cloud, T_odom_lidar, sequence, stamp);
+        double dt_insert = 0.0;
+        time_utils::measure_execution([&]() { this->insert_into_active(scan_cloud, T_odom_lidar, sequence, stamp); },
+                                      dt_insert);
 
         if (this->overlap_frames_left_ > 0U) {
-            this->insert_into_old(scan_cloud, T_odom_lidar, sequence, stamp);
+            time_utils::measure_execution([&]() { this->insert_into_old(scan_cloud, T_odom_lidar, sequence, stamp); },
+                                          dt_insert);
             --this->overlap_frames_left_;
             if (this->overlap_frames_left_ == 0U) {
-                this->finalize_old_submap();
+                // The overlap insert and the old submap finalization share the insert stage.
+                time_utils::measure_execution([&]() { this->finalize_old_submap(); }, dt_insert);
             }
         }
+        this->add_delta_time(ProcessName::insert_scan, dt_insert);
 
-        this->maybe_start_next_submap(scan_cloud, T_odom_lidar, sequence, stamp);
+        {
+            double dt_update = 0.0;
+            time_utils::measure_execution(
+                [&]() { this->maybe_start_next_submap(scan_cloud, T_odom_lidar, sequence, stamp); }, dt_update);
+            this->add_delta_time(ProcessName::update_submap, dt_update);
+        }
     }
 
     /// @brief Finalize the submaps that are still in progress.
     /// @note After this call the object must not be reused.
     void flush() {
+        this->clear_current_processing_time();
+
+        double dt_finalize = 0.0;
         if (this->overlap_frames_left_ > 0U) {
             this->overlap_frames_left_ = 0U;
-            this->finalize_old_submap();
+            time_utils::measure_execution([&]() { this->finalize_old_submap(); }, dt_finalize);
         }
         if (this->active_map_ != nullptr) {
-            this->finalize_active_submap();
+            time_utils::measure_execution([&]() { this->finalize_active_submap(); }, dt_finalize);
         }
+        this->add_delta_time(ProcessName::finalize_submap, dt_finalize);
     }
 
     /// @brief Assemble the finalized submaps into one point cloud in the map frame.
@@ -227,6 +256,9 @@ public:
     }
     const std::vector<MappingEdge>& edges() const { return this->edges_; }
     const GlobalMappingParams& params() const { return this->params_; }
+
+    const auto& get_current_processing_time() const { return this->current_processing_time_; }
+    const auto& get_total_processing_times() const { return this->total_processing_times_; }
 
     /// @brief Number of submaps that can be placed in the map frame.
     size_t finalized_submap_count() const {
@@ -681,6 +713,40 @@ private:
     std::vector<SubmapRecord> submaps_;
     std::vector<MappingEdge> edges_;
     std::deque<std::pair<size_t, PointCloudShared>> clouds_;
+
+    enum class ProcessName {
+        filter_invalid_points = 0,
+        compute_covariances,
+        insert_scan,
+        update_submap,
+        finalize_submap,
+    };
+    const std::map<ProcessName, std::string> pn_map_ = {
+        {ProcessName::filter_invalid_points, "1. filter invalid points"},
+        {ProcessName::compute_covariances, "2. compute covariances"},
+        {ProcessName::insert_scan, "3. insert scan"},
+        {ProcessName::update_submap, "4. update submap"},
+        {ProcessName::finalize_submap, "5. finalize submap"},
+    };
+
+    std::map<std::string, double> current_processing_time_;
+    std::map<std::string, std::vector<double>> total_processing_times_;
+
+    void clear_current_processing_time() {
+        this->current_processing_time_.clear();
+        for (const auto& item : this->pn_map_) {
+            // The finalize stage completes only in flush(), so it is not part of a scan.
+            if (item.first == ProcessName::finalize_submap) {
+                continue;
+            }
+            this->current_processing_time_[item.second] = 0.0;
+        }
+    }
+    void add_delta_time(const ProcessName name, const double dt) {
+        const auto& label = this->pn_map_.at(name);
+        this->total_processing_times_[label].push_back(dt);
+        this->current_processing_time_[label] = dt;
+    }
 };
 
 }  // namespace pipeline
