@@ -1,5 +1,8 @@
 global_mapping:
   ros__parameters:
+    backend/sycl/device_type: ""    # gpu, cpu (empty: inherit frontend sycl/device_type)
+    backend/sycl/device_vendor: ""  # default, intel, nvidia, amd, omp (empty: inherit frontend sycl/device_vendor)
+
     backend/topic: ""
     backend/map_frame_id: map
 

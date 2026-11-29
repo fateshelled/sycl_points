@@ -76,6 +76,7 @@ def generate_launch_description():
     shared_parameter_types = {
         "lidar_frame_id": str,
         "odom_frame_id": str,
+        # Fallbacks used when backend/sycl/device_* are left empty.
         "sycl/device_vendor": str,
         "sycl/device_type": str,
         "use_sim_time": bool,

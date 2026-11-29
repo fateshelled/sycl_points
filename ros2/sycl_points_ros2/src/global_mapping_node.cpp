@@ -42,8 +42,8 @@ struct Parameters {
     std::string lidar_frame_id = "lidar";
     std::string odom_frame_id = "odom";
     std::string map_frame_id = "map";
-    std::string device_vendor;
-    std::string device_type;
+    std::string device_vendor = "intel";
+    std::string device_type = "gpu";
 
     bool publish_map = true;
     bool save_global_map = true;
@@ -64,8 +64,14 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
     params.lidar_frame_id = node->declare_parameter<std::string>("lidar_frame_id", params.lidar_frame_id);
     params.odom_frame_id = node->declare_parameter<std::string>("odom_frame_id", params.odom_frame_id);
     params.map_frame_id = node->declare_parameter<std::string>("backend/map_frame_id", params.map_frame_id);
-    params.device_vendor = node->declare_parameter<std::string>("sycl/device_vendor", params.device_vendor);
-    params.device_type = node->declare_parameter<std::string>("sycl/device_type", params.device_type);
+    const std::string fallback_device_vendor =
+        node->declare_parameter<std::string>("sycl/device_vendor", params.device_vendor);
+    const std::string fallback_device_type =
+        node->declare_parameter<std::string>("sycl/device_type", params.device_type);
+    const std::string backend_device_vendor = node->declare_parameter<std::string>("backend/sycl/device_vendor", "");
+    const std::string backend_device_type = node->declare_parameter<std::string>("backend/sycl/device_type", "");
+    params.device_vendor = backend_device_vendor.empty() ? fallback_device_vendor : backend_device_vendor;
+    params.device_type = backend_device_type.empty() ? fallback_device_type : backend_device_type;
 
     params.publish_map = node->declare_parameter<bool>("backend/publish_map", params.publish_map);
     params.save_global_map = node->declare_parameter<bool>("backend/save_global_map", params.save_global_map);
@@ -180,9 +186,12 @@ public:
         this->processing_timer_ =
             this->create_wall_timer(period, [this] { this->process_queue(); }, this->processing_group_);
 
-        RCLCPP_INFO(this->get_logger(), "Global mapping backend: frontend=%s topic=%s lidar_frame=%s voxel=%.3f",
+        RCLCPP_INFO(this->get_logger(),
+                    "Global mapping backend: frontend=%s topic=%s lidar_frame=%s voxel=%.3f device=%s (%s/%s)",
                     this->parameters_.frontend.c_str(), this->parameters_.topic.c_str(),
-                    this->parameters_.lidar_frame_id.c_str(), this->parameters_.mapping.voxel_size);
+                    this->parameters_.lidar_frame_id.c_str(), this->parameters_.mapping.voxel_size,
+                    device.get_info<sycl::info::device::name>().c_str(), this->parameters_.device_vendor.c_str(),
+                    this->parameters_.device_type.c_str());
         if (!this->parameters_.mapping.output_directory.empty()) {
             RCLCPP_INFO(this->get_logger(), "Saving submaps to %s", this->parameters_.mapping.output_directory.c_str());
             if (this->parameters_.save_global_map) {
