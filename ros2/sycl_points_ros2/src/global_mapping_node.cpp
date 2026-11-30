@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_components/register_node_macro.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -49,6 +50,7 @@ struct Parameters {
     bool save_global_map = true;
     double output_voxel_size = 0.1;
     int publish_period_ms = 1000;
+    int tf_publish_period_ms = 100;
     int processing_period_ms = 10;
     int queue_capacity = 50;
     int max_scans_per_cycle = 10;
@@ -77,6 +79,8 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
     params.save_global_map = node->declare_parameter<bool>("backend/save_global_map", params.save_global_map);
     params.output_voxel_size = node->declare_parameter<double>("backend/output_voxel_size", params.output_voxel_size);
     params.publish_period_ms = node->declare_parameter<int>("backend/publish_period_ms", params.publish_period_ms);
+    params.tf_publish_period_ms =
+        node->declare_parameter<int>("backend/tf_publish_period_ms", params.tf_publish_period_ms);
     params.processing_period_ms =
         node->declare_parameter<int>("backend/processing_period_ms", params.processing_period_ms);
     params.queue_capacity = node->declare_parameter<int>("backend/queue_capacity", params.queue_capacity);
@@ -84,8 +88,8 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
         node->declare_parameter<int>("backend/max_scans_per_cycle", params.max_scans_per_cycle);
     params.require_deskewed = node->declare_parameter<bool>("backend/require_deskewed", params.require_deskewed);
 
-    params.mapping.scan_box_filter.enable =
-        node->declare_parameter<bool>("backend/scan/preprocess/box_filter/enable", params.mapping.scan_box_filter.enable);
+    params.mapping.scan_box_filter.enable = node->declare_parameter<bool>("backend/scan/preprocess/box_filter/enable",
+                                                                          params.mapping.scan_box_filter.enable);
     params.mapping.scan_box_filter.min = static_cast<float>(
         node->declare_parameter<double>("backend/scan/preprocess/box_filter/min", params.mapping.scan_box_filter.min));
     params.mapping.scan_box_filter.max = static_cast<float>(
@@ -147,8 +151,7 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
     }
     params.mapping.graph_solver.max_iterations = static_cast<size_t>(graph_max_iterations);
     params.mapping.graph_solver.max_inner_iterations = static_cast<size_t>(graph_max_inner_iterations);
-    params.mapping.graph_solver.robust_loss =
-        algorithms::graph::pose_graph_robust_loss_from_string(graph_robust_loss);
+    params.mapping.graph_solver.robust_loss = algorithms::graph::pose_graph_robust_loss_from_string(graph_robust_loss);
 
     const int64_t initial_capacity = node->declare_parameter<int64_t>(
         "backend/submap/initial_capacity", static_cast<int64_t>(params.mapping.initial_capacity));
@@ -242,10 +245,14 @@ public:
         this->processing_timer_ =
             this->create_wall_timer(period, [this] { this->process_queue(); }, this->processing_group_);
 
+        this->tf_publish_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        const auto tf_publish_period = std::chrono::milliseconds(std::max(1, this->parameters_.tf_publish_period_ms));
+        this->tf_publish_timer_ = this->create_wall_timer(
+            tf_publish_period, [this] { this->publish_map_to_odom(); }, this->tf_publish_group_);
+
         if (this->parameters_.publish_map) {
             this->map_publish_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-            const auto publish_period =
-                std::chrono::milliseconds(std::max(1, this->parameters_.publish_period_ms));
+            const auto publish_period = std::chrono::milliseconds(std::max(1, this->parameters_.publish_period_ms));
             this->map_publish_timer_ =
                 this->create_wall_timer(publish_period, [this] { this->publish_map(); }, this->map_publish_group_);
         }
@@ -256,8 +263,7 @@ public:
                     this->parameters_.frontend.c_str(), this->parameters_.topic.c_str(),
                     this->parameters_.lidar_frame_id.c_str(), this->parameters_.mapping.voxel_size,
                     this->parameters_.mapping.scan_box_filter.enable ? "on" : "off",
-                    this->parameters_.mapping.scan_box_filter.min,
-                    this->parameters_.mapping.scan_box_filter.max,
+                    this->parameters_.mapping.scan_box_filter.min, this->parameters_.mapping.scan_box_filter.max,
                     device.get_info<sycl::info::device::name>().c_str(), this->parameters_.device_vendor.c_str(),
                     this->parameters_.device_type.c_str());
         if (!this->parameters_.mapping.output_directory.empty()) {
@@ -272,6 +278,9 @@ public:
     ~GlobalMappingNode() override {
         if (this->processing_timer_) {
             this->processing_timer_->cancel();
+        }
+        if (this->tf_publish_timer_) {
+            this->tf_publish_timer_->cancel();
         }
         if (this->map_publish_timer_) {
             this->map_publish_timer_->cancel();
@@ -371,10 +380,8 @@ private:
             }
         }
 
-        // Mapping and TF publishing run without the queue lock so subscriptions are never blocked.
         std::vector<ProcessedScan> frames;
         frames.reserve(batch.size());
-        double dt_publish = 0.0;
         {
             std::lock_guard<std::mutex> lock(this->mapping_mutex_);
             for (const auto& item : batch) {
@@ -385,27 +392,24 @@ private:
                 }
                 auto frame = this->process_scan(*item.msg);
                 if (frame.processed) {
+                    time_utils::measure_execution([&]() { this->update_map_to_odom_cache(); }, frame.dt_tf_cache);
                     frames.push_back(std::move(frame));
                 }
             }
 
-            const auto now = this->now();
-            time_utils::measure_execution(
-                [&]() {
-                    this->log_storage_issues();
-                    this->publish_map_to_odom(now);
-                },
-                dt_publish);
+            this->log_storage_issues();
         }
 
-        for (size_t i = 0; i < frames.size(); ++i) {
-            // Publishing runs once per cycle, so attribute its cost to the last processed scan.
-            const bool is_last = (i + 1U == frames.size());
-            this->record_processing_times(frames[i], is_last ? dt_publish : 0.0);
+        for (const auto& frame : frames) {
+            this->record_processing_times(frame);
         }
     }
 
     void start_new_session() {
+        {
+            std::lock_guard<std::mutex> lock(this->tf_cache_mutex_);
+            this->cached_map_to_odom_.reset();
+        }
         try {
             this->mapping_->flush();
             this->log_optimization_warning();
@@ -492,6 +496,7 @@ private:
     struct ProcessedScan {
         bool processed = false;
         double dt_from_ros2_msg = 0.0;
+        double dt_tf_cache = 0.0;
         std::map<std::string, double> pipeline_processing_times;
         double processing_subtotal = 0.0;
     };
@@ -584,15 +589,25 @@ private:
         this->last_published_graph_revision_ = graph_revision;
     }
 
-    void publish_map_to_odom(const rclcpp::Time& now) {
+    void update_map_to_odom_cache() {
         const auto T_map_odom = this->mapping_->map_to_odom();
+        std::lock_guard<std::mutex> lock(this->tf_cache_mutex_);
+        this->cached_map_to_odom_ = T_map_odom;
+    }
+
+    void publish_map_to_odom() {
+        std::optional<Eigen::Isometry3f> T_map_odom;
+        {
+            std::lock_guard<std::mutex> lock(this->tf_cache_mutex_);
+            T_map_odom = this->cached_map_to_odom_;
+        }
         if (!T_map_odom) {
             return;
         }
         const Eigen::Vector3f translation = T_map_odom->translation();
         const Eigen::Quaternionf rotation = Eigen::Quaternionf(T_map_odom->linear()).normalized();
         geometry_msgs::msg::TransformStamped transform;
-        transform.header.stamp = now;
+        transform.header.stamp = this->now();
         transform.header.frame_id = this->parameters_.map_frame_id;
         transform.child_frame_id = this->parameters_.odom_frame_id;
         transform.transform.translation.x = translation.x();
@@ -608,39 +623,37 @@ private:
     void log_diagnostics() const {
         const auto& stats = this->mapping_->submaps();
         const auto storage = this->mapping_->storage_snapshot();
-        RCLCPP_INFO(this->get_logger(),
-                    "Global mapping stopped: received=%lu processed=%lu submaps=%zu edges=%zu graph_revision=%lu "
-                    "gaps=%lu dropped[queue=%lu frame=%lu stamp=%lu deskew=%lu pose=%lu empty=%lu] resets=%lu "
-                    "storage[active=%zu/%zu old=%zu/%zu rehash_failures=%lu insertion_failures=%lu]",
-                    static_cast<unsigned long>(this->received_), static_cast<unsigned long>(this->processed_),
-                    stats.size(), this->mapping_->edges().size(),
-                    static_cast<unsigned long>(this->mapping_->graph_revision()),
-                    static_cast<unsigned long>(this->sequence_gaps_),
-                    static_cast<unsigned long>(this->dropped_queue_),
-                    static_cast<unsigned long>(this->dropped_frame_mismatch_),
-                    static_cast<unsigned long>(this->dropped_stamp_), static_cast<unsigned long>(this->dropped_deskew_),
-                    static_cast<unsigned long>(this->dropped_invalid_pose_),
-                    static_cast<unsigned long>(this->dropped_empty_cloud_),
-                    static_cast<unsigned long>(this->session_resets_), storage.active_voxels, storage.active_capacity,
-                    storage.old_voxels, storage.old_capacity, static_cast<unsigned long>(storage.rehash_failures),
-                    static_cast<unsigned long>(storage.insertion_failures));
+        RCLCPP_INFO(
+            this->get_logger(),
+            "Global mapping stopped: received=%lu processed=%lu submaps=%zu edges=%zu graph_revision=%lu "
+            "gaps=%lu dropped[queue=%lu frame=%lu stamp=%lu deskew=%lu pose=%lu empty=%lu] resets=%lu "
+            "storage[active=%zu/%zu old=%zu/%zu rehash_failures=%lu insertion_failures=%lu]",
+            static_cast<unsigned long>(this->received_), static_cast<unsigned long>(this->processed_), stats.size(),
+            this->mapping_->edges().size(), static_cast<unsigned long>(this->mapping_->graph_revision()),
+            static_cast<unsigned long>(this->sequence_gaps_), static_cast<unsigned long>(this->dropped_queue_),
+            static_cast<unsigned long>(this->dropped_frame_mismatch_), static_cast<unsigned long>(this->dropped_stamp_),
+            static_cast<unsigned long>(this->dropped_deskew_), static_cast<unsigned long>(this->dropped_invalid_pose_),
+            static_cast<unsigned long>(this->dropped_empty_cloud_), static_cast<unsigned long>(this->session_resets_),
+            storage.active_voxels, storage.active_capacity, storage.old_voxels, storage.old_capacity,
+            static_cast<unsigned long>(storage.rehash_failures),
+            static_cast<unsigned long>(storage.insertion_failures));
     }
 
-    void record_processing_times(const ProcessedScan& frame, const double publish_time) {
-        const double total_time = frame.processing_subtotal + publish_time;
+    void record_processing_times(const ProcessedScan& frame) {
+        const double total_time = frame.processing_subtotal + frame.dt_tf_cache;
 
         this->add_delta_time("0. from ROS 2 msg", frame.dt_from_ros2_msg);
         for (const auto& [process_name, time] : frame.pipeline_processing_times) {
             this->add_delta_time(process_name, time);
         }
-        this->add_delta_time("7. publish ROS 2 msg", publish_time);
+        this->add_delta_time("7. update TF cache", frame.dt_tf_cache);
         this->add_delta_time("8. total", total_time);
 
         this->print_processing_times("0. from ROS 2 msg", frame.dt_from_ros2_msg);
         for (const auto& [process_name, time] : frame.pipeline_processing_times) {
             this->print_processing_times(process_name, time);
         }
-        this->print_processing_times("7. publish ROS 2 msg", publish_time);
+        this->print_processing_times("7. update TF cache", frame.dt_tf_cache);
         this->print_processing_times("8. total", total_time);
         RCLCPP_INFO(this->get_logger(), "");
     }
@@ -720,10 +733,14 @@ private:
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
     rclcpp::CallbackGroup::SharedPtr subscription_group_;
     rclcpp::CallbackGroup::SharedPtr processing_group_;
+    rclcpp::CallbackGroup::SharedPtr tf_publish_group_;
     rclcpp::CallbackGroup::SharedPtr map_publish_group_;
     rclcpp::TimerBase::SharedPtr processing_timer_;
+    rclcpp::TimerBase::SharedPtr tf_publish_timer_;
     rclcpp::TimerBase::SharedPtr map_publish_timer_;
 
+    std::mutex tf_cache_mutex_;
+    std::optional<Eigen::Isometry3f> cached_map_to_odom_;
     std::mutex scan_queue_mutex_;
     std::mutex mapping_mutex_;
     // If both locks are necessary, lock mapping_mutex_ before map_cloud_mutex_.
