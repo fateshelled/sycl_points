@@ -8,7 +8,7 @@ global_mapping:
 
     backend/publish_map: true
     backend/save_global_map: true
-    backend/output_voxel_size: 0.1 # >= backend/submap/voxel_size (<= 0 disables output downsampling)
+    backend/output_voxel_size: 0.2 # >= backend/submap/voxel_size (<= 0 disables output downsampling)
     backend/publish_period_ms: 1000
     backend/tf_publish_period_ms: 100
     backend/processing_period_ms: 10
@@ -18,9 +18,9 @@ global_mapping:
 
     backend/scan/preprocess/box_filter/enable: true
     backend/scan/preprocess/box_filter/min: 0.4
-    backend/scan/preprocess/box_filter/max: 100.0
+    backend/scan/preprocess/box_filter/max: 30.0
 
-    backend/submap/voxel_size: 0.1 # base resolution; set output_voxel_size and registration/voxel_size >= this
+    backend/submap/voxel_size: 0.2 # base resolution; set output_voxel_size and registration/voxel_size >= this
     backend/submap/initial_capacity: 1920001
     backend/submap/free_space_updates: true
     backend/submap/restart_load_capacity: 960000
