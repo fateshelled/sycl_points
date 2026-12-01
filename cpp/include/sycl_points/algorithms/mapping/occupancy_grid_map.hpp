@@ -52,7 +52,7 @@ public:
         this->integrate_voxel_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->insertion_failure_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->origin_hit_flag_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
-        this->expected_visit_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
+        this->expected_visit_counter_ = std::make_shared<shared_vector<uint64_t>>(2, 0U, *this->queue_.ptr);
         this->free_space_voxel_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->prune_voxel_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->occupied_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
@@ -1428,7 +1428,8 @@ private:
             });
         }
 
-        this->expected_visit_counter_->at(0) = 0U;
+        const int64_t shared_radius = static_cast<int64_t>(std::sqrt(static_cast<double>(point_count)) / 2.0);
+        std::fill(this->expected_visit_counter_->begin(), this->expected_visit_counter_->end(), 0U);
         auto estimate_event = this->queue_.ptr->submit([&](sycl::handler& h) {
             const auto trans = eigen_utils::to_sycl_vec(sensor_pose.matrix());
 
@@ -1436,56 +1437,63 @@ private:
             auto local_points_ptr = cloud.points_ptr();
             const float inv_voxel_size = this->inv_voxel_size_;
 
-            auto reduction = sycl::reduction(counter_ptr, sycl::plus<uint32_t>());
-            h.parallel_for(sycl::range<1>(point_count), reduction, [=](sycl::id<1> idx, auto& visit_acc) {
-                const size_t i = idx[0];
+            auto visits = sycl::reduction(counter_ptr, sycl::plus<uint64_t>());
+            auto outside = sycl::reduction(counter_ptr + 1, sycl::plus<uint64_t>());
+            h.parallel_for(
+                sycl::range<1>(point_count), visits, outside, [=](sycl::id<1> idx, auto& visit_acc, auto& outside_acc) {
+                    const size_t i = idx[0];
 
-                const PointType local_point = local_points_ptr[i];
-                PointType world_point{};
-                transform::kernel::transform_point(local_point, world_point, trans);
+                    const PointType local_point = local_points_ptr[i];
+                    PointType world_point{};
+                    transform::kernel::transform_point(local_point, world_point, trans);
 
-                const float world_x = world_point.x();
-                const float world_y = world_point.y();
-                const float world_z = world_point.z();
+                    const float world_x = world_point.x();
+                    const float world_y = world_point.y();
+                    const float world_z = world_point.z();
 
-                const float diff_x = world_x - sensor_x;
-                const float diff_y = world_y - sensor_y;
-                const float diff_z = world_z - sensor_z;
-                const float dist_sq = diff_x * diff_x + diff_y * diff_y + diff_z * diff_z;
-                if (dist_sq <= std::numeric_limits<float>::epsilon()) {
-                    return;
-                }
+                    const float diff_x = world_x - sensor_x;
+                    const float diff_y = world_y - sensor_y;
+                    const float diff_z = world_z - sensor_z;
+                    const float dist_sq = diff_x * diff_x + diff_y * diff_y + diff_z * diff_z;
+                    if (dist_sq <= std::numeric_limits<float>::epsilon()) {
+                        return;
+                    }
 
-                const float scaled_target_x = world_x * inv_voxel_size;
-                const float scaled_target_y = world_y * inv_voxel_size;
-                const float scaled_target_z = world_z * inv_voxel_size;
+                    const float scaled_target_x = world_x * inv_voxel_size;
+                    const float scaled_target_y = world_y * inv_voxel_size;
+                    const float scaled_target_z = world_z * inv_voxel_size;
 
-                const int64_t origin_ix = static_cast<int64_t>(sycl::floor(scaled_origin_x));
-                const int64_t origin_iy = static_cast<int64_t>(sycl::floor(scaled_origin_y));
-                const int64_t origin_iz = static_cast<int64_t>(sycl::floor(scaled_origin_z));
-                const int64_t target_ix = static_cast<int64_t>(sycl::floor(scaled_target_x));
-                const int64_t target_iy = static_cast<int64_t>(sycl::floor(scaled_target_y));
-                const int64_t target_iz = static_cast<int64_t>(sycl::floor(scaled_target_z));
+                    const int64_t origin_ix = static_cast<int64_t>(sycl::floor(scaled_origin_x));
+                    const int64_t origin_iy = static_cast<int64_t>(sycl::floor(scaled_origin_y));
+                    const int64_t origin_iz = static_cast<int64_t>(sycl::floor(scaled_origin_z));
+                    const int64_t target_ix = static_cast<int64_t>(sycl::floor(scaled_target_x));
+                    const int64_t target_iy = static_cast<int64_t>(sycl::floor(scaled_target_y));
+                    const int64_t target_iz = static_cast<int64_t>(sycl::floor(scaled_target_z));
 
-                // Calculate the number of traversed voxels with the sum of axis steps
-                // between the origin and target grid coordinates. This mirrors the
-                // traversal behavior in traverse_ray_exclusive_impl without performing
-                // the full ray walk during estimation.
-                const int64_t diff_ix = sycl::abs(target_ix - origin_ix);
-                const int64_t diff_iy = sycl::abs(target_iy - origin_iy);
-                const int64_t diff_iz = sycl::abs(target_iz - origin_iz);
+                    // Calculate the number of traversed voxels with the sum of axis steps
+                    // between the origin and target grid coordinates. This mirrors the
+                    // traversal behavior in traverse_ray_exclusive_impl without performing
+                    // the full ray walk during estimation.
+                    const int64_t diff_ix = sycl::abs(target_ix - origin_ix);
+                    const int64_t diff_iy = sycl::abs(target_iy - origin_iy);
+                    const int64_t diff_iz = sycl::abs(target_iz - origin_iz);
 
-                const int64_t traversal_count = diff_ix + diff_iy + diff_iz;
-                // The total count includes the origin voxel plus the traversed voxels.
-                const uint32_t local_count = (traversal_count > 0) ? static_cast<uint32_t>(traversal_count + 1) : 0U;
-
-                visit_acc += local_count;
-            });
+                    const int64_t traversal_count = diff_ix + diff_iy + diff_iz;
+                    if (traversal_count > 0) {
+                        visit_acc += static_cast<uint64_t>(traversal_count);
+                        outside_acc +=
+                            static_cast<uint64_t>(sycl::max<int64_t>(0, traversal_count - 1 - shared_radius));
+                    }
+                });
         });
 
         size_t expected_voxel_visits = 0;
         auto expected_voxel_event = sycl_utils::submit_host_task(*this->queue_.ptr, {estimate_event}, [&]() {  //
-            expected_voxel_visits = static_cast<size_t>(this->expected_visit_counter_->at(0));
+            // At distance r, at most 4*r*r + 2 distinct cells can receive a miss.
+            const uint64_t r = shared_radius;
+            const uint64_t inner_cells = 1 + 2 * r + 2 * r * (r + 1) * (2 * r + 1) / 3;
+            expected_voxel_visits =
+                std::min(this->expected_visit_counter_->at(0), inner_cells + this->expected_visit_counter_->at(1));
         });
         expected_voxel_event.wait_and_throw();
 
@@ -1496,7 +1504,8 @@ private:
 
         const size_t minimum_required = this->voxel_num_ + expected_voxel_visits;
         while (this->rehash_threshold_ < static_cast<float>(minimum_required) / static_cast<float>(this->capacity_)) {
-            const size_t next_capacity = this->get_next_capacity_value();
+            const size_t next_capacity = select_capacity(
+                static_cast<size_t>(std::ceil(static_cast<double>(minimum_required) / this->rehash_threshold_)));
             if (next_capacity <= this->capacity_) {
                 break;
             }
@@ -1829,7 +1838,7 @@ private:
     shared_vector_ptr<uint32_t> integrate_voxel_counter_ = nullptr;
     shared_vector_ptr<uint32_t> insertion_failure_counter_ = nullptr;
     shared_vector_ptr<uint32_t> origin_hit_flag_ = nullptr;
-    shared_vector_ptr<uint32_t> expected_visit_counter_ = nullptr;
+    shared_vector_ptr<uint64_t> expected_visit_counter_;
     shared_vector_ptr<uint32_t> pending_words_;
     shared_vector_ptr<uint32_t> free_space_voxel_counter_ = nullptr;
     shared_vector_ptr<uint32_t> prune_voxel_counter_ = nullptr;
