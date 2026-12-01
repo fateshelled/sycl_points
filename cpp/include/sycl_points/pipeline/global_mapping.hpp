@@ -668,7 +668,7 @@ private:
         }
     }
 
-    void estimate_covariances(PointCloudShared& cloud) const {
+    void estimate_covariances(PointCloudShared& cloud) {
         const size_t N = cloud.size();
         if (N == 0U) {
             return;
@@ -679,8 +679,8 @@ private:
         }
 
         cloud.resize_covs(N);
-        auto tree = algorithms::knn::KDTree::build(this->queue_, cloud);
-        auto knn_events = tree->knn_search_async(cloud, k, this->covariance_knn_result_);
+        this->covariance_tree_.rebuild(*cloud.points, this->covariance_workspace_);
+        auto knn_events = this->covariance_tree_.knn_search_async(cloud, k, this->covariance_knn_result_);
         algorithms::covariance::estimate_async(this->covariance_knn_result_, cloud, knn_events.evs).wait_and_throw();
     }
 
@@ -1182,7 +1182,9 @@ private:
     algorithms::filter::VoxelGrid registration_voxel_grid_;
     mutable algorithms::filter::VoxelGrid map_voxel_grid_;
     algorithms::registration::Registration registration_;
-    mutable algorithms::knn::KNNResult covariance_knn_result_;
+    algorithms::knn::KDTree covariance_tree_{this->queue_};
+    algorithms::knn::KDTree::BuildWorkspace covariance_workspace_;
+    algorithms::knn::KNNResult covariance_knn_result_;
 
     std::unique_ptr<algorithms::mapping::OccupancyGridMap> map_a_;
     std::unique_ptr<algorithms::mapping::OccupancyGridMap> map_b_;
