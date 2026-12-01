@@ -733,7 +733,6 @@ private:
         this->old_id_ = this->active_id_;
 
         this->active_map_ = this->standby_map_;
-        this->active_map_->clear_preserving_capacity();
         this->standby_map_ = nullptr;
 
         const auto& previous = this->submaps_[this->old_id_];
