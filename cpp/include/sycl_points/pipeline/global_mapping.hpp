@@ -131,23 +131,6 @@ struct MappingEdge {
 /// @note The class is intended to be driven from a single processing thread.
 class GlobalMapping {
 public:
-    struct ScanInsertTiming {
-        std::optional<size_t> active_id;
-        std::optional<size_t> old_id;
-        size_t overlap_frames_before = 0U;
-        bool first_scan = false;
-        double active_insert_us = 0.0;
-        double old_insert_us = 0.0;
-        double old_finalize_us = 0.0;
-        double extract_us = 0.0;
-        double adjacent_gicp_us = 0.0;
-        double save_us = 0.0;
-        double clear_us = 0.0;
-        algorithms::mapping::OccupancyGridMap::InsertTiming grid;
-
-        double total_us() const { return this->active_insert_us + this->old_insert_us + this->old_finalize_us; }
-    };
-
     GlobalMapping(const sycl_utils::DeviceQueue& queue, const GlobalMappingParams& params = GlobalMappingParams())
         : queue_(queue),
           params_(params),
@@ -155,7 +138,8 @@ public:
           extract_scratch_cloud_(queue),
           registration_target_cloud_(queue),
           assembled_map_cloud_(queue),
-          registration_voxel_grid_(queue, params.registration_voxel_size > 0.0f ? params.registration_voxel_size : 1.0f),
+          registration_voxel_grid_(queue,
+                                   params.registration_voxel_size > 0.0f ? params.registration_voxel_size : 1.0f),
           map_voxel_grid_(queue, params.voxel_size > 0.0f ? params.voxel_size : 1.0f),
           registration_(queue) {
         this->validate_params();
@@ -179,8 +163,8 @@ public:
         this->add_scan_in_place(this->scan_cloud_, T_odom_lidar, sequence, stamp);
     }
 
-    void add_scan_in_place(PointCloudShared& scan, const Eigen::Isometry3f& T_odom_lidar,
-                           const uint64_t sequence, const double stamp) {
+    void add_scan_in_place(PointCloudShared& scan, const Eigen::Isometry3f& T_odom_lidar, const uint64_t sequence,
+                           const double stamp) {
         this->clear_current_processing_time();
         if (!scan.points || scan.points->empty()) {
             return;
@@ -202,40 +186,33 @@ public:
             this->add_delta_time(ProcessName::compute_covariances, dt_covariance);
         }
 
-        auto& timing = this->scan_insert_timing_;
         if (this->active_map_ == nullptr) {
-            timing.first_scan = true;
-            time_utils::measure_execution(
-                [&]() { this->start_first_submap(scan, T_odom_lidar, sequence, stamp); },
-                timing.active_insert_us);
-            timing.active_id = this->active_id_;
-            this->add_delta_time(ProcessName::insert_scan, timing.total_us());
+            double dt_start = 0.0;
+            time_utils::measure_execution([&]() { this->start_first_submap(scan, T_odom_lidar, sequence, stamp); },
+                                          dt_start);
+            this->add_delta_time(ProcessName::insert_scan, dt_start);
             return;
         }
 
-        timing.active_id = this->active_id_;
-        timing.overlap_frames_before = this->overlap_frames_left_;
-        time_utils::measure_execution(
-            [&]() { this->insert_into_active(scan, T_odom_lidar, sequence, stamp); },
-            timing.active_insert_us);
+        double dt_insert = 0.0;
+        time_utils::measure_execution([&]() { this->insert_into_active(scan, T_odom_lidar, sequence, stamp); },
+                                      dt_insert);
 
         if (this->overlap_frames_left_ > 0U) {
-            timing.old_id = this->old_id_;
-            time_utils::measure_execution(
-                [&]() { this->insert_into_old(scan, T_odom_lidar, sequence, stamp); },
-                timing.old_insert_us);
+            time_utils::measure_execution([&]() { this->insert_into_old(scan, T_odom_lidar, sequence, stamp); },
+                                          dt_insert);
             --this->overlap_frames_left_;
             if (this->overlap_frames_left_ == 0U) {
                 // The overlap insert and the old submap finalization share the insert stage.
-                time_utils::measure_execution([&]() { this->finalize_old_submap(); }, timing.old_finalize_us);
+                time_utils::measure_execution([&]() { this->finalize_old_submap(); }, dt_insert);
             }
         }
-        this->add_delta_time(ProcessName::insert_scan, timing.total_us());
+        this->add_delta_time(ProcessName::insert_scan, dt_insert);
 
         {
             double dt_update = 0.0;
-            time_utils::measure_execution(
-                [&]() { this->maybe_start_next_submap(scan, T_odom_lidar, sequence, stamp); }, dt_update);
+            time_utils::measure_execution([&]() { this->maybe_start_next_submap(scan, T_odom_lidar, sequence, stamp); },
+                                          dt_update);
             this->add_delta_time(ProcessName::update_submap, dt_update);
         }
     }
@@ -244,7 +221,6 @@ public:
     /// @note After this call the object must not be reused.
     void flush() {
         this->current_processing_time_.clear();
-        this->scan_insert_timing_ = {};
 
         double dt_finalize = 0.0;
         if (this->overlap_frames_left_ > 0U) {
@@ -354,12 +330,10 @@ public:
                        const Eigen::Matrix<double, 6, 6>& information, const bool optimize_now = true) {
         if (from_id >= this->submaps_.size() || to_id >= this->submaps_.size() || from_id == to_id ||
             !this->submaps_[from_id].finalized || !this->submaps_[to_id].finalized ||
-            !this->submaps_[from_id].has_T_map || !this->submaps_[to_id].has_T_map ||
-            !Z_from_to.matrix().allFinite()) {
+            !this->submaps_[from_id].has_T_map || !this->submaps_[to_id].has_T_map || !Z_from_to.matrix().allFinite()) {
             return false;
         }
-        const auto sanitized_info =
-            algorithms::graph::PoseGraphSolver::sanitize_information_matrix(information, true);
+        const auto sanitized_info = algorithms::graph::PoseGraphSolver::sanitize_information_matrix(information, true);
         if (!sanitized_info.has_value()) {
             return false;
         }
@@ -397,8 +371,8 @@ public:
 
         const auto from_cloud = this->get_or_build_registration_cloud(this->submaps_[from_id]);
         const auto to_cloud = this->get_or_build_registration_cloud(this->submaps_[to_id]);
-        if (!from_cloud || !to_cloud || from_cloud->size() < 4U || to_cloud->size() < 4U ||
-            !from_cloud->has_cov() || !to_cloud->has_cov()) {
+        if (!from_cloud || !to_cloud || from_cloud->size() < 4U || to_cloud->size() < 4U || !from_cloud->has_cov() ||
+            !to_cloud->has_cov()) {
             return std::nullopt;
         }
 
@@ -472,8 +446,7 @@ public:
                 if (result.valid() && result.accepted_steps > 0U) {
                     auto pose_changed = [](const Eigen::Isometry3f& a, const Eigen::Isometry3f& b) {
                         const float dt = (a.translation() - b.translation()).norm();
-                        const float dr =
-                            std::abs(Eigen::AngleAxisf(a.linear().transpose() * b.linear()).angle());
+                        const float dr = std::abs(Eigen::AngleAxisf(a.linear().transpose() * b.linear()).angle());
                         return dt > kPoseChangeTranslationEps || dr > kPoseChangeRotationEps;
                     };
 
@@ -517,7 +490,6 @@ public:
     }
 
     const auto& get_current_processing_time() const { return this->current_processing_time_; }
-    const ScanInsertTiming& get_scan_insert_timing() const { return this->scan_insert_timing_; }
     const auto& get_total_processing_times() const { return this->total_processing_times_; }
 
     /// @brief Number of submaps that can be placed in the map frame.
@@ -581,13 +553,11 @@ private:
             this->params_.odom_fallback_sigma_translation <= 0.0f) {
             throw std::invalid_argument("GlobalMappingParams::odom_fallback_sigma_translation must be positive");
         }
-        if (!std::isfinite(this->params_.gicp_information_scale) ||
-            this->params_.gicp_information_scale <= 0.0f) {
+        if (!std::isfinite(this->params_.gicp_information_scale) || this->params_.gicp_information_scale <= 0.0f) {
             throw std::invalid_argument("GlobalMappingParams::gicp_information_scale must be positive");
         }
         if (!std::isfinite(this->params_.loop_inlier_ratio_threshold) ||
-            this->params_.loop_inlier_ratio_threshold < 0.0f ||
-            this->params_.loop_inlier_ratio_threshold > 1.0f) {
+            this->params_.loop_inlier_ratio_threshold < 0.0f || this->params_.loop_inlier_ratio_threshold > 1.0f) {
             throw std::invalid_argument("GlobalMappingParams::loop_inlier_ratio_threshold must be in [0, 1]");
         }
         if (!std::isfinite(this->params_.loop_max_translation_change) ||
@@ -736,13 +706,13 @@ private:
 
         this->active_map_ = this->map_a_.get();
         this->active_id_ = 0U;
-        this->active_map_->add_point_cloud(scan_cloud, Eigen::Isometry3f::Identity(), &this->scan_insert_timing_.grid);
+        this->active_map_->add_point_cloud(scan_cloud, Eigen::Isometry3f::Identity());
     }
 
     void insert_into_active(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
                             const uint64_t sequence, const double stamp) {
         const Eigen::Isometry3f T_S_L = this->submaps_[this->active_id_].T_odom_S.inverse() * T_odom_lidar;
-        this->active_map_->add_point_cloud(scan_cloud, T_S_L, &this->scan_insert_timing_.grid);
+        this->active_map_->add_point_cloud(scan_cloud, T_S_L);
 
         auto& record = this->submaps_[this->active_id_];
         record.last_sequence = sequence;
@@ -752,7 +722,7 @@ private:
     void insert_into_old(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
                          const uint64_t sequence, const double stamp) {
         const Eigen::Isometry3f T_S_L = this->submaps_[this->old_id_].T_odom_S.inverse() * T_odom_lidar;
-        this->old_map_->add_point_cloud(scan_cloud, T_S_L, &this->scan_insert_timing_.grid);
+        this->old_map_->add_point_cloud(scan_cloud, T_S_L);
 
         auto& record = this->submaps_[this->old_id_];
         record.last_sequence = sequence;
@@ -793,7 +763,7 @@ private:
         this->submaps_.push_back(record);
 
         this->active_id_ = record.id;
-        this->active_map_->add_point_cloud(scan_cloud, Eigen::Isometry3f::Identity(), &this->scan_insert_timing_.grid);
+        this->active_map_->add_point_cloud(scan_cloud, Eigen::Isometry3f::Identity());
         this->overlap_frames_left_ = this->params_.overlap_frames;
 
         if (this->overlap_frames_left_ == 0U) {
@@ -804,8 +774,7 @@ private:
     void finalize_old_submap() {
         this->finalize_record(this->old_id_, this->old_map_, this->active_id_, this->active_map_, true);
 
-        time_utils::measure_execution([&]() { this->old_map_->clear_preserving_capacity(); },
-                                      this->scan_insert_timing_.clear_us);
+        this->old_map_->clear_preserving_capacity();
         this->standby_map_ = this->old_map_;
         this->old_map_ = nullptr;
     }
@@ -823,20 +792,13 @@ private:
         auto& record = this->submaps_[id];
         record.finalized = true;
 
-        PointCloudShared::Ptr cloud;
-        time_utils::measure_execution(
-            [&]() {
-                map->extract_all_points(this->extract_scratch_cloud_);
-                cloud = std::make_shared<PointCloudShared>(this->queue_, this->extract_scratch_cloud_);
-            },
-            this->scan_insert_timing_.extract_us);
+        map->extract_all_points(this->extract_scratch_cloud_);
+        auto cloud = std::make_shared<PointCloudShared>(this->queue_, this->extract_scratch_cloud_);
         record.num_points = cloud->size();
         record.cloud = cloud;
 
         if (connect && neighbor_id != id && record.has_T_map) {
-            const auto edge = time_utils::measure_execution(
-                [&]() { return this->estimate_adjacent_edge(id, neighbor_id, neighbor_map); },
-                this->scan_insert_timing_.adjacent_gicp_us);
+            const auto edge = this->estimate_adjacent_edge(id, neighbor_id, neighbor_map);
             this->edges_.push_back(edge);
 
             auto& neighbor = this->submaps_[neighbor_id];
@@ -844,7 +806,7 @@ private:
             neighbor.has_T_map = true;
         }
 
-        time_utils::measure_execution([&]() { this->save_submap(record, *cloud); }, this->scan_insert_timing_.save_us);
+        this->save_submap(record, *cloud);
     }
 
     Eigen::Matrix<double, 6, 6> fallback_information() const {
@@ -928,8 +890,8 @@ private:
             is_loop ? this->params_.loop_inlier_ratio_threshold : this->params_.registration_inlier_ratio_threshold;
         const float max_translation_change =
             is_loop ? this->params_.loop_max_translation_change : this->params_.registration_max_translation_change;
-        const float max_rotation_change_deg = is_loop ? this->params_.loop_max_rotation_change_deg
-                                                      : this->params_.registration_max_rotation_change_deg;
+        const float max_rotation_change_deg =
+            is_loop ? this->params_.loop_max_rotation_change_deg : this->params_.registration_max_rotation_change_deg;
 
         edge.verified = result.converged && edge.inlier_ratio >= inlier_threshold &&
                         edge.translation_change <= max_translation_change &&
@@ -954,8 +916,8 @@ private:
                 static_cast<double>(final_lin.error), final_lin.inlier);
             if (s_sq.has_value()) {
                 const double calibrated_scale = static_cast<double>(this->params_.gicp_information_scale) / (*s_sq);
-                const auto info = algorithms::graph::PoseGraphSolver::information_from_gicp_hessian(
-                    final_lin.H, edge.Z, calibrated_scale);
+                const auto info = algorithms::graph::PoseGraphSolver::information_from_gicp_hessian(final_lin.H, edge.Z,
+                                                                                                    calibrated_scale);
                 if (info.has_value()) {
                     // Adjacent edges carry a frontend odometry prior, so add fallback_information() to
                     // keep degenerate directions constrained; loop edges keep pure geometric information.
@@ -1003,8 +965,8 @@ private:
         }
 
         this->scratch_tree_.rebuild(*target_cloud->points, this->tree_workspace_);
-        return this->register_submap_pair(from_id, to_id, *from_cloud, *target_cloud, this->scratch_tree_, odom_relative,
-                                          MappingEdge::Kind::GICP);
+        return this->register_submap_pair(from_id, to_id, *from_cloud, *target_cloud, this->scratch_tree_,
+                                          odom_relative, MappingEdge::Kind::GICP);
     }
 
     static const char* edge_kind_name(const MappingEdge::Kind kind) {
@@ -1089,43 +1051,43 @@ private:
     }
 
     void write_metadata(std::ostream& json, const SubmapRecord& record) const {
-            const auto T_odom = record.T_odom_S.matrix();
-            const auto T_map = record.T_map_S.matrix();
-            json << std::fixed << std::setprecision(9);
-            json << "{\n";
-            json << "  \"submap_id\": " << record.id << ",\n";
-            json << "  \"finalized\": " << (record.finalized ? "true" : "false") << ",\n";
-            json << "  \"has_T_map\": " << (record.has_T_map ? "true" : "false") << ",\n";
-            json << "  \"first_sequence\": " << record.first_sequence << ",\n";
-            json << "  \"last_sequence\": " << record.last_sequence << ",\n";
-            json << "  \"first_stamp\": " << record.first_stamp << ",\n";
-            json << "  \"last_stamp\": " << record.last_stamp << ",\n";
-            json << "  \"num_points\": " << record.num_points << ",\n";
-            this->write_matrix(json, "T_odom_S", T_odom);
-            this->write_matrix(json, "T_map_S", T_map);
-            json << "  \"edges\": [";
-            bool first_edge = true;
-            for (const auto& edge : this->edges_) {
-                if (edge.from != record.id && edge.to != record.id) {
-                    continue;
-                }
-                if (!first_edge) {
-                    json << ",";
-                }
-                first_edge = false;
-                json << "\n    {\"from\": " << edge.from << ", \"to\": " << edge.to << ", \"kind\": \""
-                     << edge_kind_name(edge.kind) << "\"" << ", \"verified\": " << (edge.verified ? "true" : "false")
-                     << ", \"has_gicp_information\": " << (edge.has_gicp_information ? "true" : "false")
-                     << ", \"inlier_ratio\": " << edge.inlier_ratio
-                     << ", \"translation_change\": " << edge.translation_change
-                     << ", \"rotation_change_deg\": " << edge.rotation_change_deg << ", \"error\": " << edge.error
-                     << ", \"Z\": ";
-                this->write_matrix_value(json, edge.Z.matrix());
-                json << ", \"information\": ";
-                this->write_matrix_value(json, edge.information);
-                json << "}";
+        const auto T_odom = record.T_odom_S.matrix();
+        const auto T_map = record.T_map_S.matrix();
+        json << std::fixed << std::setprecision(9);
+        json << "{\n";
+        json << "  \"submap_id\": " << record.id << ",\n";
+        json << "  \"finalized\": " << (record.finalized ? "true" : "false") << ",\n";
+        json << "  \"has_T_map\": " << (record.has_T_map ? "true" : "false") << ",\n";
+        json << "  \"first_sequence\": " << record.first_sequence << ",\n";
+        json << "  \"last_sequence\": " << record.last_sequence << ",\n";
+        json << "  \"first_stamp\": " << record.first_stamp << ",\n";
+        json << "  \"last_stamp\": " << record.last_stamp << ",\n";
+        json << "  \"num_points\": " << record.num_points << ",\n";
+        this->write_matrix(json, "T_odom_S", T_odom);
+        this->write_matrix(json, "T_map_S", T_map);
+        json << "  \"edges\": [";
+        bool first_edge = true;
+        for (const auto& edge : this->edges_) {
+            if (edge.from != record.id && edge.to != record.id) {
+                continue;
             }
-            json << "\n  ]\n}\n";
+            if (!first_edge) {
+                json << ",";
+            }
+            first_edge = false;
+            json << "\n    {\"from\": " << edge.from << ", \"to\": " << edge.to << ", \"kind\": \""
+                 << edge_kind_name(edge.kind) << "\"" << ", \"verified\": " << (edge.verified ? "true" : "false")
+                 << ", \"has_gicp_information\": " << (edge.has_gicp_information ? "true" : "false")
+                 << ", \"inlier_ratio\": " << edge.inlier_ratio
+                 << ", \"translation_change\": " << edge.translation_change
+                 << ", \"rotation_change_deg\": " << edge.rotation_change_deg << ", \"error\": " << edge.error
+                 << ", \"Z\": ";
+            this->write_matrix_value(json, edge.Z.matrix());
+            json << ", \"information\": ";
+            this->write_matrix_value(json, edge.information);
+            json << "}";
+        }
+        json << "\n  ]\n}\n";
     }
 
     void write_matrix(std::ostream& stream, const char* name, const Eigen::Matrix4f& matrix) const {
@@ -1288,12 +1250,10 @@ private:
 
     std::map<std::string, double> current_processing_time_;
     std::map<std::string, std::vector<double>> total_processing_times_;
-    ScanInsertTiming scan_insert_timing_;
     SubmapWriter submap_writer_;
 
     void clear_current_processing_time() {
         this->current_processing_time_.clear();
-        this->scan_insert_timing_ = {};
         for (const auto& item : this->pn_map_) {
             // The finalize and graph optimization stages do not run on every scan.
             if (item.first == ProcessName::finalize_submap || item.first == ProcessName::optimize_graph) {

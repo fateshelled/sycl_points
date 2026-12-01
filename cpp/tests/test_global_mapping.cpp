@@ -77,27 +77,6 @@ TEST(GlobalMappingTest, SplitsSubmapsAndConnectsAdjacentEdges) {
             const Eigen::Isometry3f T_odom_lidar =
                 T_odom_S0 * Eigen::Translation3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
             mapping.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
-            const auto& timing = mapping.get_scan_insert_timing();
-            EXPECT_EQ(timing.first_scan, i == 0);
-            EXPECT_DOUBLE_EQ(timing.total_us(), mapping.get_current_processing_time().at("3. insert scan"));
-            EXPECT_GT(timing.active_insert_us, 0.0);
-            if (i < 2) {
-                EXPECT_EQ(timing.active_id, 0U);
-                EXPECT_FALSE(timing.old_id.has_value());
-                EXPECT_EQ(timing.overlap_frames_before, 0U);
-                EXPECT_DOUBLE_EQ(timing.old_insert_us, 0.0);
-                EXPECT_DOUBLE_EQ(timing.old_finalize_us, 0.0);
-            } else if (i == 2 || i == 3) {
-                EXPECT_EQ(timing.active_id, 1U);
-                EXPECT_EQ(timing.old_id, 0U);
-                EXPECT_EQ(timing.overlap_frames_before, static_cast<size_t>(4 - i));
-                EXPECT_GT(timing.old_insert_us, 0.0);
-                if (i == 3) {
-                    EXPECT_GT(timing.old_finalize_us, 0.0);
-                } else {
-                    EXPECT_DOUBLE_EQ(timing.old_finalize_us, 0.0);
-                }
-            }
             const auto correction = mapping.map_to_odom();
             ASSERT_TRUE(correction.has_value());
             if (i == 0) {
@@ -106,11 +85,6 @@ TEST(GlobalMappingTest, SplitsSubmapsAndConnectsAdjacentEdges) {
             const auto& active = mapping.submaps().back();
             EXPECT_TRUE((*correction * active.T_odom_S).matrix().isApprox(active.T_map_S.matrix(), 1e-5f));
         }
-        sycl_points::PointCloudShared empty_cloud(queue);
-        mapping.add_scan(empty_cloud, T_odom_S0, 6U, 1.6);
-        EXPECT_FALSE(mapping.get_scan_insert_timing().active_id.has_value());
-        EXPECT_FALSE(mapping.get_scan_insert_timing().old_id.has_value());
-        EXPECT_DOUBLE_EQ(mapping.get_scan_insert_timing().total_us(), 0.0);
         mapping.flush();
         EXPECT_FALSE(mapping.map_to_odom().has_value());
 
@@ -213,8 +187,7 @@ TEST(GlobalMappingTest, OptimizesPoseGraphOnLoopEdgeAndUpdatesMapAndMetadata) {
 
         // Register a verified GICP loop edge between submap 0 and submap 2 with >0.5 m initial error
         // (would be rejected by adjacent registration_max_translation_change=0.5f, accepted by loop limit).
-        const Eigen::Isometry3f T_0_2_true =
-            mapping.submaps()[0].T_map_S.inverse() * mapping.submaps()[2].T_map_S;
+        const Eigen::Isometry3f T_0_2_true = mapping.submaps()[0].T_map_S.inverse() * mapping.submaps()[2].T_map_S;
         Eigen::Isometry3f T_0_2_guess = T_0_2_true;
         T_0_2_guess.translation().x() += 0.65f;
         const auto reg_loop = mapping.register_and_add_loop_edge(0U, 2U, T_0_2_guess, true);
@@ -248,8 +221,7 @@ TEST(GlobalMappingTest, OptimizesPoseGraphOnLoopEdgeAndUpdatesMapAndMetadata) {
         ASSERT_FALSE(mapping.submaps()[active_id].finalized);
         EXPECT_FALSE(mapping.add_loop_edge(0U, active_id, Z_pull, strong_info, true));
         EXPECT_FALSE(mapping.register_and_add_loop_edge(0U, active_id, Z_pull, true).has_value());
-        EXPECT_FALSE(
-            mapping.add_loop_edge(0U, 2U, Z_pull, -0.5 * Eigen::Matrix<double, 6, 6>::Identity(), true));
+        EXPECT_FALSE(mapping.add_loop_edge(0U, 2U, Z_pull, -0.5 * Eigen::Matrix<double, 6, 6>::Identity(), true));
         EXPECT_FALSE(mapping.add_loop_edge(0U, 2U, Z_pull, Eigen::Matrix<double, 6, 6>::Zero(), true));
         EXPECT_EQ(mapping.graph_revision(), rev_before_pull);
 
@@ -418,9 +390,9 @@ TEST(GlobalMappingTest, BoxFilterAllPointsFilteredSkipsScanSafely) {
         params.scan_box_filter.max = 10.0f;
         sycl_points::pipeline::GlobalMapping mapping(queue, params);
 
-        auto out_of_range = MakePointCloud(
-            queue, {Eigen::Vector3f(0.1f, 0.0f, 0.0f), Eigen::Vector3f(20.0f, 0.0f, 0.0f),
-                    Eigen::Vector3f(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f)});
+        auto out_of_range =
+            MakePointCloud(queue, {Eigen::Vector3f(0.1f, 0.0f, 0.0f), Eigen::Vector3f(20.0f, 0.0f, 0.0f),
+                                   Eigen::Vector3f(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f)});
         EXPECT_NO_THROW(mapping.add_scan(out_of_range, Eigen::Isometry3f::Identity(), 0U, 1.0));
         EXPECT_TRUE(mapping.submaps().empty());
         EXPECT_FALSE(mapping.map_to_odom().has_value());
@@ -503,8 +475,7 @@ TEST(GlobalMappingTest, SkipsRegistrationDownsamplingWhenVoxelSizeMatchesSubmap)
         const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> eig(edge.information);
         EXPECT_GT(eig.eigenvalues().minCoeff(), 0.0);
 
-        const Eigen::Isometry3f T_0_2_true =
-            mapping.submaps()[0].T_map_S.inverse() * mapping.submaps()[2].T_map_S;
+        const Eigen::Isometry3f T_0_2_true = mapping.submaps()[0].T_map_S.inverse() * mapping.submaps()[2].T_map_S;
         Eigen::Isometry3f T_0_2_guess = T_0_2_true;
         T_0_2_guess.translation().x() += 0.3f;
         const auto loop_edge = mapping.register_and_add_loop_edge(0U, 2U, T_0_2_guess, true);
@@ -539,8 +510,7 @@ TEST(GlobalMappingTest, ReusesCachedRegistrationCloudAndKDTreeForLoopTargets) {
         ASSERT_GE(mapping.finalized_submap_count(), 3U);
         EXPECT_EQ(mapping.submaps()[2].registration_kdtree, nullptr);
 
-        const Eigen::Isometry3f T_0_2_true =
-            mapping.submaps()[0].T_map_S.inverse() * mapping.submaps()[2].T_map_S;
+        const Eigen::Isometry3f T_0_2_true = mapping.submaps()[0].T_map_S.inverse() * mapping.submaps()[2].T_map_S;
         Eigen::Isometry3f T_0_2_guess = T_0_2_true;
         T_0_2_guess.translation().x() += 0.3f;
         const auto loop_0_2 = mapping.register_and_add_loop_edge(0U, 2U, T_0_2_guess, false);
@@ -553,8 +523,7 @@ TEST(GlobalMappingTest, ReusesCachedRegistrationCloudAndKDTreeForLoopTargets) {
         EXPECT_NE(cached_cloud, mapping.submaps()[2].cloud);
         ASSERT_NE(cached_tree, nullptr);
 
-        const Eigen::Isometry3f T_1_2_true =
-            mapping.submaps()[1].T_map_S.inverse() * mapping.submaps()[2].T_map_S;
+        const Eigen::Isometry3f T_1_2_true = mapping.submaps()[1].T_map_S.inverse() * mapping.submaps()[2].T_map_S;
         Eigen::Isometry3f T_1_2_guess = T_1_2_true;
         T_1_2_guess.translation().x() += 0.3f;
         const auto loop_1_2 = mapping.register_and_add_loop_edge(1U, 2U, T_1_2_guess, true);

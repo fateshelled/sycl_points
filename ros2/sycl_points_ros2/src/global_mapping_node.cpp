@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cinttypes>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -506,10 +505,6 @@ private:
 
     struct ProcessedScan {
         bool processed = false;
-        size_t session_index = 0U;
-        uint64_t sequence = 0U;
-        double scan_stamp = 0.0;
-        pipeline::GlobalMapping::ScanInsertTiming insert_timing;
         double dt_from_ros2_msg = 0.0;
         double dt_tf_cache = 0.0;
         double elapsed_us = 0.0;
@@ -523,8 +518,10 @@ private:
         ProcessedScan frame;
         try {
             const bool converted = time_utils::measure_execution(
-                [&]() { return fromROS2msg(*this->queue_, msg.cloud, this->scan_cloud_, this->msg_buffer_,
-                                          true, true, true, false); },
+                [&]() {
+                    return fromROS2msg(*this->queue_, msg.cloud, this->scan_cloud_, this->msg_buffer_, true, true, true,
+                                       false);
+                },
                 frame.dt_from_ros2_msg);
             if (!converted || !this->scan_cloud_ || this->scan_cloud_->size() == 0U) {
                 ++this->dropped_empty_cloud_;
@@ -538,10 +535,6 @@ private:
             ++this->processed_;
 
             frame.processed = true;
-            frame.session_index = this->session_index_;
-            frame.sequence = msg.sequence;
-            frame.scan_stamp = scan_stamp;
-            frame.insert_timing = this->mapping_->get_scan_insert_timing();
             frame.pipeline_processing_times = this->mapping_->get_current_processing_time();
             frame.processing_subtotal = frame.dt_from_ros2_msg;
             for (const auto& [process_name, time] : frame.pipeline_processing_times) {
@@ -721,11 +714,6 @@ private:
         }
         this->add_delta_time("7. update TF cache", frame.dt_tf_cache);
         this->add_delta_time("8. total", total_time);
-        const auto& grid = frame.insert_timing.grid;
-        this->add_delta_time("grid hits", grid.hit_us);
-        this->add_delta_time("grid free space", grid.free_space_us);
-        this->add_delta_time("grid apply", grid.apply_us);
-        this->add_delta_time("grid rehash", grid.rehash_us);
 
         this->add_delta_time("9. processing elapsed", frame.elapsed_us);
         this->add_delta_time("10. queue wait", frame.queue_us);
@@ -738,25 +726,7 @@ private:
             }
             this->print_processing_times("7. update TF cache", frame.dt_tf_cache);
             this->print_processing_times("8. total", total_time);
-        }
-        constexpr double SLOW_SCAN_THRESHOLD_US = 100000.0;
-        if (total_time > SLOW_SCAN_THRESHOLD_US) {
-            const auto& timing = frame.insert_timing;
-            const auto active_id = timing.active_id ? std::to_string(*timing.active_id) : "none";
-            const auto old_id = timing.old_id ? std::to_string(*timing.old_id) : "none";
-            RCLCPP_INFO(this->get_logger(),
-                        "Slow scan: session=%zu sequence=%" PRIu64
-                        " stamp=%.9f first_scan=%s "
-                        "active_id=%s old_id=%s overlap_frames_before=%zu total_us=%.2f insert_us=%.2f "
-                        "active_insert_us=%.2f old_insert_us=%.2f old_finalize_us=%.2f "
-                        "extract_us=%.2f adjacent_gicp_us=%.2f save_us=%.2f clear_us=%.2f "
-                        "hit_us=%.2f free_space_us=%.2f apply_us=%.2f rehash_us=%.2f "
-                        "visit_bound=%zu added_voxels=%zu last_capacity=%zu",
-                        frame.session_index, frame.sequence, frame.scan_stamp, timing.first_scan ? "true" : "false",
-                        active_id.c_str(), old_id.c_str(), timing.overlap_frames_before, total_time, timing.total_us(),
-                        timing.active_insert_us, timing.old_insert_us, timing.old_finalize_us, timing.extract_us,
-                        timing.adjacent_gicp_us, timing.save_us, timing.clear_us, grid.hit_us, grid.free_space_us,
-                        grid.apply_us, grid.rehash_us, grid.visited_upper_bound, grid.added_voxels, grid.capacity);
+            RCLCPP_INFO(this->get_logger(), "");
         }
     }
 
