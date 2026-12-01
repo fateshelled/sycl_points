@@ -226,6 +226,7 @@ public:
 
         // Saved submaps are grouped per session so a frontend restart cannot overwrite them.
         this->base_output_directory_ = this->parameters_.mapping.output_directory;
+        this->parameters_.mapping.async_submap_pcd = true;
         this->parameters_.mapping.output_directory = this->session_output_directory();
         this->mapping_ = std::make_unique<pipeline::GlobalMapping>(*this->queue_, this->parameters_.mapping);
 

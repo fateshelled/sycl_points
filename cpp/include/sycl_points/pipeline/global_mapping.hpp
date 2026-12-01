@@ -24,6 +24,7 @@
 #include "sycl_points/algorithms/mapping/occupancy_grid_map.hpp"
 #include "sycl_points/algorithms/registration/registration.hpp"
 #include "sycl_points/io/point_cloud_writer.hpp"
+#include "sycl_points/io/submap_writer.hpp"
 #include "sycl_points/points/point_cloud.hpp"
 #include "sycl_points/utils/eigen_utils.hpp"
 #include "sycl_points/utils/time_utils.hpp"
@@ -79,6 +80,7 @@ struct GlobalMappingParams {
     BoxFilter scan_box_filter;
     /// @brief Directory for saved submaps. Empty disables persistence.
     std::string output_directory;
+    bool async_submap_pcd = false;
     bool retain_processing_history = true;
 };
 
@@ -250,6 +252,7 @@ public:
         }
         this->add_delta_time(ProcessName::finalize_submap, dt_finalize);
 
+        this->submap_writer_.finish();
         this->optimize_pose_graph();
 
         if (this->metadata_dirty_ && !this->params_.output_directory.empty()) {
@@ -1025,7 +1028,11 @@ private:
             base << this->params_.output_directory << "/submap_" << std::setw(6) << std::setfill('0') << record.id;
 
             const std::string pcd_path = base.str() + ".pcd";
-            PointCloudWriter::writePCD(pcd_path, cloud, true);
+            if (this->params_.async_submap_pcd) {
+                this->submap_writer_.enqueue({pcd_path, record.cloud});
+            } else {
+                PointCloudWriter::writePCD(pcd_path, cloud, true);
+            }
             this->save_submap_metadata(record);
         } catch (const std::exception&) {
             // Persistence is best-effort; the submap state machine must keep running.
@@ -1255,6 +1262,7 @@ private:
     std::map<std::string, double> current_processing_time_;
     std::map<std::string, std::vector<double>> total_processing_times_;
     ScanInsertTiming scan_insert_timing_;
+    SubmapWriter submap_writer_;
 
     void clear_current_processing_time() {
         this->current_processing_time_.clear();
