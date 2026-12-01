@@ -16,6 +16,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_components/register_node_macro.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -56,6 +57,7 @@ struct Parameters {
     int queue_capacity = 50;
     int max_scans_per_cycle = 10;
     bool require_deskewed = false;
+    bool log_each_scan = false;
 
     pipeline::GlobalMappingParams mapping;
 };
@@ -88,6 +90,8 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
     params.max_scans_per_cycle =
         node->declare_parameter<int>("backend/max_scans_per_cycle", params.max_scans_per_cycle);
     params.require_deskewed = node->declare_parameter<bool>("backend/require_deskewed", params.require_deskewed);
+    params.log_each_scan = node->declare_parameter<bool>("backend/log_each_scan", false);
+    params.mapping.retain_processing_history = false;
 
     params.mapping.scan_box_filter.enable = node->declare_parameter<bool>("backend/scan/preprocess/box_filter/enable",
                                                                           params.mapping.scan_box_filter.enable);
@@ -292,7 +296,7 @@ public:
             // The executor completes in-flight callbacks before destruction; these locks preserve lock order.
             std::lock_guard<std::mutex> mapping_lock(this->mapping_mutex_);
             std::lock_guard<std::mutex> queue_lock(this->scan_queue_mutex_);
-            this->mapping_->flush();
+            this->flush_mapping();
             this->log_optimization_warning();
             this->save_global_map();
             this->log_diagnostics();
@@ -364,9 +368,12 @@ private:
         this->scan_queue_.push_back({std::move(msg), this->scan_epoch_.load()});
     }
 
+    using Clock = std::chrono::steady_clock;
+    using Microseconds = std::chrono::duration<double, std::micro>;
     struct QueuedScan {
         MappingScanMsg::ConstSharedPtr msg;
         uint64_t epoch = 0U;
+        Clock::time_point received = Clock::now();
     };
 
     void process_queue() {
@@ -383,28 +390,31 @@ private:
             }
         }
 
-        std::vector<ProcessedScan> frames;
-        frames.reserve(batch.size());
-        {
-            std::lock_guard<std::mutex> lock(this->mapping_mutex_);
-            for (const auto& item : batch) {
+        for (const auto& item : batch) {
+            ProcessedScan frame;
+            const auto requested = Clock::now();
+            {
+                std::lock_guard<std::mutex> lock(this->mapping_mutex_);
+                const auto acquired = Clock::now();
                 if (item.epoch != this->mapping_epoch_) {
                     // Scans queued before the frontend restart must not enter the new session.
                     this->mapping_epoch_ = item.epoch;
                     this->start_new_session();
                 }
-                auto frame = this->process_scan(*item.msg);
+                frame = this->process_scan(*item.msg);
                 if (frame.processed) {
                     time_utils::measure_execution([&]() { this->update_map_to_odom_cache(); }, frame.dt_tf_cache);
-                    frames.push_back(std::move(frame));
+                    frame.elapsed_us = Microseconds(Clock::now() - acquired).count();
+                    frame.queue_us = Microseconds(requested - item.received).count();
+                    frame.lock_us = Microseconds(acquired - requested).count();
+                }
+                if (&item == &batch.back()) {
+                    this->log_storage_issues();
                 }
             }
-
-            this->log_storage_issues();
-        }
-
-        for (const auto& frame : frames) {
-            this->record_processing_times(frame);
+            if (frame.processed) {
+                this->record_processing_times(frame);
+            }
         }
     }
 
@@ -414,7 +424,7 @@ private:
             this->cached_map_to_odom_.reset();
         }
         try {
-            this->mapping_->flush();
+            this->flush_mapping();
             this->log_optimization_warning();
         } catch (const std::exception& e) {
             RCLCPP_WARN(this->get_logger(), "Failed to finalize the previous mapping session: %s", e.what());
@@ -503,6 +513,9 @@ private:
         pipeline::GlobalMapping::ScanInsertTiming insert_timing;
         double dt_from_ros2_msg = 0.0;
         double dt_tf_cache = 0.0;
+        double elapsed_us = 0.0;
+        double queue_us = 0.0;
+        double lock_us = 0.0;
         std::map<std::string, double> pipeline_processing_times;
         double processing_subtotal = 0.0;
     };
@@ -697,12 +710,18 @@ private:
         this->add_delta_time("7. update TF cache", frame.dt_tf_cache);
         this->add_delta_time("8. total", total_time);
 
-        this->print_processing_times("0. from ROS 2 msg", frame.dt_from_ros2_msg);
-        for (const auto& [process_name, time] : frame.pipeline_processing_times) {
-            this->print_processing_times(process_name, time);
+        this->add_delta_time("9. processing elapsed", frame.elapsed_us);
+        this->add_delta_time("10. queue wait", frame.queue_us);
+        this->add_delta_time("11. mapping lock wait", frame.lock_us);
+        this->add_delta_time("12. queue to completion", frame.queue_us + frame.lock_us + frame.elapsed_us);
+        if (this->parameters_.log_each_scan) {
+            this->print_processing_times("0. from ROS 2 msg", frame.dt_from_ros2_msg);
+            for (const auto& [process_name, time] : frame.pipeline_processing_times) {
+                this->print_processing_times(process_name, time);
+            }
+            this->print_processing_times("7. update TF cache", frame.dt_tf_cache);
+            this->print_processing_times("8. total", total_time);
         }
-        this->print_processing_times("7. update TF cache", frame.dt_tf_cache);
-        this->print_processing_times("8. total", total_time);
         constexpr double SLOW_SCAN_THRESHOLD_US = 100000.0;
         if (total_time > SLOW_SCAN_THRESHOLD_US) {
             const auto& timing = frame.insert_timing;
@@ -712,30 +731,39 @@ private:
                         "Slow scan: session=%zu sequence=%" PRIu64
                         " stamp=%.9f first_scan=%s "
                         "active_id=%s old_id=%s overlap_frames_before=%zu total_us=%.2f insert_us=%.2f "
-                        "active_insert_us=%.2f old_insert_us=%.2f old_finalize_us=%.2f",
+                        "active_insert_us=%.2f old_insert_us=%.2f old_finalize_us=%.2f "
+                        "extract_us=%.2f adjacent_gicp_us=%.2f save_us=%.2f clear_us=%.2f",
                         frame.session_index, frame.sequence, frame.scan_stamp, timing.first_scan ? "true" : "false",
                         active_id.c_str(), old_id.c_str(), timing.overlap_frames_before, total_time, timing.total_us(),
-                        timing.active_insert_us, timing.old_insert_us, timing.old_finalize_us);
+                        timing.active_insert_us, timing.old_insert_us, timing.old_finalize_us, timing.extract_us,
+                        timing.adjacent_gicp_us, timing.save_us, timing.clear_us);
         }
-        RCLCPP_INFO(this->get_logger(), "");
     }
 
     void add_delta_time(const std::string& name, const double dt) {
-        if (this->processing_times_.count(name) > 0) {
-            this->processing_times_[name].push_back(dt);
+        auto& stat = this->processing_times_[name];
+        stat.peak = std::max(stat.peak, dt);
+        stat.sum += dt;
+        ++stat.count;
+        if (this->parameters_.log_each_scan || stat.sample.size() < 4096) {
+            stat.sample.push_back(dt);
         } else {
-            this->processing_times_[name] = {dt};
+            const size_t index = std::uniform_int_distribution<size_t>(0, stat.count - 1)(this->sample_rng_);
+            if (index < stat.sample.size()) {
+                stat.sample[index] = dt;
+            }
+        }
+    }
+
+    void flush_mapping() {
+        this->mapping_->flush();
+        for (const auto& [name, dt] : this->mapping_->get_current_processing_time()) {
+            this->add_delta_time(name, dt);
         }
     }
 
     void print_processing_times(const std::string& name, const double dt) {
-        constexpr size_t LENGTH = 24;
-        std::string log = name + ": ";
-        for (size_t i = name.length(); i < LENGTH; ++i) {
-            log += " ";
-        }
-        log += "%9.2f us";
-        RCLCPP_INFO(this->get_logger(), log.c_str(), dt);
+        RCLCPP_INFO(this->get_logger(), "%s: %9.2f us", name.c_str(), dt);
     }
 
     void log_processing_times() {
@@ -743,40 +771,26 @@ private:
             return;
         }
 
-        // Pipeline totals add the stages that never complete inside a scan, such as flush().
-        const auto total_processing_times = this->mapping_->get_total_processing_times();
-        this->processing_times_.insert(total_processing_times.begin(), total_processing_times.end());
-
         RCLCPP_INFO(this->get_logger(), "");
         RCLCPP_INFO(this->get_logger(), "MAX processing time");
         for (auto& item : this->processing_times_) {
-            if (item.second.empty()) {
-                continue;
-            }
-            const double max = *std::max_element(item.second.begin(), item.second.end());
-            this->print_processing_times(item.first, max);
+            this->print_processing_times(item.first, item.second.peak);
         }
 
         RCLCPP_INFO(this->get_logger(), "");
         RCLCPP_INFO(this->get_logger(), "MEAN processing time");
         for (auto& item : this->processing_times_) {
-            if (item.second.empty()) {
-                continue;
-            }
-            const double avg =
-                std::accumulate(item.second.begin(), item.second.end(), 0.0) / static_cast<double>(item.second.size());
-            this->print_processing_times(item.first, avg);
+            this->print_processing_times(item.first, item.second.sum / item.second.count);
         }
 
         RCLCPP_INFO(this->get_logger(), "");
-        RCLCPP_INFO(this->get_logger(), "MEDIAN processing time");
+        RCLCPP_INFO(this->get_logger(), "MEDIAN processing time (%s)",
+                    this->parameters_.log_each_scan ? "all scans" : "sample of up to 4096 per stage");
         for (auto& item : this->processing_times_) {
-            if (item.second.empty()) {
-                continue;
-            }
-            std::sort(item.second.begin(), item.second.end());
-            const double median = item.second[item.second.size() / 2];
-            this->print_processing_times(item.first, median);
+            auto& sample = item.second.sample;
+            const auto middle = sample.begin() + sample.size() / 2;
+            std::nth_element(sample.begin(), middle, sample.end());
+            this->print_processing_times(item.first, *middle);
         }
         RCLCPP_INFO(this->get_logger(), "");
     }
@@ -812,7 +826,14 @@ private:
     std::mutex mapping_mutex_;
     std::deque<QueuedScan> scan_queue_;
 
-    std::map<std::string, std::vector<double>> processing_times_;
+    struct StageStatistics {
+        size_t count = 0;
+        double peak = 0;
+        double sum = 0;
+        std::vector<double> sample;
+    };
+    std::minstd_rand sample_rng_{42};
+    std::map<std::string, StageStatistics> processing_times_;
 
     uint64_t received_ = 0U;
     uint64_t processed_ = 0U;
