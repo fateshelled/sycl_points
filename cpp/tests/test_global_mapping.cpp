@@ -568,3 +568,37 @@ TEST(GlobalMappingTest, ReusesCachedRegistrationCloudAndKDTreeForLoopTargets) {
         FAIL() << "SYCL exception caught: " << e.what();
     }
 }
+
+TEST(GlobalMappingTest, CompactsFinalizedSubmapCloudCapacity) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        auto params = MakeTestParams();
+        params.free_space_updates_enabled = true;
+        params.submap_restart_load_capacity = 150U;
+        params.overlap_frames = 2U;
+        sycl_points::pipeline::GlobalMapping mapping(queue, params);
+
+        for (int i = 0; i < 6; ++i) {
+            auto cloud = MakePointCloud(queue, MakeScene(0.5f * static_cast<float>(i)));
+            Eigen::Isometry3f T_odom_lidar = Eigen::Isometry3f::Identity();
+            T_odom_lidar.translation() = Eigen::Vector3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
+            mapping.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        mapping.flush();
+
+        ASSERT_GE(mapping.submaps().size(), 2U);
+        for (const auto& record : mapping.submaps()) {
+            ASSERT_TRUE(record.finalized);
+            ASSERT_NE(record.cloud, nullptr);
+            ASSERT_GT(record.cloud->size(), 0U);
+            EXPECT_EQ(record.cloud->points->capacity(), record.cloud->size());
+            EXPECT_EQ(record.cloud->covs->capacity(), record.cloud->size());
+            EXPECT_EQ(record.cloud->rgb->capacity(), 0U);
+            EXPECT_EQ(record.cloud->intensities->capacity(), 0U);
+        }
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}

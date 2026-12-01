@@ -1009,66 +1009,70 @@ private:
         const float scaled_target_y = target_y * inv_voxel;
         const float scaled_target_z = target_z * inv_voxel;
 
-        int64_t ix = static_cast<int64_t>(sycl::floor(scaled_origin_x));
-        int64_t iy = static_cast<int64_t>(sycl::floor(scaled_origin_y));
-        int64_t iz = static_cast<int64_t>(sycl::floor(scaled_origin_z));
+        if (!sycl::isfinite(scaled_origin_x) || !sycl::isfinite(scaled_origin_y) ||
+            !sycl::isfinite(scaled_origin_z) || !sycl::isfinite(scaled_target_x) ||
+            !sycl::isfinite(scaled_target_y) || !sycl::isfinite(scaled_target_z)) {
+            return;
+        }
+
+        const float floor_origin_x = sycl::floor(scaled_origin_x);
+        const float floor_origin_y = sycl::floor(scaled_origin_y);
+        const float floor_origin_z = sycl::floor(scaled_origin_z);
+
+        int64_t ix = static_cast<int64_t>(floor_origin_x);
+        int64_t iy = static_cast<int64_t>(floor_origin_y);
+        int64_t iz = static_cast<int64_t>(floor_origin_z);
 
         const int64_t target_ix = static_cast<int64_t>(sycl::floor(scaled_target_x));
         const int64_t target_iy = static_cast<int64_t>(sycl::floor(scaled_target_y));
         const int64_t target_iz = static_cast<int64_t>(sycl::floor(scaled_target_z));
 
-        if (ix == target_ix && iy == target_iy && iz == target_iz) {
+        const int64_t total_steps =
+            sycl::abs(target_ix - ix) + sycl::abs(target_iy - iy) + sycl::abs(target_iz - iz);
+        if (total_steps <= 1) {
             return;
         }
 
-        const float dir_x = scaled_target_x - scaled_origin_x;
-        const float dir_y = scaled_target_y - scaled_origin_y;
-        const float dir_z = scaled_target_z - scaled_origin_z;
+        const int step_x = (target_ix > ix) ? 1 : ((target_ix < ix) ? -1 : 0);
+        const int step_y = (target_iy > iy) ? 1 : ((target_iy < iy) ? -1 : 0);
+        const int step_z = (target_iz > iz) ? 1 : ((target_iz < iz) ? -1 : 0);
 
-        const float abs_dir_x = sycl::fabs(dir_x);
-        const float abs_dir_y = sycl::fabs(dir_y);
-        const float abs_dir_z = sycl::fabs(dir_z);
+        const float abs_dir_x = sycl::fabs(scaled_target_x - scaled_origin_x);
+        const float abs_dir_y = sycl::fabs(scaled_target_y - scaled_origin_y);
+        const float abs_dir_z = sycl::fabs(scaled_target_z - scaled_origin_z);
 
-        const int step_x = (dir_x > 0.0f) ? 1 : ((dir_x < 0.0f) ? -1 : 0);
-        const int step_y = (dir_y > 0.0f) ? 1 : ((dir_y < 0.0f) ? -1 : 0);
-        const int step_z = (dir_z > 0.0f) ? 1 : ((dir_z < 0.0f) ? -1 : 0);
-
-        const float start_frac_x = scaled_origin_x - sycl::floor(scaled_origin_x);
-        const float start_frac_y = scaled_origin_y - sycl::floor(scaled_origin_y);
-        const float start_frac_z = scaled_origin_z - sycl::floor(scaled_origin_z);
-
-        const float inv_dir_mag_x = (abs_dir_x > std::numeric_limits<float>::epsilon())
-                                        ? (1.0f / abs_dir_x)
-                                        : std::numeric_limits<float>::infinity();
-        const float inv_dir_mag_y = (abs_dir_y > std::numeric_limits<float>::epsilon())
-                                        ? (1.0f / abs_dir_y)
-                                        : std::numeric_limits<float>::infinity();
-        const float inv_dir_mag_z = (abs_dir_z > std::numeric_limits<float>::epsilon())
-                                        ? (1.0f / abs_dir_z)
-                                        : std::numeric_limits<float>::infinity();
+        const float start_frac_x = scaled_origin_x - floor_origin_x;
+        const float start_frac_y = scaled_origin_y - floor_origin_y;
+        const float start_frac_z = scaled_origin_z - floor_origin_z;
 
         const float inf = std::numeric_limits<float>::infinity();
-        float t_max_x = (step_x != 0) ? ((step_x > 0 ? (1.0f - start_frac_x) : start_frac_x) * inv_dir_mag_x) : inf;
-        float t_max_y = (step_y != 0) ? ((step_y > 0 ? (1.0f - start_frac_y) : start_frac_y) * inv_dir_mag_y) : inf;
-        float t_max_z = (step_z != 0) ? ((step_z > 0 ? (1.0f - start_frac_z) : start_frac_z) * inv_dir_mag_z) : inf;
+        const float t_delta_x = (step_x != 0 && abs_dir_x > 0.0f) ? (1.0f / abs_dir_x) : inf;
+        const float t_delta_y = (step_y != 0 && abs_dir_y > 0.0f) ? (1.0f / abs_dir_y) : inf;
+        const float t_delta_z = (step_z != 0 && abs_dir_z > 0.0f) ? (1.0f / abs_dir_z) : inf;
 
-        float t_delta_x = (step_x != 0) ? inv_dir_mag_x : inf;
-        float t_delta_y = (step_y != 0) ? inv_dir_mag_y : inf;
-        float t_delta_z = (step_z != 0) ? inv_dir_mag_z : inf;
+        const float dist_x = (step_x > 0) ? (1.0f - start_frac_x) : start_frac_x;
+        const float dist_y = (step_y > 0) ? (1.0f - start_frac_y) : start_frac_y;
+        const float dist_z = (step_z > 0) ? (1.0f - start_frac_z) : start_frac_z;
 
-        while (true) {
-            if (t_max_x <= t_max_y && t_max_x <= t_max_z) {
+        float t_max_x = (step_x != 0) ? ((dist_x > 0.0f) ? (dist_x * t_delta_x) : 0.0f) : inf;
+        float t_max_y = (step_y != 0) ? ((dist_y > 0.0f) ? (dist_y * t_delta_y) : 0.0f) : inf;
+        float t_max_z = (step_z != 0) ? ((dist_z > 0.0f) ? (dist_z * t_delta_z) : 0.0f) : inf;
+
+        for (int64_t step = 0; step + 1 < total_steps; ++step) {
+            const bool can_x = ix != target_ix;
+            const bool can_y = iy != target_iy;
+            const bool can_z = iz != target_iz;
+
+            if (can_x && (!can_y || t_max_x <= t_max_y) && (!can_z || t_max_x <= t_max_z)) {
                 ix += step_x;
-                t_max_x += t_delta_x;
-            } else if (t_max_y <= t_max_z) {
+                t_max_x = (ix == target_ix) ? inf : (t_max_x + t_delta_x);
+            } else if (can_y && (!can_z || t_max_y <= t_max_z)) {
                 iy += step_y;
-                t_max_y += t_delta_y;
-            } else {
+                t_max_y = (iy == target_iy) ? inf : (t_max_y + t_delta_y);
+            } else if (can_z) {
                 iz += step_z;
-                t_max_z += t_delta_z;
-            }
-
-            if (ix == target_ix && iy == target_iy && iz == target_iz) {
+                t_max_z = (iz == target_iz) ? inf : (t_max_z + t_delta_z);
+            } else {
                 break;
             }
 

@@ -712,3 +712,29 @@ TEST(OccupancyGridMapTest, RehashMigratesAllVoxelsWithoutLoss) {
         FAIL() << "SYCL exception caught: " << e.what();
     }
 }
+
+TEST(OccupancyGridMapTest, FreeSpaceTraversalTerminatesOnBoundaryAlignedNegativeRays) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        sycl_points::algorithms::mapping::OccupancyGridMap map(queue, 0.2f);
+        map.set_free_space_updates_enabled(true);
+        map.set_log_odds_hit(0.9f);
+        map.set_log_odds_miss(-0.6f);
+
+        const std::vector<Eigen::Vector3f> input_positions = {
+            {4.0f, -1.0f, 0.0f},
+            {0.0f, -1.0f, 0.2f},
+        };
+        auto cloud = MakePointCloud(queue, input_positions);
+        map.add_point_cloud(cloud, Eigen::Isometry3f::Identity());
+
+        EXPECT_GT(map.voxel_probability(Eigen::Vector3f(4.0f, -1.0f, 0.0f)), 0.5f);
+        EXPECT_GT(map.voxel_probability(Eigen::Vector3f(0.0f, -1.0f, 0.2f)), 0.5f);
+        EXPECT_LT(map.voxel_probability(Eigen::Vector3f(2.0f, -0.5f, 0.0f)), 0.5f);
+        EXPECT_NEAR(map.voxel_probability(Eigen::Vector3f(4.0f, -1.2f, 0.0f)), 0.5f, 1e-5f);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
