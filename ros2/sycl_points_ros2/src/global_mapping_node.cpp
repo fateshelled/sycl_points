@@ -223,6 +223,7 @@ public:
         this->msg_buffer_ = std::make_shared<shared_vector<uint8_t>>(*this->queue_->ptr);
         this->scan_cloud_ = std::make_shared<PointCloudShared>(*this->queue_);
         this->map_cloud_ = std::make_unique<PointCloudShared>(*this->queue_);
+        this->display_cloud_ = std::make_unique<PointCloudShared>(*this->queue_);
 
         // Saved submaps are grouped per session so a frontend restart cannot overwrite them.
         this->base_output_directory_ = this->parameters_.mapping.output_directory;
@@ -447,7 +448,6 @@ private:
 
         // Persistence is best-effort; a shutdown or session switch must continue on a write failure.
         try {
-            std::lock_guard<std::mutex> cloud_lock(this->map_cloud_mutex_);
             const auto voxel_size = static_cast<float>(this->parameters_.output_voxel_size);
             if (!this->mapping_->build_map_cloud(*this->map_cloud_, voxel_size)) {
                 return;
@@ -556,6 +556,7 @@ private:
         size_t finalized_submaps = 0U;
         uint64_t graph_revision = 0U;
         sensor_msgs::msg::PointCloud2::SharedPtr msg;
+        std::vector<std::pair<PointCloudShared::ConstPtr, Eigen::Isometry3f>> additions;
         {
             std::unique_lock<std::mutex> mapping_lock(this->mapping_mutex_);
             session_index = this->session_index_;
@@ -570,20 +571,56 @@ private:
                 return;
             }
 
-            std::lock_guard<std::mutex> cloud_lock(this->map_cloud_mutex_);
-            const auto voxel_size = static_cast<float>(this->parameters_.output_voxel_size);
-            if (!this->mapping_->build_map_cloud(*this->map_cloud_, voxel_size)) {
-                return;
+            const bool reset = session_index != this->display_session_ || graph_revision != this->display_revision_;
+            const size_t first = reset ? 0 : this->display_submaps_;
+            const auto& records = this->mapping_->submaps();
+            for (size_t i = first; i < finalized_submaps; ++i) {
+                const auto& record = records[i];
+                if (record.has_T_map && record.cloud) {
+                    additions.emplace_back(record.cloud, record.T_map_S);
+                }
             }
             mapping_lock.unlock();
-
+            if (reset) {
+                this->display_sums_.clear();
+                this->display_cloud_->clear();
+            }
+            const float voxel = this->parameters_.output_voxel_size;
+            const float inverse_voxel = voxel > 0 ? 1.0f / voxel : 0.0f;
+            for (const auto& [cloud, pose] : additions) {
+                for (const auto& point : *cloud->points) {
+                    PointType transformed;
+                    transformed.head<3>() = pose * point.head<3>();
+                    transformed.w() = point.w();
+                    if (voxel <= 0) {
+                        this->display_cloud_->points->push_back(transformed);
+                        continue;
+                    }
+                    const auto key = algorithms::filter::kernel::compute_voxel_bit(transformed, inverse_voxel);
+                    if (key != algorithms::VoxelConstants::invalid_coord) {
+                        this->display_sums_.try_emplace(key, PointType::Zero()).first->second += transformed;
+                    }
+                }
+            }
+            if (voxel > 0) {
+                this->display_cloud_->points->clear();
+                this->display_cloud_->points->reserve(this->display_sums_.size());
+                for (const auto& [key, sum] : this->display_sums_) {
+                    if (sum.w() >= 1.0f) {
+                        this->display_cloud_->points->push_back(sum / sum.w());
+                    }
+                }
+            }
+            this->display_session_ = session_index;
+            this->display_revision_ = graph_revision;
+            this->display_submaps_ = finalized_submaps;
             if (!this->has_map_subscribers()) {
                 return;
             }
 
             std_msgs::msg::Header header;
             header.frame_id = this->parameters_.map_frame_id;
-            msg = toROS2msg(*this->map_cloud_, header);
+            msg = toROS2msg(*this->display_cloud_, header);
         }
 
         // Keep the session check and publishing atomic with respect to a session change.
@@ -751,6 +788,11 @@ private:
     std::shared_ptr<shared_vector<uint8_t>> msg_buffer_;
     PointCloudShared::Ptr scan_cloud_;
     std::unique_ptr<PointCloudShared> map_cloud_;
+    std::unique_ptr<PointCloudShared> display_cloud_;
+    std::map<uint64_t, PointType> display_sums_;
+    size_t display_session_ = 0;
+    uint64_t display_revision_ = 0;
+    size_t display_submaps_ = 0;
     std::unique_ptr<pipeline::GlobalMapping> mapping_;
 
     rclcpp::Subscription<MappingScanMsg>::SharedPtr subscription_;
@@ -768,8 +810,6 @@ private:
     std::optional<Eigen::Isometry3f> cached_map_to_odom_;
     std::mutex scan_queue_mutex_;
     std::mutex mapping_mutex_;
-    // If both locks are necessary, lock mapping_mutex_ before map_cloud_mutex_.
-    std::mutex map_cloud_mutex_;
     std::deque<QueuedScan> scan_queue_;
 
     std::map<std::string, std::vector<double>> processing_times_;
