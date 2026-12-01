@@ -693,7 +693,6 @@ private:
 
         this->active_map_ = this->map_a_.get();
         this->active_id_ = 0U;
-        this->active_map_->clear_preserving_capacity();
         this->active_map_->add_point_cloud(scan_cloud, Eigen::Isometry3f::Identity());
     }
 
