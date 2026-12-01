@@ -12,7 +12,7 @@ global_mapping:
     backend/publish_period_ms: 1000
     backend/tf_publish_period_ms: 100
     backend/processing_period_ms: 10
-    backend/log_each_scan: false
+    backend/log_each_scan: true
     backend/queue_capacity: 50
     backend/max_scans_per_cycle: 10
     backend/require_deskewed: false
