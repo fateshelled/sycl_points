@@ -905,17 +905,12 @@ private:
     }
 
     template <typename CounterFunc>
-    static void global_reduction(const VoxelLocalData& data, uint64_t* key_ptr, VoxelCoreData* core_ptr,
-                                 VoxelCovarianceData* covariance_ptr, VoxelColorData* color_ptr,
-                                 VoxelIntensityData* intensity_ptr, const uint32_t current_frame,
-                                 const size_t max_probe, const size_t capacity, CounterFunc counter, bool has_cov,
-                                 bool has_rgb, bool has_intensity, uint32_t* insertion_failure_ptr) {
-        const uint64_t voxel_hash = data.voxel_idx;
+    static size_t find_or_insert_slot(const uint64_t voxel_hash, uint64_t* key_ptr, const size_t max_probe,
+                                      const size_t capacity, CounterFunc counter, uint32_t* insertion_failure_ptr) {
         if (voxel_hash == VoxelConstants::invalid_coord) {
-            return;
+            return capacity;
         }
 
-        bool resolved = false;
         for (size_t probe = 0; probe < max_probe; ++probe) {
             const size_t slot_idx = compute_slot_id(voxel_hash, probe, capacity);
             auto key_ref = atomic_ref_uint64_t(key_ptr[slot_idx]);
@@ -924,27 +919,31 @@ private:
                 // Attempt to insert. On CAS failure, `expected` is updated, and we fall through.
                 if (key_ref.compare_exchange_strong(expected, voxel_hash)) {
                     counter(1U);
-                    atomic_add_voxel_data(data.core_acc, data.covariance_acc, data.color_acc, data.intensity_acc,
-                                          core_ptr[slot_idx], covariance_ptr[slot_idx], color_ptr[slot_idx],
-                                          intensity_ptr[slot_idx], has_cov, has_rgb, has_intensity);
-                    atomic_ref_uint32_t(core_ptr[slot_idx].last_updated).store(current_frame);
-                    resolved = true;
-                    break;
+                    return slot_idx;
                 }
             }
             // If the slot was already occupied, or if another thread just inserted our key, update it.
             if (expected == voxel_hash) {
-                atomic_add_voxel_data(data.core_acc, data.covariance_acc, data.color_acc, data.intensity_acc,
-                                      core_ptr[slot_idx], covariance_ptr[slot_idx], color_ptr[slot_idx],
-                                      intensity_ptr[slot_idx], has_cov, has_rgb, has_intensity);
-                atomic_ref_uint32_t(core_ptr[slot_idx].last_updated).store(current_frame);
-                resolved = true;
-                break;
+                return slot_idx;
             }
         }
-        if (!resolved) {
-            // The probe limit was reached without finding a slot or the existing entry.
-            atomic_ref_uint32_t(insertion_failure_ptr[0]).fetch_add(1U);
+        atomic_ref_uint32_t(insertion_failure_ptr[0]).fetch_add(1U);
+        return capacity;
+    }
+
+    template <typename CounterFunc>
+    static void global_reduction(const VoxelLocalData& data, uint64_t* key_ptr, VoxelCoreData* core_ptr,
+                                 VoxelCovarianceData* covariance_ptr, VoxelColorData* color_ptr,
+                                 VoxelIntensityData* intensity_ptr, const uint32_t current_frame,
+                                 const size_t max_probe, const size_t capacity, CounterFunc counter, bool has_cov,
+                                 bool has_rgb, bool has_intensity, uint32_t* insertion_failure_ptr) {
+        const size_t slot = find_or_insert_slot(data.voxel_idx, key_ptr, max_probe, capacity, counter,
+                                                insertion_failure_ptr);
+        if (slot != capacity) {
+            atomic_add_voxel_data(data.core_acc, data.covariance_acc, data.color_acc, data.intensity_acc,
+                                  core_ptr[slot], covariance_ptr[slot], color_ptr[slot], intensity_ptr[slot],
+                                  has_cov, has_rgb, has_intensity);
+            atomic_ref_uint32_t(core_ptr[slot].last_updated).store(current_frame);
         }
     }
 
@@ -1501,9 +1500,6 @@ private:
 
             auto key_ptr = this->key_ptr_->data();
             auto core_ptr = this->core_data_ptr_->data();
-            auto covariance_ptr = this->covariance_data_ptr_->data();
-            auto color_ptr = this->color_data_ptr_->data();
-            auto intensity_ptr = this->intensity_data_ptr_->data();
             auto counter_ptr = this->free_space_voxel_counter_->data();
             auto insertion_failure_ptr = this->insertion_failure_counter_->data();
             auto origin_hit_ptr = this->origin_hit_flag_->data();
@@ -1514,10 +1510,6 @@ private:
             const size_t max_probe = this->max_probe_length_;
             const size_t capacity = this->capacity_;
             const uint32_t current_frame = this->frame_index_;
-
-            const auto has_cov = this->has_cov_data_;
-            const auto has_rgb = this->has_rgb_data_;
-            const auto has_intensity = this->has_intensity_data_;
 
             h.parallel_for(sycl::range<1>(point_count), [=](sycl::id<1> idx) {
                 const size_t i = idx[0];
@@ -1550,15 +1542,14 @@ private:
                 const int64_t target_iz = static_cast<int64_t>(sycl::floor(scaled_target_z));
 
                 auto accumulate_miss = [=](uint64_t key) {
-                    VoxelLocalData local{};
-                    local.voxel_idx = key;
-                    local.core_acc.voxel_hash = key;
-                    local.core_acc.log_odds_delta = log_miss;
-
-                    global_reduction(
-                        local, key_ptr, core_ptr, covariance_ptr, color_ptr, intensity_ptr, current_frame, max_probe,
-                        capacity, [=](uint32_t add) { atomic_ref_uint32_t(counter_ptr[0]).fetch_add(add); }, has_cov,
-                        has_rgb, has_intensity, insertion_failure_ptr);
+                    const size_t slot = find_or_insert_slot(
+                        key, key_ptr, max_probe, capacity,
+                        [=](uint32_t add) { atomic_ref_uint32_t(counter_ptr[0]).fetch_add(add); },
+                        insertion_failure_ptr);
+                    if (slot != capacity) {
+                        atomic_ref_float(core_ptr[slot].pending_log_odds).fetch_add(log_miss);
+                        atomic_ref_uint32_t(core_ptr[slot].last_updated).store(current_frame);
+                    }
                 };
 
                 const bool skip_origin_miss = has_origin_key ? origin_hit_ptr[0] != 0U : false;
