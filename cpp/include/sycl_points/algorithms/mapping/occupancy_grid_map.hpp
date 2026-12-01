@@ -679,6 +679,7 @@ private:
         this->covariance_data_ptr_->resize(this->capacity_);
         this->color_data_ptr_->resize(this->capacity_);
         this->intensity_data_ptr_->resize(this->capacity_);
+        this->pending_words_->assign((this->capacity_ + 31) / 32, 0U);
 
         // Reset the hash table content before the next integration round.
         sycl_utils::events evs;
@@ -696,6 +697,7 @@ private:
     }
 
     void allocate_storage(size_t new_capacity) {
+        this->pending_words_ = std::make_shared<shared_vector<uint32_t>>(0, *this->queue_.ptr);
         this->key_ptr_ =
             std::make_shared<shared_vector<uint64_t>>(new_capacity, VoxelConstants::invalid_coord, *this->queue_.ptr);
         this->core_data_ptr_ =
@@ -748,6 +750,7 @@ private:
         }
 
         const auto old_capacity = this->capacity_;
+        auto new_words = std::make_shared<shared_vector<uint32_t>>((new_capacity + 31) / 32, 0U, *this->queue_.ptr);
         auto old_keys = this->key_ptr_;
         auto old_core_data = this->core_data_ptr_;
         auto old_covariance_data = this->covariance_data_ptr_;
@@ -781,6 +784,7 @@ private:
             const auto old_intensity_ptr = old_intensity_data->data();
             auto new_key_ptr = new_keys->data();
             auto new_core_ptr = new_core_data->data();
+            auto words = new_words->data();
             auto new_covariance_ptr = new_covariance_data->data();
             auto new_color_ptr = new_color_data->data();
             auto new_intensity_ptr = new_intensity_data->data();
@@ -816,7 +820,10 @@ private:
                         uint64_t expected = VoxelConstants::invalid_coord;
 
                         if (atomic_ref_uint64_t(new_key_ptr[slot]).compare_exchange_strong(expected, key)) {
-                            new_core_ptr[slot] = core_data;
+                             new_core_ptr[slot] = core_data;
+                             if (core_data.pending_log_odds != 0.0f) {
+                                 mark_pending(words, slot);
+                             }
                             if (has_cov) {
                                 new_covariance_ptr[slot] = covariance_data;
                             }
@@ -855,7 +862,10 @@ private:
                         uint64_t expected = VoxelConstants::invalid_coord;
 
                         if (atomic_ref_uint64_t(new_key_ptr[slot]).compare_exchange_strong(expected, key)) {
-                            new_core_ptr[slot] = core_data;
+                             new_core_ptr[slot] = core_data;
+                             if (core_data.pending_log_odds != 0.0f) {
+                                 mark_pending(words, slot);
+                             }
                             if (has_cov) {
                                 new_covariance_ptr[slot] = covariance_data;
                             }
@@ -893,6 +903,7 @@ private:
         }
 
         this->key_ptr_ = new_keys;
+        this->pending_words_ = new_words;
         this->core_data_ptr_ = new_core_data;
         this->covariance_data_ptr_ = new_covariance_data;
         this->color_data_ptr_ = new_color_data;
@@ -931,8 +942,12 @@ private:
         return capacity;
     }
 
+    static void mark_pending(uint32_t* words, const size_t slot) {
+        atomic_ref_uint32_t(words[slot / 32]).fetch_or(1U << (slot % 32));
+    }
+
     template <typename CounterFunc>
-    static void global_reduction(const VoxelLocalData& data, uint64_t* key_ptr, VoxelCoreData* core_ptr,
+    static void global_reduction(const VoxelLocalData& data, uint64_t* key_ptr, VoxelCoreData* core_ptr, uint32_t* words,
                                  VoxelCovarianceData* covariance_ptr, VoxelColorData* color_ptr,
                                  VoxelIntensityData* intensity_ptr, const uint32_t current_frame,
                                  const size_t max_probe, const size_t capacity, CounterFunc counter, bool has_cov,
@@ -940,6 +955,7 @@ private:
         const size_t slot = find_or_insert_slot(data.voxel_idx, key_ptr, max_probe, capacity, counter,
                                                 insertion_failure_ptr);
         if (slot != capacity) {
+            mark_pending(words, slot);
             atomic_add_voxel_data(data.core_acc, data.covariance_acc, data.color_acc, data.intensity_acc,
                                   core_ptr[slot], covariance_ptr[slot], color_ptr[slot], intensity_ptr[slot],
                                   has_cov, has_rgb, has_intensity);
@@ -1230,6 +1246,7 @@ private:
             auto insertion_failure_ptr = this->insertion_failure_counter_->data();
             const auto voxel_size_inv = this->inv_voxel_size_;
             const auto current_frame = this->frame_index_;
+            auto words = this->pending_words_->data();
             const auto max_probe = this->max_probe_length_;
             const auto capacity = this->capacity_;
             const float log_odds_hit = this->log_odds_hit_;
@@ -1329,7 +1346,7 @@ private:
 
                         const VoxelLocalData local = local_voxel_data[lid];
                         global_reduction(
-                            local, key_ptr, core_ptr, covariance_ptr, color_ptr, intensity_data_ptr, current_frame,
+                            local, key_ptr, core_ptr, words, covariance_ptr, color_ptr, intensity_data_ptr, current_frame,
                             max_probe, capacity, [&](uint32_t add) { voxel_num_arg += add; }, has_cov, has_rgb,
                             has_intensity, insertion_failure_ptr);
                     });
@@ -1349,7 +1366,7 @@ private:
 
                         const VoxelLocalData local = local_voxel_data[lid];
                         global_reduction(
-                            local, key_ptr, core_ptr, covariance_ptr, color_ptr, intensity_data_ptr, current_frame,
+                            local, key_ptr, core_ptr, words, covariance_ptr, color_ptr, intensity_data_ptr, current_frame,
                             max_probe, capacity,
                             [&](uint32_t add) { atomic_ref_uint32_t(voxel_ptr_counter[0]).fetch_add(add); }, has_cov,
                             has_rgb, has_intensity, insertion_failure_ptr);
@@ -1501,6 +1518,7 @@ private:
             auto key_ptr = this->key_ptr_->data();
             auto core_ptr = this->core_data_ptr_->data();
             auto counter_ptr = this->free_space_voxel_counter_->data();
+            auto words = this->pending_words_->data();
             auto insertion_failure_ptr = this->insertion_failure_counter_->data();
             auto origin_hit_ptr = this->origin_hit_flag_->data();
 
@@ -1547,7 +1565,9 @@ private:
                         [=](uint32_t add) { atomic_ref_uint32_t(counter_ptr[0]).fetch_add(add); },
                         insertion_failure_ptr);
                     if (slot != capacity) {
-                        atomic_ref_float(core_ptr[slot].pending_log_odds).fetch_add(log_miss);
+                        if (atomic_ref_float(core_ptr[slot].pending_log_odds).fetch_add(log_miss) == 0.0f) {
+                            mark_pending(words, slot);
+                        }
                         atomic_ref_uint32_t(core_ptr[slot].last_updated).store(current_frame);
                     }
                 };
@@ -1584,28 +1604,25 @@ private:
     }
 
     void apply_pending_log_odds() {
-        const size_t N = this->capacity_;
-
         auto event = this->queue_.ptr->submit([&](sycl::handler& h) {
-            auto key_ptr = this->key_ptr_->data();
+            auto words = this->pending_words_->data();
             auto core_ptr = this->core_data_ptr_->data();
             const float min_log_odds = this->min_log_odds_;
             const float max_log_odds = this->max_log_odds_;
-            h.parallel_for(sycl::range<1>(N), [=](sycl::id<1> idx) {
-                const size_t i = idx[0];
-                if (key_ptr[i] == VoxelConstants::invalid_coord || key_ptr[i] == VoxelConstants::deleted_coord) {
-                    return;
+            h.parallel_for(sycl::range<1>(this->pending_words_->size()), [=](sycl::id<1> idx) {
+                uint32_t mask = words[idx[0]];
+                if (mask != 0U) {
+                    words[idx[0]] = 0U;
                 }
-
-                const float delta = core_ptr[i].pending_log_odds;
-                if (delta == 0.0f) {
-                    return;
+                while (mask != 0U) {
+                    const size_t slot = idx[0] * 32 + sycl::ctz(mask);
+                    mask &= mask - 1;
+                    const float delta = core_ptr[slot].pending_log_odds;
+                    if (delta != 0.0f) {
+                        core_ptr[slot].log_odds = sycl::clamp(core_ptr[slot].log_odds + delta, min_log_odds, max_log_odds);
+                        core_ptr[slot].pending_log_odds = 0.0f;
+                    }
                 }
-
-                float current_log_odds = core_ptr[i].log_odds;
-                current_log_odds = sycl::fmax(min_log_odds, sycl::fmin(max_log_odds, current_log_odds + delta));
-                core_ptr[i].log_odds = current_log_odds;
-                core_ptr[i].pending_log_odds = 0.0f;
             });
         });
         event.wait_and_throw();
@@ -1813,6 +1830,7 @@ private:
     shared_vector_ptr<uint32_t> insertion_failure_counter_ = nullptr;
     shared_vector_ptr<uint32_t> origin_hit_flag_ = nullptr;
     shared_vector_ptr<uint32_t> expected_visit_counter_ = nullptr;
+    shared_vector_ptr<uint32_t> pending_words_;
     shared_vector_ptr<uint32_t> free_space_voxel_counter_ = nullptr;
     shared_vector_ptr<uint32_t> prune_voxel_counter_ = nullptr;
     shared_vector_ptr<uint32_t> occupied_counter_ = nullptr;
