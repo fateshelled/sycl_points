@@ -3,7 +3,9 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include "sycl_points/io/point_cloud_writer.hpp"
@@ -14,7 +16,8 @@ class SubmapWriter {
 public:
     struct Job {
         std::filesystem::path base;
-        PointCloudShared::ConstPtr cloud;
+        PointCloudCPU cloud;
+        std::string metadata;
     };
 
     ~SubmapWriter() { this->finish(); }
@@ -46,21 +49,26 @@ public:
 private:
     void run() {
         for (;;) {
-            Job job;
+            std::optional<Job> job;
             {
                 std::unique_lock<std::mutex> lock(this->mutex_);
                 this->ready_.wait(lock, [this] { return this->finished_ || !this->jobs_.empty(); });
                 if (this->jobs_.empty()) {
                     return;
                 }
-                job = std::move(this->jobs_.front());
+                job.emplace(std::move(this->jobs_.front()));
                 this->jobs_.pop_front();
             }
             this->space_.notify_one();
+            const auto pcd = job->base.string() + ".pcd";
+            const auto temporary = job->base.string() + ".tmp.pcd";
             try {
-                PointCloudWriter::writePCD(job.base.string(), *job.cloud, true);
+                PointCloudWriter::writePCD(temporary, job->cloud, true);
+                std::filesystem::rename(temporary, pcd);
+                std::ofstream(job->base.string() + ".json") << job->metadata;
             } catch (const std::exception&) {
-                // Continue with the next file after a write error.
+                std::error_code ec;
+                std::filesystem::remove(temporary, ec);
             }
         }
     }

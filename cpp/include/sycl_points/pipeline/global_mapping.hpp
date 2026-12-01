@@ -1031,11 +1031,24 @@ private:
 
             const std::string pcd_path = base.str() + ".pcd";
             if (this->params_.async_submap_pcd) {
-                this->submap_writer_.enqueue({pcd_path, record.cloud});
+                PointCloudCPU snapshot;
+                snapshot.points->assign(cloud.points->begin(), cloud.points->end());
+                if (cloud.has_cov()) {
+                    snapshot.covs->assign(cloud.covs->begin(), cloud.covs->end());
+                }
+                if (cloud.has_rgb()) {
+                    snapshot.rgb->assign(cloud.rgb->begin(), cloud.rgb->end());
+                }
+                if (cloud.has_intensity()) {
+                    snapshot.intensities->assign(cloud.intensities->begin(), cloud.intensities->end());
+                }
+                std::ostringstream metadata;
+                this->write_metadata(metadata, record);
+                this->submap_writer_.enqueue({base.str(), std::move(snapshot), metadata.str()});
             } else {
                 PointCloudWriter::writePCD(pcd_path, cloud, true);
+                this->save_submap_metadata(record);
             }
-            this->save_submap_metadata(record);
         } catch (const std::exception&) {
             // Persistence is best-effort; the submap state machine must keep running.
         }
@@ -1056,10 +1069,20 @@ private:
             std::ostringstream base;
             base << this->params_.output_directory << "/submap_" << std::setw(6) << std::setfill('0') << record.id;
 
+            if (!std::filesystem::exists(base.str() + ".pcd")) {
+                return;
+            }
             std::ofstream json(base.str() + ".json");
             if (!json) {
                 return;
             }
+            this->write_metadata(json, record);
+        } catch (const std::exception&) {
+            // Persistence is best-effort; the submap state machine must keep running.
+        }
+    }
+
+    void write_metadata(std::ostream& json, const SubmapRecord& record) const {
             const auto T_odom = record.T_odom_S.matrix();
             const auto T_map = record.T_map_S.matrix();
             json << std::fixed << std::setprecision(9);
@@ -1085,8 +1108,7 @@ private:
                 }
                 first_edge = false;
                 json << "\n    {\"from\": " << edge.from << ", \"to\": " << edge.to << ", \"kind\": \""
-                     << edge_kind_name(edge.kind) << "\""
-                     << ", \"verified\": " << (edge.verified ? "true" : "false")
+                     << edge_kind_name(edge.kind) << "\"" << ", \"verified\": " << (edge.verified ? "true" : "false")
                      << ", \"has_gicp_information\": " << (edge.has_gicp_information ? "true" : "false")
                      << ", \"inlier_ratio\": " << edge.inlier_ratio
                      << ", \"translation_change\": " << edge.translation_change
@@ -1098,12 +1120,9 @@ private:
                 json << "}";
             }
             json << "\n  ]\n}\n";
-        } catch (const std::exception&) {
-            // Persistence is best-effort; the submap state machine must keep running.
-        }
     }
 
-    void write_matrix(std::ofstream& stream, const char* name, const Eigen::Matrix4f& matrix) const {
+    void write_matrix(std::ostream& stream, const char* name, const Eigen::Matrix4f& matrix) const {
         stream << "  \"" << name << "\": ";
         this->write_matrix_value(stream, matrix);
         stream << ",\n";
