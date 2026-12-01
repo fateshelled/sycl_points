@@ -33,7 +33,7 @@ SYCL_EXTERNAL inline T load_unaligned(const uint8_t* p) {
 inline bool fromROS2msg(const sycl_points::sycl_utils::DeviceQueue& queue, const sensor_msgs::msg::PointCloud2& msg,
                         PointCloudShared::Ptr& cloud, sycl_points::shared_vector_ptr<uint8_t>& msg_buffer,
                         bool convert_rgb = true, bool convert_intensity = true,
-                        bool use_reflectivity_as_intensity = true) {
+                        bool use_reflectivity_as_intensity = true, bool convert_timestamps = true) {
     uint8_t x_type = 0;
     uint8_t y_type = 0;
     uint8_t z_type = 0;
@@ -69,8 +69,8 @@ inline bool fromROS2msg(const sycl_points::sycl_utils::DeviceQueue& queue, const
         } else if (field.name == "reflectivity") {
             reflectivity_type = field.datatype;
             reflectivity_offset = field.offset;
-        } else if (field.name == "t" || field.name == "time" || field.name == "timestamp" ||
-                   field.name == "offset_time") {
+        } else if (convert_timestamps && (field.name == "t" || field.name == "time" || field.name == "timestamp" ||
+                                          field.name == "offset_time")) {
             timestamp_type = field.datatype;
             timestamp_offset = field.offset;
         }

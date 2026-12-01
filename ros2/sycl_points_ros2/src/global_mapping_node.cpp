@@ -510,7 +510,8 @@ private:
         ProcessedScan frame;
         try {
             const bool converted = time_utils::measure_execution(
-                [&]() { return fromROS2msg(*this->queue_, msg.cloud, this->scan_cloud_, this->msg_buffer_); },
+                [&]() { return fromROS2msg(*this->queue_, msg.cloud, this->scan_cloud_, this->msg_buffer_,
+                                          true, true, true, false); },
                 frame.dt_from_ros2_msg);
             if (!converted || !this->scan_cloud_ || this->scan_cloud_->size() == 0U) {
                 ++this->dropped_empty_cloud_;
@@ -520,7 +521,7 @@ private:
             }
             const Eigen::Isometry3f T_odom_lidar = pose_from_msg(msg.lidar_pose.pose);
             const double scan_stamp = stamp_seconds(msg.lidar_pose.header.stamp);
-            this->mapping_->add_scan(*this->scan_cloud_, T_odom_lidar, msg.sequence, scan_stamp);
+            this->mapping_->add_scan_in_place(*this->scan_cloud_, T_odom_lidar, msg.sequence, scan_stamp);
             ++this->processed_;
 
             frame.processed = true;

@@ -169,25 +169,31 @@ public:
     /// @param stamp Scan reference time in seconds.
     void add_scan(const PointCloudShared& cloud, const Eigen::Isometry3f& T_odom_lidar, const uint64_t sequence,
                   const double stamp) {
-        this->clear_current_processing_time();
-
         if (!cloud.points || cloud.points->empty()) {
+            this->clear_current_processing_time();
             return;
         }
-
-        // Covariance is estimated once per scan and reused for every submap it contributes to.
         this->copy_cloud(cloud, this->scan_cloud_);
+        this->add_scan_in_place(this->scan_cloud_, T_odom_lidar, sequence, stamp);
+    }
+
+    void add_scan_in_place(PointCloudShared& scan, const Eigen::Isometry3f& T_odom_lidar,
+                           const uint64_t sequence, const double stamp) {
+        this->clear_current_processing_time();
+        if (scan.size() == 0U) {
+            return;
+        }
         {
             double dt_preprocess = 0.0;
-            time_utils::measure_execution([&]() { this->preprocess_scan(this->scan_cloud_); }, dt_preprocess);
+            time_utils::measure_execution([&]() { this->preprocess_scan(scan); }, dt_preprocess);
             this->add_delta_time(ProcessName::preprocessing, dt_preprocess);
         }
-        if (this->scan_cloud_.size() == 0U) {
+        if (scan.size() == 0U) {
             return;
         }
         {
             double dt_covariance = 0.0;
-            time_utils::measure_execution([&]() { this->estimate_covariances(this->scan_cloud_); }, dt_covariance);
+            time_utils::measure_execution([&]() { this->estimate_covariances(scan); }, dt_covariance);
             this->add_delta_time(ProcessName::compute_covariances, dt_covariance);
         }
 
@@ -195,7 +201,7 @@ public:
         if (this->active_map_ == nullptr) {
             timing.first_scan = true;
             time_utils::measure_execution(
-                [&]() { this->start_first_submap(this->scan_cloud_, T_odom_lidar, sequence, stamp); },
+                [&]() { this->start_first_submap(scan, T_odom_lidar, sequence, stamp); },
                 timing.active_insert_us);
             timing.active_id = this->active_id_;
             this->add_delta_time(ProcessName::insert_scan, timing.total_us());
@@ -205,13 +211,13 @@ public:
         timing.active_id = this->active_id_;
         timing.overlap_frames_before = this->overlap_frames_left_;
         time_utils::measure_execution(
-            [&]() { this->insert_into_active(this->scan_cloud_, T_odom_lidar, sequence, stamp); },
+            [&]() { this->insert_into_active(scan, T_odom_lidar, sequence, stamp); },
             timing.active_insert_us);
 
         if (this->overlap_frames_left_ > 0U) {
             timing.old_id = this->old_id_;
             time_utils::measure_execution(
-                [&]() { this->insert_into_old(this->scan_cloud_, T_odom_lidar, sequence, stamp); },
+                [&]() { this->insert_into_old(scan, T_odom_lidar, sequence, stamp); },
                 timing.old_insert_us);
             --this->overlap_frames_left_;
             if (this->overlap_frames_left_ == 0U) {
@@ -224,7 +230,7 @@ public:
         {
             double dt_update = 0.0;
             time_utils::measure_execution(
-                [&]() { this->maybe_start_next_submap(this->scan_cloud_, T_odom_lidar, sequence, stamp); }, dt_update);
+                [&]() { this->maybe_start_next_submap(scan, T_odom_lidar, sequence, stamp); }, dt_update);
             this->add_delta_time(ProcessName::update_submap, dt_update);
         }
     }
