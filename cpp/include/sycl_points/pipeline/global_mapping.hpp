@@ -152,7 +152,6 @@ public:
           adjacent_target_cloud_(queue),
           registration_target_cloud_(queue),
           assembled_map_cloud_(queue),
-          preprocess_filter_(queue),
           registration_voxel_grid_(queue, params.registration_voxel_size > 0.0f ? params.registration_voxel_size : 1.0f),
           map_voxel_grid_(queue, params.voxel_size > 0.0f ? params.voxel_size : 1.0f),
           registration_(queue) {
@@ -615,16 +614,6 @@ private:
 
     /// @brief Apply scan-level preprocessing (L-infinity box filter or finite-point filtering).
     void preprocess_scan(PointCloudShared& cloud) {
-        if (this->params_.scan_box_filter.enable) {
-            this->preprocess_filter_.box_filter(cloud, this->params_.scan_box_filter.min,
-                                                this->params_.scan_box_filter.max);
-        } else {
-            this->filter_invalid_points(cloud);
-        }
-    }
-
-    /// @brief Drop points with non-finite coordinates before hashing and covariance estimation.
-    void filter_invalid_points(PointCloudShared& cloud) const {
         const size_t N = cloud.size();
         if (N == 0U) {
             return;
@@ -632,6 +621,11 @@ private:
 
         const bool has_rgb = cloud.has_rgb();
         const bool has_intensity = cloud.has_intensity();
+        const bool has_cov = cloud.has_cov();
+        const bool has_normal = cloud.has_normal();
+        const bool has_time = cloud.has_timestamps();
+        const auto& box = this->params_.scan_box_filter;
+        double max_offset = 0.0;
 
         this->queue_.set_accessed_by_host(cloud.points_ptr(), N);
         if (has_rgb) {
@@ -647,12 +641,32 @@ private:
             if (!std::isfinite(point.x()) || !std::isfinite(point.y()) || !std::isfinite(point.z())) {
                 continue;
             }
-            (*cloud.points)[write] = point;
-            if (has_rgb) {
-                (*cloud.rgb)[write] = (*cloud.rgb)[i];
+            if (box.enable) {
+                const float distance = point.head<3>().cwiseAbs().maxCoeff();
+                if (!std::isfinite(point.w()) || distance < box.min || distance > box.max) {
+                    continue;
+                }
             }
-            if (has_intensity) {
-                (*cloud.intensities)[write] = (*cloud.intensities)[i];
+            if (write != i) {
+                (*cloud.points)[write] = point;
+                if (has_rgb) {
+                    (*cloud.rgb)[write] = (*cloud.rgb)[i];
+                }
+                if (has_intensity) {
+                    (*cloud.intensities)[write] = (*cloud.intensities)[i];
+                }
+                if (has_normal) {
+                    (*cloud.normals)[write] = (*cloud.normals)[i];
+                }
+                if (has_cov) {
+                    (*cloud.covs)[write] = (*cloud.covs)[i];
+                }
+                if (has_time) {
+                    (*cloud.timestamp_offsets)[write] = (*cloud.timestamp_offsets)[i];
+                }
+            }
+            if (has_time) {
+                max_offset = std::max(max_offset, static_cast<double>((*cloud.timestamp_offsets)[write]));
             }
             ++write;
         }
@@ -666,6 +680,16 @@ private:
         }
 
         cloud.resize_points(write);
+        if (has_normal) {
+            cloud.resize_normals(write);
+        }
+        if (has_cov) {
+            cloud.resize_covs(write);
+        }
+        if (has_time) {
+            cloud.timestamp_offsets->resize(write);
+            cloud.end_time_ms = cloud.start_time_ms + max_offset;
+        }
         if (has_rgb) {
             cloud.resize_rgb(write);
         }
@@ -1184,7 +1208,6 @@ private:
     PointCloudShared adjacent_target_cloud_;
     PointCloudShared registration_target_cloud_;
     mutable PointCloudShared assembled_map_cloud_;
-    algorithms::filter::PreprocessFilter preprocess_filter_;
     algorithms::filter::VoxelGrid registration_voxel_grid_;
     mutable algorithms::filter::VoxelGrid map_voxel_grid_;
     algorithms::registration::Registration registration_;
