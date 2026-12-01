@@ -182,6 +182,7 @@ public:
         this->has_intensity_data_ = this->has_intensity_data_ || has_intensity;
 
         // Integrate hits: transform to world frame, hash, and accumulate statistics.
+        this->hit_slot_bound_ += std::min(N, this->capacity_ - this->hit_slot_bound_);
         this->integrate_points(cloud, sensor_pose, has_cov, has_rgb, has_intensity);
 
         if (this->free_space_updates_enabled_ && this->log_odds_miss_ != 0.0f) {
@@ -665,6 +666,7 @@ private:
     /// @brief Reset the table contents. The caller must hold the map mutex.
     void reset_data_locked() {
         this->voxel_num_ = 0;
+        this->hit_slot_bound_ = 0;
         this->has_cov_data_ = false;
         this->has_rgb_data_ = false;
         this->has_intensity_data_ = false;
@@ -1687,15 +1689,16 @@ private:
         const size_t N = this->capacity_;
         this->occupied_counter_->at(0) = 0U;
 
-        result.resize_points(this->voxel_num_);
+        const size_t max_output = std::min(this->voxel_num_, this->hit_slot_bound_);
+        result.resize_points(max_output);
         if (this->has_cov_data_) {
-            result.resize_covs(this->voxel_num_);
+            result.resize_covs(max_output);
         }
         if (this->has_rgb_data_) {
-            result.resize_rgb(this->voxel_num_);
+            result.resize_rgb(max_output);
         }
         if (this->has_intensity_data_) {
-            result.resize_intensities(this->voxel_num_);
+            result.resize_intensities(max_output);
         }
 
         auto event = this->queue_.ptr->submit([&](sycl::handler& h) {
@@ -1812,6 +1815,7 @@ private:
     bool has_rgb_data_ = false;
     bool has_intensity_data_ = false;
     uint32_t frame_index_ = 0U;
+    size_t hit_slot_bound_ = 0;
     uint32_t stale_frame_threshold_ = 100U;
 
     inline static constexpr std::array<size_t, 11> kCapacityCandidates = {
