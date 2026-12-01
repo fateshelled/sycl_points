@@ -181,8 +181,11 @@ public:
     void add_scan_in_place(PointCloudShared& scan, const Eigen::Isometry3f& T_odom_lidar,
                            const uint64_t sequence, const double stamp) {
         this->clear_current_processing_time();
-        if (scan.size() == 0U) {
+        if (!scan.points || scan.points->empty()) {
             return;
+        }
+        if (!scan.queue.ptr || scan.queue.ptr->get_context() != this->queue_.ptr->get_context()) {
+            throw std::invalid_argument("In-place mapping requires a scan in the mapping context");
         }
         {
             double dt_preprocess = 0.0;

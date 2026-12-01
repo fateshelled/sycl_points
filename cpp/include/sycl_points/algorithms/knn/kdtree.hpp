@@ -292,6 +292,7 @@ public:
         this->remove_nodes_by_flags_impl(flags, indices);
     }
 
+    /// @pre Wait for all searches on this tree to finish before you call this function.
     void rebuild(const PointContainerShared& points, BuildWorkspace& workspace, size_t leaf_threshold = 16) {
         const size_t n = points.size();
 
