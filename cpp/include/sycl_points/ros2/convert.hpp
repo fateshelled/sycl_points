@@ -381,7 +381,7 @@ inline sensor_msgs::msg::PointCloud2::SharedPtr toROS2msg(const sycl_points::Poi
         if (has_timestamp) {
             field.name = "timestamp";
             field.datatype = sensor_msgs::msg::PointField::FLOAT64;
-            field.offset += sizeof(double);
+            field.offset += sizeof(float);
             msg->fields.push_back(field);
         }
     }
@@ -402,7 +402,7 @@ inline sensor_msgs::msg::PointCloud2::SharedPtr toROS2msg(const sycl_points::Poi
     msg->is_bigendian = false;
     bool all_points_finite = true;
 
-    msg->data.reserve(msg->row_step);
+    msg->data.resize(cloud.size() * msg->point_step);
 
     if (has_rgb || has_intensity || has_timestamp) {
         // point + (rgb and/or intensity)
@@ -411,34 +411,39 @@ inline sensor_msgs::msg::PointCloud2::SharedPtr toROS2msg(const sycl_points::Poi
             const auto pt_u8 = reinterpret_cast<const uint8_t*>(pt.data());
             all_points_finite = all_points_finite && std::isfinite(pt.x()) && std::isfinite(pt.y()) &&
                                 std::isfinite(pt.z());
-            msg->data.insert(msg->data.end(), pt_u8, pt_u8 + sizeof(PointType));
+            auto* dst = msg->data.data() + i * msg->point_step;
+            std::memcpy(dst, pt_u8, sizeof(PointType));
+            dst += sizeof(PointType);
 
             if (has_rgb) {
                 const Eigen::Vector<uint8_t, 4> rgb =
                     (cloud.rgb->data()[i].array().min(1.0f).max(0.0f) * 255.0f).cast<uint8_t>();
                 const auto rgb_ptr = reinterpret_cast<const uint8_t*>(rgb.data());
-                msg->data.insert(msg->data.end(), rgb_ptr, rgb_ptr + sizeof(uint8_t) * 4);
+                std::memcpy(dst, rgb_ptr, 4);
+                dst += 4;
             }
             if (has_intensity) {
                 const float intensity = cloud.intensities->data()[i];
                 const auto intensity_ptr = reinterpret_cast<const uint8_t*>(&intensity);
-                msg->data.insert(msg->data.end(), intensity_ptr, intensity_ptr + sizeof(float));
+                std::memcpy(dst, intensity_ptr, sizeof(float));
+                dst += sizeof(float);
             }
             if (has_timestamp) {
                 const float offset = cloud.timestamp_offsets->data()[i];
                 const double timestamp = (cloud.start_time_ms + static_cast<double>(offset)) * 1e-3;
                 const auto timestamp_ptr = reinterpret_cast<const uint8_t*>(&timestamp);
-                msg->data.insert(msg->data.end(), timestamp_ptr, timestamp_ptr + sizeof(double));
+                std::memcpy(dst, timestamp_ptr, sizeof(double));
             }
         }
     } else {
         // point only
+        if (!msg->data.empty()) {
+            std::memcpy(msg->data.data(), cloud.points->data(), msg->data.size());
+        }
         for (size_t i = 0; i < cloud.size(); ++i) {
             const auto& pt = cloud.points->data()[i];
-            const auto pt_u8 = reinterpret_cast<const uint8_t*>(pt.data());
             all_points_finite = all_points_finite && std::isfinite(pt.x()) && std::isfinite(pt.y()) &&
                                 std::isfinite(pt.z());
-            msg->data.insert(msg->data.end(), pt_u8, pt_u8 + sizeof(PointType));
         }
     }
 
