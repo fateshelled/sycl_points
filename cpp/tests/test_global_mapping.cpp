@@ -160,7 +160,9 @@ TEST(GlobalMappingTest, SavesSubmapPointCloudAndMetadata) {
         std::error_code ec;
         std::filesystem::remove_all(output_directory, ec);
 
-        sycl_points::pipeline::GlobalMapping mapping(queue, MakeTestParams(output_directory.string()));
+        auto params = MakeTestParams(output_directory.string());
+        params.async_submap_pcd = true;
+        sycl_points::pipeline::GlobalMapping mapping(queue, params);
         for (int i = 0; i < 6; ++i) {
             auto cloud = MakePointCloud(queue, MakeScene(0.5f * static_cast<float>(i)));
             Eigen::Isometry3f T_odom_lidar = Eigen::Isometry3f::Identity();
