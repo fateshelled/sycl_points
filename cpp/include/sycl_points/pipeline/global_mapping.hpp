@@ -79,6 +79,7 @@ struct GlobalMappingParams {
     BoxFilter scan_box_filter;
     /// @brief Directory for saved submaps. Empty disables persistence.
     std::string output_directory;
+    bool retain_processing_history = true;
 };
 
 /// @brief Stored information about one segment submap.
@@ -136,6 +137,10 @@ public:
         double active_insert_us = 0.0;
         double old_insert_us = 0.0;
         double old_finalize_us = 0.0;
+        double extract_us = 0.0;
+        double adjacent_gicp_us = 0.0;
+        double save_us = 0.0;
+        double clear_us = 0.0;
 
         double total_us() const { return this->active_insert_us + this->old_insert_us + this->old_finalize_us; }
     };
@@ -227,7 +232,8 @@ public:
     /// @brief Finalize the submaps that are still in progress and optimize the pose graph.
     /// @note After this call the object must not be reused.
     void flush() {
-        this->clear_current_processing_time();
+        this->current_processing_time_.clear();
+        this->scan_insert_timing_ = {};
 
         double dt_finalize = 0.0;
         if (this->overlap_frames_left_ > 0U) {
@@ -761,7 +767,8 @@ private:
     void finalize_old_submap() {
         this->finalize_record(this->old_id_, this->old_map_, this->active_id_, this->active_map_, true);
 
-        this->old_map_->clear_preserving_capacity();
+        time_utils::measure_execution([&]() { this->old_map_->clear_preserving_capacity(); },
+                                      this->scan_insert_timing_.clear_us);
         this->standby_map_ = this->old_map_;
         this->old_map_ = nullptr;
     }
@@ -780,12 +787,14 @@ private:
         record.finalized = true;
 
         auto cloud = std::make_shared<PointCloudShared>(this->queue_);
-        map->extract_all_points(*cloud);
+        time_utils::measure_execution([&]() { map->extract_all_points(*cloud); }, this->scan_insert_timing_.extract_us);
         record.num_points = cloud->size();
         record.cloud = cloud;
 
         if (connect && neighbor_id != id && record.has_T_map) {
-            const auto edge = this->estimate_adjacent_edge(id, neighbor_id, neighbor_map);
+            const auto edge = time_utils::measure_execution(
+                [&]() { return this->estimate_adjacent_edge(id, neighbor_id, neighbor_map); },
+                this->scan_insert_timing_.adjacent_gicp_us);
             this->edges_.push_back(edge);
 
             auto& neighbor = this->submaps_[neighbor_id];
@@ -793,7 +802,7 @@ private:
             neighbor.has_T_map = true;
         }
 
-        this->save_submap(record, *cloud);
+        time_utils::measure_execution([&]() { this->save_submap(record, *cloud); }, this->scan_insert_timing_.save_us);
     }
 
     Eigen::Matrix<double, 6, 6> fallback_information() const {
@@ -1229,7 +1238,9 @@ private:
     }
     void add_delta_time(const ProcessName name, const double dt) {
         const auto& label = this->pn_map_.at(name);
-        this->total_processing_times_[label].push_back(dt);
+        if (this->params_.retain_processing_history) {
+            this->total_processing_times_[label].push_back(dt);
+        }
         this->current_processing_time_[label] = dt;
     }
 };
