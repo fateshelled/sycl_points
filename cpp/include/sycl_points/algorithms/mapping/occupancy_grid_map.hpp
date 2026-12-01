@@ -17,6 +17,7 @@
 #include "sycl_points/points/point_cloud.hpp"
 #include "sycl_points/utils/eigen_utils.hpp"
 #include "sycl_points/utils/sycl_utils.hpp"
+#include "sycl_points/utils/time_utils.hpp"
 
 namespace sycl_points {
 namespace algorithms {
@@ -160,10 +161,21 @@ public:
     /// @brief Set the frame-age threshold used to prune stale voxels.
     void set_stale_frame_threshold(const uint32_t threshold) { this->stale_frame_threshold_ = threshold; }
 
+    struct InsertTiming {
+        double hit_us = 0.0;
+        double free_space_us = 0.0;
+        double apply_us = 0.0;
+        double rehash_us = 0.0;
+        size_t visited_upper_bound = 0;
+        size_t added_voxels = 0;
+        size_t capacity = 0;
+    };
+
     /// @brief Insert a point cloud captured at the given pose.
     /// @param cloud Point cloud in the sensor frame.
     /// @param sensor_pose Sensor pose expressed in the map frame.
-    void add_point_cloud(const PointCloudShared& cloud, const Eigen::Isometry3f& sensor_pose) {
+    void add_point_cloud(const PointCloudShared& cloud, const Eigen::Isometry3f& sensor_pose,
+                         InsertTiming* timing = nullptr) {
         std::lock_guard<std::mutex> lock(*this->map_mutex_);
         if (!cloud.points || cloud.points->empty()) {
             return;
@@ -172,6 +184,9 @@ public:
         const size_t N = cloud.size();
 
         // Prepare hashing buffers for the expected number of insertions in this frame.
+        const size_t previous_size = this->voxel_num_;
+        this->rehash_us_ = 0;
+        this->visit_bound_ = 0;
         this->ensure_rehash();
 
         const bool has_rgb = cloud.has_rgb();
@@ -183,15 +198,32 @@ public:
 
         // Integrate hits: transform to world frame, hash, and accumulate statistics.
         this->hit_slot_bound_ += std::min(N, this->capacity_ - this->hit_slot_bound_);
-        this->integrate_points(cloud, sensor_pose, has_cov, has_rgb, has_intensity);
+        auto integrate = [&] { this->integrate_points(cloud, sensor_pose, has_cov, has_rgb, has_intensity); };
+        if (timing) {
+            time_utils::measure_execution(integrate, timing->hit_us);
+        } else {
+            integrate();
+        }
 
         if (this->free_space_updates_enabled_ && this->log_odds_miss_ != 0.0f) {
             // Traverse rays and record free-space updates before applying log-odds.
-            this->update_free_space(cloud, sensor_pose);
+            if (timing) {
+                time_utils::measure_execution([&] { this->update_free_space(cloud, sensor_pose); }, timing->free_space_us);
+            } else {
+                this->update_free_space(cloud, sensor_pose);
+            }
         }
 
         // Apply pending log-odds changes from hits and misses to the main storage.
-        this->apply_pending_log_odds();
+        if (timing) {
+            time_utils::measure_execution([&] { this->apply_pending_log_odds(); }, timing->apply_us);
+            timing->added_voxels += this->voxel_num_ - previous_size;
+            timing->capacity = this->capacity_;
+            timing->visited_upper_bound += this->visit_bound_;
+            timing->rehash_us += this->rehash_us_;
+        } else {
+            this->apply_pending_log_odds();
+        }
 
         if (this->voxel_pruning_enabled_) {
             // Remove voxels that have not been updated recently to keep the map fresh.
@@ -719,7 +751,7 @@ private:
             const size_t next_capacity = this->get_next_capacity_value();
             if (next_capacity > this->capacity_) {
                 // On failure the current table is kept; insertions that cannot find a slot are counted.
-                (void)this->rehash(next_capacity);
+                time_utils::measure_execution([&] { return this->rehash(next_capacity); }, this->rehash_us_);
             }
         }
     }
@@ -1504,6 +1536,7 @@ private:
             return;
         }
 
+        this->visit_bound_ = expected_voxel_visits;
         const size_t minimum_required = this->voxel_num_ + expected_voxel_visits;
         while (this->rehash_threshold_ < static_cast<float>(minimum_required) / static_cast<float>(this->capacity_)) {
             const size_t next_capacity = select_capacity(
@@ -1511,7 +1544,7 @@ private:
             if (next_capacity <= this->capacity_) {
                 break;
             }
-            if (!this->rehash(next_capacity)) {
+            if (!time_utils::measure_execution([&] { return this->rehash(next_capacity); }, this->rehash_us_)) {
                 break;
             }
         }
@@ -1816,6 +1849,8 @@ private:
     bool has_intensity_data_ = false;
     uint32_t frame_index_ = 0U;
     size_t hit_slot_bound_ = 0;
+    size_t visit_bound_ = 0;
+    double rehash_us_ = 0.0;
     uint32_t stale_frame_threshold_ = 100U;
 
     inline static constexpr std::array<size_t, 11> kCapacityCandidates = {

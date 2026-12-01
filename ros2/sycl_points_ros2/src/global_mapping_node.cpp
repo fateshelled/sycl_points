@@ -709,6 +709,11 @@ private:
         }
         this->add_delta_time("7. update TF cache", frame.dt_tf_cache);
         this->add_delta_time("8. total", total_time);
+        const auto& grid = frame.insert_timing.grid;
+        this->add_delta_time("grid hits", grid.hit_us);
+        this->add_delta_time("grid free space", grid.free_space_us);
+        this->add_delta_time("grid apply", grid.apply_us);
+        this->add_delta_time("grid rehash", grid.rehash_us);
 
         this->add_delta_time("9. processing elapsed", frame.elapsed_us);
         this->add_delta_time("10. queue wait", frame.queue_us);
@@ -732,11 +737,14 @@ private:
                         " stamp=%.9f first_scan=%s "
                         "active_id=%s old_id=%s overlap_frames_before=%zu total_us=%.2f insert_us=%.2f "
                         "active_insert_us=%.2f old_insert_us=%.2f old_finalize_us=%.2f "
-                        "extract_us=%.2f adjacent_gicp_us=%.2f save_us=%.2f clear_us=%.2f",
+                        "extract_us=%.2f adjacent_gicp_us=%.2f save_us=%.2f clear_us=%.2f "
+                        "hit_us=%.2f free_space_us=%.2f apply_us=%.2f rehash_us=%.2f "
+                        "visit_bound=%zu added_voxels=%zu last_capacity=%zu",
                         frame.session_index, frame.sequence, frame.scan_stamp, timing.first_scan ? "true" : "false",
                         active_id.c_str(), old_id.c_str(), timing.overlap_frames_before, total_time, timing.total_us(),
                         timing.active_insert_us, timing.old_insert_us, timing.old_finalize_us, timing.extract_us,
-                        timing.adjacent_gicp_us, timing.save_us, timing.clear_us);
+                        timing.adjacent_gicp_us, timing.save_us, timing.clear_us, grid.hit_us, grid.free_space_us,
+                        grid.apply_us, grid.rehash_us, grid.visited_upper_bound, grid.added_voxels, grid.capacity);
         }
     }
 

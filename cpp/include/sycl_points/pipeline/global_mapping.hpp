@@ -143,6 +143,7 @@ public:
         double adjacent_gicp_us = 0.0;
         double save_us = 0.0;
         double clear_us = 0.0;
+        algorithms::mapping::OccupancyGridMap::InsertTiming grid;
 
         double total_us() const { return this->active_insert_us + this->old_insert_us + this->old_finalize_us; }
     };
@@ -735,13 +736,13 @@ private:
 
         this->active_map_ = this->map_a_.get();
         this->active_id_ = 0U;
-        this->active_map_->add_point_cloud(scan_cloud, Eigen::Isometry3f::Identity());
+        this->active_map_->add_point_cloud(scan_cloud, Eigen::Isometry3f::Identity(), &this->scan_insert_timing_.grid);
     }
 
     void insert_into_active(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
                             const uint64_t sequence, const double stamp) {
         const Eigen::Isometry3f T_S_L = this->submaps_[this->active_id_].T_odom_S.inverse() * T_odom_lidar;
-        this->active_map_->add_point_cloud(scan_cloud, T_S_L);
+        this->active_map_->add_point_cloud(scan_cloud, T_S_L, &this->scan_insert_timing_.grid);
 
         auto& record = this->submaps_[this->active_id_];
         record.last_sequence = sequence;
@@ -751,7 +752,7 @@ private:
     void insert_into_old(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
                          const uint64_t sequence, const double stamp) {
         const Eigen::Isometry3f T_S_L = this->submaps_[this->old_id_].T_odom_S.inverse() * T_odom_lidar;
-        this->old_map_->add_point_cloud(scan_cloud, T_S_L);
+        this->old_map_->add_point_cloud(scan_cloud, T_S_L, &this->scan_insert_timing_.grid);
 
         auto& record = this->submaps_[this->old_id_];
         record.last_sequence = sequence;
@@ -792,7 +793,7 @@ private:
         this->submaps_.push_back(record);
 
         this->active_id_ = record.id;
-        this->active_map_->add_point_cloud(scan_cloud, Eigen::Isometry3f::Identity());
+        this->active_map_->add_point_cloud(scan_cloud, Eigen::Isometry3f::Identity(), &this->scan_insert_timing_.grid);
         this->overlap_frames_left_ = this->params_.overlap_frames;
 
         if (this->overlap_frames_left_ == 0U) {
