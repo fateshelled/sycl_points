@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -495,6 +496,10 @@ private:
 
     struct ProcessedScan {
         bool processed = false;
+        size_t session_index = 0U;
+        uint64_t sequence = 0U;
+        double scan_stamp = 0.0;
+        pipeline::GlobalMapping::ScanInsertTiming insert_timing;
         double dt_from_ros2_msg = 0.0;
         double dt_tf_cache = 0.0;
         std::map<std::string, double> pipeline_processing_times;
@@ -519,6 +524,10 @@ private:
             ++this->processed_;
 
             frame.processed = true;
+            frame.session_index = this->session_index_;
+            frame.sequence = msg.sequence;
+            frame.scan_stamp = scan_stamp;
+            frame.insert_timing = this->mapping_->get_scan_insert_timing();
             frame.pipeline_processing_times = this->mapping_->get_current_processing_time();
             frame.processing_subtotal = frame.dt_from_ros2_msg;
             for (const auto& [process_name, time] : frame.pipeline_processing_times) {
@@ -655,6 +664,20 @@ private:
         }
         this->print_processing_times("7. update TF cache", frame.dt_tf_cache);
         this->print_processing_times("8. total", total_time);
+        constexpr double SLOW_SCAN_THRESHOLD_US = 100000.0;
+        if (total_time > SLOW_SCAN_THRESHOLD_US) {
+            const auto& timing = frame.insert_timing;
+            const auto active_id = timing.active_id ? std::to_string(*timing.active_id) : "none";
+            const auto old_id = timing.old_id ? std::to_string(*timing.old_id) : "none";
+            RCLCPP_INFO(this->get_logger(),
+                        "Slow scan: session=%zu sequence=%" PRIu64
+                        " stamp=%.9f first_scan=%s "
+                        "active_id=%s old_id=%s overlap_frames_before=%zu total_us=%.2f insert_us=%.2f "
+                        "active_insert_us=%.2f old_insert_us=%.2f old_finalize_us=%.2f",
+                        frame.session_index, frame.sequence, frame.scan_stamp, timing.first_scan ? "true" : "false",
+                        active_id.c_str(), old_id.c_str(), timing.overlap_frames_before, total_time, timing.total_us(),
+                        timing.active_insert_us, timing.old_insert_us, timing.old_finalize_us);
+        }
         RCLCPP_INFO(this->get_logger(), "");
     }
 

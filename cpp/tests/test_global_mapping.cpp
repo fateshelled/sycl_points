@@ -77,6 +77,27 @@ TEST(GlobalMappingTest, SplitsSubmapsAndConnectsAdjacentEdges) {
             const Eigen::Isometry3f T_odom_lidar =
                 T_odom_S0 * Eigen::Translation3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
             mapping.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+            const auto& timing = mapping.get_scan_insert_timing();
+            EXPECT_EQ(timing.first_scan, i == 0);
+            EXPECT_DOUBLE_EQ(timing.total_us(), mapping.get_current_processing_time().at("3. insert scan"));
+            EXPECT_GT(timing.active_insert_us, 0.0);
+            if (i < 2) {
+                EXPECT_EQ(timing.active_id, 0U);
+                EXPECT_FALSE(timing.old_id.has_value());
+                EXPECT_EQ(timing.overlap_frames_before, 0U);
+                EXPECT_DOUBLE_EQ(timing.old_insert_us, 0.0);
+                EXPECT_DOUBLE_EQ(timing.old_finalize_us, 0.0);
+            } else if (i == 2 || i == 3) {
+                EXPECT_EQ(timing.active_id, 1U);
+                EXPECT_EQ(timing.old_id, 0U);
+                EXPECT_EQ(timing.overlap_frames_before, static_cast<size_t>(4 - i));
+                EXPECT_GT(timing.old_insert_us, 0.0);
+                if (i == 3) {
+                    EXPECT_GT(timing.old_finalize_us, 0.0);
+                } else {
+                    EXPECT_DOUBLE_EQ(timing.old_finalize_us, 0.0);
+                }
+            }
             const auto correction = mapping.map_to_odom();
             ASSERT_TRUE(correction.has_value());
             if (i == 0) {
@@ -85,6 +106,11 @@ TEST(GlobalMappingTest, SplitsSubmapsAndConnectsAdjacentEdges) {
             const auto& active = mapping.submaps().back();
             EXPECT_TRUE((*correction * active.T_odom_S).matrix().isApprox(active.T_map_S.matrix(), 1e-5f));
         }
+        sycl_points::PointCloudShared empty_cloud(queue);
+        mapping.add_scan(empty_cloud, T_odom_S0, 6U, 1.6);
+        EXPECT_FALSE(mapping.get_scan_insert_timing().active_id.has_value());
+        EXPECT_FALSE(mapping.get_scan_insert_timing().old_id.has_value());
+        EXPECT_DOUBLE_EQ(mapping.get_scan_insert_timing().total_us(), 0.0);
         mapping.flush();
         EXPECT_FALSE(mapping.map_to_odom().has_value());
 

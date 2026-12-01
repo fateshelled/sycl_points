@@ -128,6 +128,18 @@ struct MappingEdge {
 /// @note The class is intended to be driven from a single processing thread.
 class GlobalMapping {
 public:
+    struct ScanInsertTiming {
+        std::optional<size_t> active_id;
+        std::optional<size_t> old_id;
+        size_t overlap_frames_before = 0U;
+        bool first_scan = false;
+        double active_insert_us = 0.0;
+        double old_insert_us = 0.0;
+        double old_finalize_us = 0.0;
+
+        double total_us() const { return this->active_insert_us + this->old_insert_us + this->old_finalize_us; }
+    };
+
     GlobalMapping(const sycl_utils::DeviceQueue& queue, const GlobalMappingParams& params = GlobalMappingParams())
         : queue_(queue),
           params_(params),
@@ -174,28 +186,35 @@ public:
             this->add_delta_time(ProcessName::compute_covariances, dt_covariance);
         }
 
+        auto& timing = this->scan_insert_timing_;
         if (this->active_map_ == nullptr) {
-            double dt_start = 0.0;
+            timing.first_scan = true;
             time_utils::measure_execution(
-                [&]() { this->start_first_submap(this->scan_cloud_, T_odom_lidar, sequence, stamp); }, dt_start);
-            this->add_delta_time(ProcessName::insert_scan, dt_start);
+                [&]() { this->start_first_submap(this->scan_cloud_, T_odom_lidar, sequence, stamp); },
+                timing.active_insert_us);
+            timing.active_id = this->active_id_;
+            this->add_delta_time(ProcessName::insert_scan, timing.total_us());
             return;
         }
 
-        double dt_insert = 0.0;
+        timing.active_id = this->active_id_;
+        timing.overlap_frames_before = this->overlap_frames_left_;
         time_utils::measure_execution(
-            [&]() { this->insert_into_active(this->scan_cloud_, T_odom_lidar, sequence, stamp); }, dt_insert);
+            [&]() { this->insert_into_active(this->scan_cloud_, T_odom_lidar, sequence, stamp); },
+            timing.active_insert_us);
 
         if (this->overlap_frames_left_ > 0U) {
+            timing.old_id = this->old_id_;
             time_utils::measure_execution(
-                [&]() { this->insert_into_old(this->scan_cloud_, T_odom_lidar, sequence, stamp); }, dt_insert);
+                [&]() { this->insert_into_old(this->scan_cloud_, T_odom_lidar, sequence, stamp); },
+                timing.old_insert_us);
             --this->overlap_frames_left_;
             if (this->overlap_frames_left_ == 0U) {
                 // The overlap insert and the old submap finalization share the insert stage.
-                time_utils::measure_execution([&]() { this->finalize_old_submap(); }, dt_insert);
+                time_utils::measure_execution([&]() { this->finalize_old_submap(); }, timing.old_finalize_us);
             }
         }
-        this->add_delta_time(ProcessName::insert_scan, dt_insert);
+        this->add_delta_time(ProcessName::insert_scan, timing.total_us());
 
         {
             double dt_update = 0.0;
@@ -480,6 +499,7 @@ public:
     }
 
     const auto& get_current_processing_time() const { return this->current_processing_time_; }
+    const ScanInsertTiming& get_scan_insert_timing() const { return this->scan_insert_timing_; }
     const auto& get_total_processing_times() const { return this->total_processing_times_; }
 
     /// @brief Number of submaps that can be placed in the map frame.
@@ -1196,9 +1216,11 @@ private:
 
     std::map<std::string, double> current_processing_time_;
     std::map<std::string, std::vector<double>> total_processing_times_;
+    ScanInsertTiming scan_insert_timing_;
 
     void clear_current_processing_time() {
         this->current_processing_time_.clear();
+        this->scan_insert_timing_ = {};
         for (const auto& item : this->pn_map_) {
             // The finalize and graph optimization stages do not run on every scan.
             if (item.first == ProcessName::finalize_submap || item.first == ProcessName::optimize_graph) {
