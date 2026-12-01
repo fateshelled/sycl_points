@@ -341,14 +341,17 @@ inline PointCloudShared::Ptr fromROS2msg(const sycl_points::sycl_utils::DeviceQu
     return ret;
 }
 
-inline sensor_msgs::msg::PointCloud2::SharedPtr toROS2msg(const sycl_points::PointCloudShared& cloud,
-                                                          const std_msgs::msg::Header& header) {
+namespace detail {
+
+template <typename PointCloudT>
+inline sensor_msgs::msg::PointCloud2::SharedPtr toROS2msg_impl(const PointCloudT& cloud,
+                                                               const std_msgs::msg::Header& header) {
     sensor_msgs::msg::PointCloud2::SharedPtr msg = std::make_shared<sensor_msgs::msg::PointCloud2>();
     msg->header = header;
 
-    const bool has_rgb = cloud.has_rgb();
-    const bool has_intensity = cloud.has_intensity();
-    const bool has_timestamp = cloud.has_timestamps();
+    const bool has_rgb = cloud.size() > 0 && cloud.has_rgb();
+    const bool has_intensity = cloud.size() > 0 && cloud.has_intensity();
+    const bool has_timestamp = cloud.size() > 0 && cloud.has_timestamps();
 
     // add fields
     {
@@ -416,8 +419,9 @@ inline sensor_msgs::msg::PointCloud2::SharedPtr toROS2msg(const sycl_points::Poi
             dst += sizeof(PointType);
 
             if (has_rgb) {
+                const RGBType& color = cloud.rgb->data()[i];
                 const Eigen::Vector<uint8_t, 4> rgb =
-                    (cloud.rgb->data()[i].array().min(1.0f).max(0.0f) * 255.0f).cast<uint8_t>();
+                    (color.array().min(1.0f).max(0.0f) * 255.0f).cast<uint8_t>();
                 const auto rgb_ptr = reinterpret_cast<const uint8_t*>(rgb.data());
                 std::memcpy(dst, rgb_ptr, 4);
                 dst += 4;
@@ -450,6 +454,18 @@ inline sensor_msgs::msg::PointCloud2::SharedPtr toROS2msg(const sycl_points::Poi
     msg->is_dense = all_points_finite;
 
     return msg;
+}
+
+}  // namespace detail
+
+inline sensor_msgs::msg::PointCloud2::SharedPtr toROS2msg(const sycl_points::PointCloudShared& cloud,
+                                                          const std_msgs::msg::Header& header) {
+    return detail::toROS2msg_impl(cloud, header);
+}
+
+inline sensor_msgs::msg::PointCloud2::SharedPtr toROS2msg(const sycl_points::PointCloudCPU& cloud,
+                                                          const std_msgs::msg::Header& header) {
+    return detail::toROS2msg_impl(cloud, header);
 }
 }  // namespace ros2
 }  // namespace sycl_points

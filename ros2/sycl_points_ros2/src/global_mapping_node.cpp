@@ -227,7 +227,6 @@ public:
         this->msg_buffer_ = std::make_shared<shared_vector<uint8_t>>(*this->queue_->ptr);
         this->scan_cloud_ = std::make_shared<PointCloudShared>(*this->queue_);
         this->map_cloud_ = std::make_unique<PointCloudShared>(*this->queue_);
-        this->display_cloud_ = std::make_unique<PointCloudShared>(*this->queue_);
 
         // Saved submaps are grouped per session so a frontend restart cannot overwrite them.
         this->base_output_directory_ = this->parameters_.mapping.output_directory;
@@ -569,7 +568,11 @@ private:
         size_t finalized_submaps = 0U;
         uint64_t graph_revision = 0U;
         sensor_msgs::msg::PointCloud2::SharedPtr msg;
-        std::vector<std::pair<PointCloudShared::ConstPtr, Eigen::Isometry3f>> additions;
+        struct SubmapAddition {
+            PointContainerCPU points;
+            Eigen::Isometry3f pose = Eigen::Isometry3f::Identity();
+        };
+        std::vector<SubmapAddition> additions;
         {
             std::unique_lock<std::mutex> mapping_lock(this->mapping_mutex_);
             session_index = this->session_index_;
@@ -587,26 +590,35 @@ private:
             const bool reset = session_index != this->display_session_ || graph_revision != this->display_revision_;
             const size_t first = reset ? 0 : this->display_submaps_;
             const auto& records = this->mapping_->submaps();
+            if (finalized_submaps > first) {
+                additions.reserve(finalized_submaps - first);
+            }
             for (size_t i = first; i < finalized_submaps; ++i) {
                 const auto& record = records[i];
-                if (record.has_T_map && record.cloud) {
-                    additions.emplace_back(record.cloud, record.T_map_S);
+                if (record.has_T_map && record.cloud && record.cloud->size() > 0U) {
+                    const size_t n = record.cloud->size();
+                    SubmapAddition addition;
+                    addition.pose = record.T_map_S;
+                    this->queue_->set_accessed_by_host(record.cloud->points_ptr(), n);
+                    addition.points.assign(record.cloud->points->begin(), record.cloud->points->end());
+                    this->queue_->clear_accessed_by_host(record.cloud->points_ptr(), n);
+                    additions.push_back(std::move(addition));
                 }
             }
             mapping_lock.unlock();
             if (reset) {
                 this->display_sums_.clear();
-                this->display_cloud_->clear();
+                this->display_cloud_.points->clear();
             }
             const float voxel = this->parameters_.output_voxel_size;
             const float inverse_voxel = voxel > 0 ? 1.0f / voxel : 0.0f;
-            for (const auto& [cloud, pose] : additions) {
-                for (const auto& point : *cloud->points) {
+            for (const auto& addition : additions) {
+                for (const auto& point : addition.points) {
                     PointType transformed;
-                    transformed.head<3>() = pose * point.head<3>();
+                    transformed.head<3>() = addition.pose * point.head<3>();
                     transformed.w() = point.w();
                     if (voxel <= 0) {
-                        this->display_cloud_->points->push_back(transformed);
+                        this->display_cloud_.points->push_back(transformed);
                         continue;
                     }
                     const auto key = algorithms::filter::kernel::compute_voxel_bit(transformed, inverse_voxel);
@@ -616,11 +628,11 @@ private:
                 }
             }
             if (voxel > 0) {
-                this->display_cloud_->points->clear();
-                this->display_cloud_->points->reserve(this->display_sums_.size());
+                this->display_cloud_.points->clear();
+                this->display_cloud_.points->reserve(this->display_sums_.size());
                 for (const auto& [key, sum] : this->display_sums_) {
                     if (sum.w() >= 1.0f) {
-                        this->display_cloud_->points->push_back(sum / sum.w());
+                        this->display_cloud_.points->push_back(sum / sum.w());
                     }
                 }
             }
@@ -633,7 +645,7 @@ private:
 
             std_msgs::msg::Header header;
             header.frame_id = this->parameters_.map_frame_id;
-            msg = toROS2msg(*this->display_cloud_, header);
+            msg = toROS2msg(this->display_cloud_, header);
         }
 
         // Keep the session check and publishing atomic with respect to a session change.
@@ -810,7 +822,7 @@ private:
     std::shared_ptr<shared_vector<uint8_t>> msg_buffer_;
     PointCloudShared::Ptr scan_cloud_;
     std::unique_ptr<PointCloudShared> map_cloud_;
-    std::unique_ptr<PointCloudShared> display_cloud_;
+    PointCloudCPU display_cloud_;
     std::map<uint64_t, PointType> display_sums_;
     size_t display_session_ = 0;
     uint64_t display_revision_ = 0;

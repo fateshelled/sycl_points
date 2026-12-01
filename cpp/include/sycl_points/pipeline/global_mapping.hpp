@@ -152,7 +152,7 @@ public:
         : queue_(queue),
           params_(params),
           scan_cloud_(queue),
-          adjacent_target_cloud_(queue),
+          extract_scratch_cloud_(queue),
           registration_target_cloud_(queue),
           assembled_map_cloud_(queue),
           registration_voxel_grid_(queue, params.registration_voxel_size > 0.0f ? params.registration_voxel_size : 1.0f),
@@ -823,8 +823,13 @@ private:
         auto& record = this->submaps_[id];
         record.finalized = true;
 
-        auto cloud = std::make_shared<PointCloudShared>(this->queue_);
-        time_utils::measure_execution([&]() { map->extract_all_points(*cloud); }, this->scan_insert_timing_.extract_us);
+        PointCloudShared::Ptr cloud;
+        time_utils::measure_execution(
+            [&]() {
+                map->extract_all_points(this->extract_scratch_cloud_);
+                cloud = std::make_shared<PointCloudShared>(this->queue_, this->extract_scratch_cloud_);
+            },
+            this->scan_insert_timing_.extract_us);
         record.num_points = cloud->size();
         record.cloud = cloud;
 
@@ -986,11 +991,11 @@ private:
             return make_fallback_edge();
         }
 
-        to_map->extract_all_points(this->adjacent_target_cloud_);
-        const PointCloudShared* target_cloud = &this->adjacent_target_cloud_;
+        to_map->extract_all_points(this->extract_scratch_cloud_);
+        const PointCloudShared* target_cloud = &this->extract_scratch_cloud_;
         if (this->params_.registration_voxel_size > this->params_.voxel_size) {
             this->registration_voxel_grid_.set_voxel_size(this->params_.registration_voxel_size);
-            this->registration_voxel_grid_.downsampling(this->adjacent_target_cloud_, this->registration_target_cloud_);
+            this->registration_voxel_grid_.downsampling(this->extract_scratch_cloud_, this->registration_target_cloud_);
             target_cloud = &this->registration_target_cloud_;
         }
         if (target_cloud->size() < 4U || !target_cloud->has_cov()) {
@@ -1234,7 +1239,7 @@ private:
     GlobalMappingParams params_;
 
     PointCloudShared scan_cloud_;
-    PointCloudShared adjacent_target_cloud_;
+    PointCloudShared extract_scratch_cloud_;
     PointCloudShared registration_target_cloud_;
     mutable PointCloudShared assembled_map_cloud_;
     algorithms::filter::VoxelGrid registration_voxel_grid_;
