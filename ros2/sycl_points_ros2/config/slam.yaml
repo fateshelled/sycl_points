@@ -1,0 +1,72 @@
+global_mapping:
+  ros__parameters:
+    # SYCL device selection for the backend.
+    backend/sycl/device_type: ""    # gpu, cpu (empty: inherit frontend sycl/device_type)
+    backend/sycl/device_vendor: ""  # default, intel, nvidia, amd, omp (empty: inherit frontend sycl/device_vendor)
+
+    # ROS 2 input/frame configuration.
+    backend/topic: ""          # MappingScan topic (empty: sycl_lo/mapping_scan or sycl_lio/mapping_scan by frontend)
+    backend/map_frame_id: map  # global map TF frame ID (broadcasts map -> odom TF)
+
+    # Map publishing, saving, timers, and scan queue settings.
+    backend/publish_map: true          # publish assembled global map on sycl_map/global_map (when subscribed)
+    backend/save_global_map: true      # save merged global_map.pcd on shutdown/session reset (requires output_directory)
+    backend/output_voxel_size: 0.2     # [m] output downsampling for published/saved map (>= submap/voxel_size; <= 0 disables)
+    backend/publish_period_ms: 1000    # [ms] global map publish timer period
+    backend/tf_publish_period_ms: 100  # [ms] map -> odom TF broadcast timer period
+    backend/processing_period_ms: 10   # [ms] scan queue processing timer period
+    backend/log_each_scan: true        # log per-stage processing times for every scan
+    backend/queue_capacity: 50         # max queued incoming scans (drops oldest when full; <= 0 unlimited)
+    backend/max_scans_per_cycle: 10    # max scans processed per timer tick (<= 0 drains entire queue)
+    backend/require_deskewed: false    # drop incoming scans whose deskewed flag is false
+
+    # Incoming scan preprocessing (L-infinity box filter in the LiDAR frame).
+    backend/scan/preprocess/box_filter/enable: true
+    backend/scan/preprocess/box_filter/min: 0.4   # [m] min L-infinity distance from LiDAR origin
+    backend/scan/preprocess/box_filter/max: 30.0  # [m] max L-infinity distance from LiDAR origin
+
+    # Segment submap storage (OccupancyGridMap).
+    # A new submap starts when the active submap's voxel count reaches restart_load_capacity.
+    backend/submap/voxel_size: 0.2               # [m] base resolution; set output_voxel_size and registration/voxel_size >= this
+    backend/submap/initial_capacity: 1920001     # initial hash table capacity per working submap
+    backend/submap/free_space_updates: true      # raycast free-space updates to clear dynamic objects
+    backend/submap/restart_load_capacity: 960000 # stored voxel count (occupied + free) triggering the next submap
+    backend/submap/overlap_frames: 10            # scans inserted into both old and new submaps to ensure overlap for adjacent GICP
+
+    # Per-point covariance estimation on incoming scans (used by submap GICP).
+    backend/covariance/neighbor_num: 10  # k-NN count for covariance estimation (>= 4)
+
+    # Pairwise GICP registration between adjacent (consecutive) submaps.
+    # Refines the frontend odometry relative pose to create a graph edge; falls back to odometry if rejected.
+    # Note: registration/voxel_size is also shared with loop-closure registration below.
+    backend/registration/voxel_size: 0.2              # [m] downsampling for submap registration clouds (<= submap/voxel_size skips)
+    backend/registration/inlier_ratio_threshold: 0.7  # min GICP inlier ratio [0, 1] to accept an adjacent edge
+    backend/registration/max_translation_change: 0.5  # [m] max translation correction from frontend odom relative pose
+    backend/registration/max_rotation_change_deg: 2.0 # [deg] max rotation correction from frontend odom relative pose
+
+    # Pairwise GICP verification gates for non-adjacent (loop-closure) submap pairs.
+    # Looser than adjacent registration to tolerate accumulated drift; rejected loop edges are discarded.
+    backend/loop/inlier_ratio_threshold: 0.5   # min GICP inlier ratio [0, 1] to accept a loop edge
+    backend/loop/max_translation_change: 5.0   # [m] max translation correction from initial loop guess
+    backend/loop/max_rotation_change_deg: 20.0 # [deg] max rotation correction from initial loop guess
+
+    # Global SE(3) pose-graph optimization (sparse Levenberg-Marquardt over all submap poses).
+    # Unlike registration/loop (pairwise GICP creating individual edges), this jointly optimizes
+    # all submap poses (with submap 0 fixed) from the accumulated adjacent and loop edges.
+    backend/graph/odom_fallback_sigma_rotation: 0.05     # [rad] fallback/prior rotation sigma for odom edges & degenerate adjacent GICP axes
+    backend/graph/odom_fallback_sigma_translation: 0.1   # [m] fallback/prior translation sigma for odom edges & degenerate adjacent GICP axes
+    backend/graph/gicp_information_scale: 1.0            # scale multiplier on chi2-calibrated GICP Hessian for edge information (> 0)
+    backend/graph/max_iterations: 30                     # max outer LM iterations
+    backend/graph/max_inner_iterations: 10               # max damping trials per outer iteration
+    backend/graph/init_lambda: 1.0e-4                    # initial LM damping factor
+    backend/graph/min_lambda: 1.0e-9                     # minimum LM damping factor
+    backend/graph/max_lambda: 1.0e+9                     # maximum LM damping factor
+    backend/graph/lambda_factor: 10.0                    # LM damping multiply/divide factor (> 1.0)
+    backend/graph/convergence_rotation: 1.0e-5           # [rad] max per-node rotation step for convergence
+    backend/graph/convergence_translation: 1.0e-5        # [m] max per-node translation step for convergence
+    backend/graph/convergence_relative_cost: 1.0e-7      # relative cost reduction threshold for convergence
+    backend/graph/robust_loss: "none"                    # robust kernel for loop edges only: none, huber, cauchy
+    backend/graph/robust_scale: 1.0                      # scale parameter (> 0) for the robust loss kernel
+
+    # Persistence output path.
+    backend/output_directory: ""  # base dir for per-session submap PCD/JSON and global_map.pcd (empty: disable saving)

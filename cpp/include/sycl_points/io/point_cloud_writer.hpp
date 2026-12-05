@@ -1,8 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -284,31 +286,44 @@ private:
 
         // Write data
         if (binary) {
-            // Binary format
+            std::array<char, 64 * 1024> buffer;
+            size_t used = 0;
+            const size_t record_size = (3U + has_rgb + has_intensity + 6U * has_cov) * sizeof(float);
+            const auto append = [&](const auto& value) {
+                std::memcpy(buffer.data() + used, &value, sizeof(value));
+                used += sizeof(value);
+            };
             for (size_t i = 0; i < N; ++i) {
                 const auto& point = (*cloud.points)[i];
-                if (!isValidPoint(point)) continue;
+                if (!isValidPoint(point)) {
+                    continue;
+                }
+                if (buffer.size() - used < record_size) {
+                    file.write(buffer.data(), used);
+                    used = 0;
+                }
 
-                float coords[3] = {point.x(), point.y(), point.z()};
-                file.write(reinterpret_cast<const char*>(coords), sizeof(coords));
+                const float coords[3] = {point.x(), point.y(), point.z()};
+                append(coords);
 
                 if (has_rgb) {
                     const auto& color = (*cloud.rgb)[i];
                     const int32_t rgb = (static_cast<uint32_t>(color.x() * 255.0f) << 16) |
                                         (static_cast<uint32_t>(color.y() * 255.0f) << 8) |
                                         (static_cast<uint32_t>(color.z() * 255.0f));
-                    file.write(reinterpret_cast<const char*>(&rgb), sizeof(rgb));
+                    append(rgb);
                 }
                 if (has_intensity) {
                     const float intensity = (*cloud.intensities)[i];
-                    file.write(reinterpret_cast<const char*>(&intensity), sizeof(intensity));
+                    append(intensity);
                 }
                 if (has_cov) {
                     const auto& cov = (*cloud.covs)[i];
                     const float upper[6] = {cov(0, 0), cov(0, 1), cov(0, 2), cov(1, 1), cov(1, 2), cov(2, 2)};
-                    file.write(reinterpret_cast<const char*>(upper), sizeof(upper));
+                    append(upper);
                 }
             }
+            file.write(buffer.data(), used);
         } else {
             // ASCII format
             file << std::fixed << std::setprecision(6);

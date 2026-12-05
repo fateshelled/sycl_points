@@ -47,6 +47,11 @@ def generate_launch_description():
     launch_args.extend(
         [
             DeclareLaunchArgument(
+                "log_level",
+                default_value="info",
+                description="frontend node log level",
+            ),
+            DeclareLaunchArgument(
                 "rosbag/play",
                 default_value="false",
                 description="play rosbag or not",
@@ -76,6 +81,16 @@ def generate_launch_description():
                     "Does NOT affect odometry results (the pipeline never consumes TF); "
                     "visualization only."
                 ),
+            ),
+            DeclareLaunchArgument(
+                "mapping/output/qos_depth",
+                default_value="1",
+                description="QoS depth of the frontend MappingScan publisher",
+            ),
+            DeclareLaunchArgument(
+                "rviz2_config",
+                default_value=os.path.join(package_dir, "rviz2", "rviz2_lo.rviz"),
+                description="Path to RViz2 configuration file",
             ),
         ]
     )
@@ -133,6 +148,11 @@ def generate_launch_description():
                     executable="component_container_mt",  # MultiThreadedExecutor
                     output="screen",
                     emulate_tty=True,
+                    # Set only the frontend node log level.
+                    ros_arguments=[
+                        "--log-level",
+                        [node_name, ":=", LaunchConfiguration("log_level")],
+                    ],
                     composable_node_descriptions=[
                         ComposableNode(
                             package="tf2_ros",
@@ -181,10 +201,18 @@ def generate_launch_description():
                         ComposableNode(
                             package=package_name,
                             plugin="sycl_points::ros2::LiDAROdometryNode",
-                            name=package_name,
+                            name=node_name,
                             parameters=[
                                 node_args,
-                                {"use_sim_time": use_sim_time},
+                                {
+                                    "use_sim_time": use_sim_time,
+                                    "mapping/output/qos_depth": ParameterValue(
+                                        LaunchConfiguration(
+                                            "mapping/output/qos_depth"
+                                        ),
+                                        value_type=int,
+                                    ),
+                                },
                             ],
                             extra_arguments=[{"use_intra_process_comms": True}],
                         ),
@@ -197,7 +225,7 @@ def generate_launch_description():
     rviz = Node(
         package="rviz2",
         executable="rviz2",
-        arguments=["-d", os.path.join(package_dir, "rviz2", "rviz2_lo.rviz")],
+        arguments=["-d", LaunchConfiguration("rviz2_config")],
         condition=IfCondition(LaunchConfiguration("rviz2")),
     )
 
