@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      issues: write
       pull-requests: write
     steps:
       - name: Check trigger
@@ -31,17 +32,34 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          COMMENT_ID: ${{ github.event.comment.id }}
           COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
           set -euo pipefail
           echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
           if [ "$EVENT_NAME" = "pull_request" ]; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "reactions_url=repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/reactions" >> "$GITHUB_OUTPUT"
           elif [[ "$COMMENT_BODY" =~ ^/review([[:space:]]|$) ]]; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "reactions_url=repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}/reactions" >> "$GITHUB_OUTPUT"
           else
             echo "Comment does not match exact /review command; skipping."
             echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Add eyes reaction
+        id: start_reaction
+        if: steps.trigger.outputs.should_run == 'true' && steps.trigger.outputs.reactions_url != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REACTIONS_URL: ${{ steps.trigger.outputs.reactions_url }}
+        run: |
+          set -euo pipefail
+          REACTION_ID=$(gh api --method POST "$REACTIONS_URL" -f content='eyes' --jq '.id')
+          if [ -n "$REACTION_ID" ]; then
+            echo "reaction_id=$REACTION_ID" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout PR head
@@ -249,3 +267,24 @@ jobs:
               review_path.write_text(text[:64_500] + notice, encoding="utf-8")
           PY
           gh pr comment "$PR_NUMBER" --body-file /tmp/review.md
+
+      - name: Add confused reaction on failure
+        if: failure() && steps.trigger.outputs.should_run == 'true' && steps.trigger.outputs.reactions_url != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REACTIONS_URL: ${{ steps.trigger.outputs.reactions_url }}
+        run: |
+          set -euo pipefail
+          gh api --method POST "$REACTIONS_URL" -f content='confused' >/dev/null
+
+      - name: Remove eyes reaction
+        if: always() && steps.trigger.outputs.reactions_url != '' && steps.start_reaction.outputs.reaction_id != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REACTIONS_URL: ${{ steps.trigger.outputs.reactions_url }}
+          REACTION_ID: ${{ steps.start_reaction.outputs.reaction_id }}
+        run: |
+          set -euo pipefail
+          gh api --method DELETE "${REACTIONS_URL}/${REACTION_ID}"
