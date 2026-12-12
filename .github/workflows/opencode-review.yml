@@ -3,39 +3,122 @@ name: opencode-review
 on:
   pull_request:
     types: [opened, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+
+concurrency:
+  group: opencode-review-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
 
 jobs:
   review:
-    if: (github.event.pull_request.user.login == 'fateshelled') && !github.event.pull_request.draft
+    if: |
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.user.login == 'fateshelled' &&
+       !github.event.pull_request.draft) ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request &&
+       github.event.comment.user.login == 'fateshelled' &&
+       startsWith(github.event.comment.body, '/review'))
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
-      id-token: write
       contents: read
       pull-requests: write
-      issues: write
     steps:
-      - name: Checkout repository
+      - name: Check trigger
+        id: trigger
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$COMMENT_BODY" =~ ^/review([[:space:]]|$) ]]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Comment does not match exact /review command; skipping."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout PR head
+        if: steps.trigger.outputs.should_run == 'true'
         uses: actions/checkout@v6
         with:
+          ref: refs/pull/${{ steps.trigger.outputs.pr_number }}/head
+          fetch-depth: 1
           persist-credentials: false
-      - name: Run opencode
-        uses: anomalyco/opencode/github@latest
+
+      - name: Install OpenCode CLI
+        if: steps.trigger.outputs.should_run == 'true'
+        run: npm install --global @opencode/cli@2.5.1
+
+      - name: Fetch PR metadata and diff
+        id: pr_diff
+        if: steps.trigger.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.trigger.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh pr view "$PR_NUMBER" \
+            --json number,title,body,baseRefName,headRefName,files \
+            > /tmp/pr_info.json
+          gh pr diff "$PR_NUMBER" > /tmp/pr_diff.patch
+          if [ ! -s /tmp/pr_diff.patch ]; then
+            echo "No diff found for PR #$PR_NUMBER; skipping OpenCode review."
+            echo "has_diff=false" >> "$GITHUB_OUTPUT"
+          else
+            python3 - <<'PY'
+          from pathlib import Path
+
+          diff_path = Path("/tmp/pr_diff.patch")
+          max_bytes = 200_000
+          raw = diff_path.read_bytes()
+          if len(raw) > max_bytes:
+              truncated = raw[:max_bytes].decode("utf-8", errors="ignore")
+              note = (
+                  "\n\n[Diff truncated at 200,000 bytes. Inspect changed files "
+                  "directly from the checked-out repository using read/grep/glob tools.]\n"
+              )
+              diff_path.write_text(truncated + note, encoding="utf-8")
+          PY
+            echo "has_diff=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run OpenCode review
+        if: steps.pr_diff.outputs.has_diff == 'true'
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          model: ${{ secrets.OPENCODE_MODEL || 'google/gemini-3.5-flash-lite' }}
-          share: false
-          use_github_token: true
-          prompt: |
+          OPENCODE_MODEL: ${{ secrets.OPENCODE_MODEL }}
+          OPENCODE_CONFIG_CONTENT: |
+            {
+              "$schema": "https://opencode.ai/config.json",
+              "permissions": [
+                { "action": "read", "resource": "*", "effect": "allow" },
+                { "action": "glob", "resource": "*", "effect": "allow" },
+                { "action": "grep", "resource": "*", "effect": "allow" },
+                { "action": "shell", "resource": "*", "effect": "deny" },
+                { "action": "edit", "resource": "*", "effect": "deny" },
+                { "action": "subagent", "resource": "*", "effect": "deny" },
+                { "action": "websearch", "resource": "*", "effect": "deny" },
+                { "action": "webfetch", "resource": "*", "effect": "deny" }
+              ]
+            }
+          PROMPT: |
             # Role
 
             You are an expert senior software engineer and a strict code reviewer.
             Your task is to review a Pull Request. **Do NOT limit your analysis to the diff alone.**
             You MUST proactively explore the surrounding codebase — read related files, trace callers and callees, inspect type definitions, check test coverage, and understand how the changed code integrates with the rest of the system.
+
+            The PR metadata (`pr_info.json`) and full diff (`pr_diff.patch`) are attached to this prompt.
 
             ## Investigation Process
 
@@ -60,6 +143,7 @@ jobs:
 
             ## Output Format
 
+            Output ONLY the final review Markdown content (no extra preamble or meta commentary).
             Please output your review response in **Japanese**, but all inline comments within code blocks MUST be in **English**.
 
             Structure your response as follows:
@@ -99,3 +183,69 @@ jobs:
             (Praise for great design, clean code, or good test coverage.)
 
             ---
+        run: |
+          set -euo pipefail
+
+          if [ -n "${OPENCODE_MODEL:-}" ]; then
+            MODEL="$OPENCODE_MODEL"
+          elif [ -n "${OPENCODE_API_KEY:-}" ]; then
+            MODEL="opencode/deepseek-v4.1-flash-free"
+          elif [ -n "${GOOGLE_API_KEY:-}" ] || [ -n "${GOOGLE_GENERATIVE_AI_API_KEY:-}" ] || [ -n "${GEMINI_API_KEY:-}" ]; then
+            MODEL="google/gemini-3.5-flash-lite"
+          else
+            echo "Error: No OpenCode model or API key is configured." >&2
+            exit 1
+          fi
+          echo "Selected OpenCode model: $MODEL"
+
+          opencode run \
+            --standalone \
+            --agent plan \
+            --auto \
+            --format json \
+            --model "$MODEL" \
+            --file /tmp/pr_info.json \
+            --file /tmp/pr_diff.patch \
+            "$PROMPT" \
+            </dev/null \
+            > /tmp/opencode_events.jsonl
+
+          jq -Rs -r '
+            [split("\n")[] | fromjson? | select(type == "object")] as $events
+            | ([range(0; $events | length) | select($events[.].type == "tool_use")] | last // -1) as $last_tool
+            | ([$events[$last_tool + 1:][] | select(.type == "text") | (.part.text // .text // .content // empty)] | join("")) as $after_tools
+            | if ($after_tools | gsub("\\s+"; "") | length) > 0 then
+                $after_tools
+              else
+                ([$events[] | select(.type == "text") | (.part.text // .text // .content // empty)] | join(""))
+              end
+          ' /tmp/opencode_events.jsonl > /tmp/review.md
+
+          if ! grep -q '[^[:space:]]' /tmp/review.md; then
+            EVENT_SUMMARY=$(jq -Rs -r '
+              [split("\n")[] | fromjson? | select(type == "object") | (.type // "unknown")]
+              | group_by(.)
+              | map("\(.[0]): \(length)")
+              | join(", ")
+            ' /tmp/opencode_events.jsonl || true)
+            echo "Error: OpenCode produced empty review output. Event summary: ${EVENT_SUMMARY:-none}" >&2
+            exit 1
+          fi
+
+      - name: Post review comment
+        if: steps.pr_diff.outputs.has_diff == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.trigger.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          review_path = Path("/tmp/review.md")
+          text = review_path.read_text(encoding="utf-8", errors="replace")
+          if len(text) > 65_000:
+              notice = "\n\n---\n*(レビューが長すぎたため GitHub のコメント文字数上限に合わせて末尾を省略しました)*\n"
+              review_path.write_text(text[:64_500] + notice, encoding="utf-8")
+          PY
+          gh pr comment "$PR_NUMBER" --body-file /tmp/review.md
