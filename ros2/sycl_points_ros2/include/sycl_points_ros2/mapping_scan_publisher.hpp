@@ -19,10 +19,13 @@ class MappingScanPublisher {
 public:
     void initialize(rclcpp::Node& node, const std::string& topic) {
         if (node.declare_parameter<bool>("mapping/output/enable", true)) {
-            // Keep only the newest scan: an unsampled cloud is several MB, so a deep queue
-            // would hoard memory and delay the mapper. Omitted scans appear as sequence gaps.
+            // Keep only the newest scan by default: an unsampled cloud is several MB, so a deep
+            // queue would hoard memory and delay the mapper. Omitted scans appear as sequence gaps.
+            // A backend that must not lose scans can raise mapping/output/qos_depth.
+            const int64_t requested_depth = node.declare_parameter<int64_t>("mapping/output/qos_depth", 1);
+            const size_t depth = requested_depth > 0 ? static_cast<size_t>(requested_depth) : 1U;
             publisher_ = node.create_publisher<sycl_points_msgs::msg::MappingScan>(
-                topic, rclcpp::QoS(rclcpp::KeepLast(1)).reliable());
+                topic, rclcpp::QoS(rclcpp::KeepLast(depth)).reliable());
         }
     }
 
