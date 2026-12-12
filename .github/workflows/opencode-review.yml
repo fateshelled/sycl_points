@@ -3,34 +3,65 @@ name: opencode-review
 on:
   pull_request:
     types: [opened, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
 
 concurrency:
-  group: opencode-review-${{ github.event.pull_request.number }}
+  group: opencode-review-${{ github.event.pull_request.number || github.event.issue.number }}
   cancel-in-progress: true
 
 jobs:
   review:
-    if: (github.event.pull_request.user.login == 'fateshelled') && !github.event.pull_request.draft
+    if: |
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.user.login == 'fateshelled' &&
+       !github.event.pull_request.draft) ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request &&
+       github.event.comment.user.login == 'fateshelled' &&
+       startsWith(github.event.comment.body, '/review'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
       pull-requests: write
     steps:
-      - name: Checkout repository
+      - name: Check trigger
+        id: trigger
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$COMMENT_BODY" =~ ^/review([[:space:]]|$) ]]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Comment does not match exact /review command; skipping."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout PR head
+        if: steps.trigger.outputs.should_run == 'true'
         uses: actions/checkout@v6
         with:
+          ref: refs/pull/${{ steps.trigger.outputs.pr_number }}/head
           fetch-depth: 1
           persist-credentials: false
 
       - name: Install OpenCode CLI
+        if: steps.trigger.outputs.should_run == 'true'
         run: npm install --global @opencode/cli@2.5.1
 
       - name: Fetch PR metadata and diff
         id: pr_diff
+        if: steps.trigger.outputs.should_run == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.trigger.outputs.pr_number }}
         run: |
           set -euo pipefail
           gh pr view "$PR_NUMBER" \
@@ -205,7 +236,7 @@ jobs:
         if: steps.pr_diff.outputs.has_diff == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.trigger.outputs.pr_number }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
