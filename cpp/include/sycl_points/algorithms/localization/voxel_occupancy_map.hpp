@@ -95,6 +95,7 @@ inline size_t next_power_of_two(size_t value) {
 class VoxelOccupancyMap {
 public:
     using Ptr = std::shared_ptr<VoxelOccupancyMap>;
+    using ConstPtr = std::shared_ptr<const VoxelOccupancyMap>;
 
     /// @brief Construct an empty map with one voxel size for each level.
     /// @param queue SYCL queue.

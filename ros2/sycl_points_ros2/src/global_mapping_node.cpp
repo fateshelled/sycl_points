@@ -46,6 +46,8 @@ struct Parameters {
     std::string map_frame_id = "map";
     std::string device_vendor = "intel";
     std::string device_type = "gpu";
+    std::string loop_device_vendor;
+    std::string loop_device_type;
 
     bool publish_map = true;
     bool save_global_map = true;
@@ -76,6 +78,10 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
     const std::string backend_device_type = node->declare_parameter<std::string>("backend/sycl/device_type", "");
     params.device_vendor = backend_device_vendor.empty() ? fallback_device_vendor : backend_device_vendor;
     params.device_type = backend_device_type.empty() ? fallback_device_type : backend_device_type;
+    const std::string loop_device_vendor = node->declare_parameter<std::string>("backend/loop/sycl/device_vendor", "");
+    const std::string loop_device_type = node->declare_parameter<std::string>("backend/loop/sycl/device_type", "");
+    params.loop_device_vendor = loop_device_vendor.empty() ? params.device_vendor : loop_device_vendor;
+    params.loop_device_type = loop_device_type.empty() ? params.device_type : loop_device_type;
 
     params.publish_map = node->declare_parameter<bool>("backend/publish_map", params.publish_map);
     params.save_global_map = node->declare_parameter<bool>("backend/save_global_map", params.save_global_map);
@@ -111,6 +117,90 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
         "backend/registration/max_translation_change", params.mapping.registration_max_translation_change));
     params.mapping.registration_max_rotation_change_deg = static_cast<float>(node->declare_parameter<double>(
         "backend/registration/max_rotation_change_deg", params.mapping.registration_max_rotation_change_deg));
+    params.mapping.loop_closure.enable =
+        node->declare_parameter<bool>("backend/loop/enable", params.mapping.loop_closure.enable);
+    const int64_t loop_min_submap_gap = node->declare_parameter<int64_t>(
+        "backend/loop/min_submap_gap", static_cast<int64_t>(params.mapping.loop_closure.min_submap_gap));
+    params.mapping.loop_closure.min_travel_distance = static_cast<float>(node->declare_parameter<double>(
+        "backend/loop/min_travel_distance", params.mapping.loop_closure.min_travel_distance));
+    params.mapping.loop_closure.search_radius = static_cast<float>(
+        node->declare_parameter<double>("backend/loop/search_radius", params.mapping.loop_closure.search_radius));
+    const int64_t loop_max_candidates = node->declare_parameter<int64_t>(
+        "backend/loop/max_candidates_per_submap",
+        static_cast<int64_t>(params.mapping.loop_closure.max_candidates_per_submap));
+    const int64_t loop_max_loops = node->declare_parameter<int64_t>(
+        "backend/loop/max_loops_per_submap", static_cast<int64_t>(params.mapping.loop_closure.max_loops_per_submap));
+    const int64_t loop_max_pending_queries = node->declare_parameter<int64_t>(
+        "backend/loop/max_pending_queries", static_cast<int64_t>(params.mapping.loop_closure.max_pending_queries));
+    params.mapping.loop_closure.bnb_voxel_size = static_cast<float>(node->declare_parameter<double>(
+        "backend/loop/branch_and_bound/voxel_size", params.mapping.loop_closure.bnb_voxel_size));
+    params.mapping.loop_closure.bnb.min_resolution = static_cast<float>(node->declare_parameter<double>(
+        "backend/loop/branch_and_bound/min_resolution", params.mapping.loop_closure.bnb.min_resolution));
+    const int64_t bnb_max_level = node->declare_parameter<int64_t>(
+        "backend/loop/branch_and_bound/max_level", static_cast<int64_t>(params.mapping.loop_closure.bnb.max_level));
+    const int64_t bnb_branch_factor = node->declare_parameter<int64_t>(
+        "backend/loop/branch_and_bound/branch_factor",
+        static_cast<int64_t>(params.mapping.loop_closure.bnb.branch_factor));
+    params.mapping.loop_closure.bnb.score_threshold_ratio = static_cast<float>(node->declare_parameter<double>(
+        "backend/loop/branch_and_bound/score_threshold_ratio",
+        params.mapping.loop_closure.bnb.score_threshold_ratio));
+    const int64_t bnb_score_batch_size = node->declare_parameter<int64_t>(
+        "backend/loop/branch_and_bound/score_batch_size",
+        static_cast<int64_t>(params.mapping.loop_closure.bnb.score_batch_size));
+    params.mapping.loop_closure.bnb_search_translation.x() = static_cast<float>(node->declare_parameter<double>(
+        "backend/loop/branch_and_bound/search_translation/x",
+        params.mapping.loop_closure.bnb_search_translation.x()));
+    params.mapping.loop_closure.bnb_search_translation.y() = static_cast<float>(node->declare_parameter<double>(
+        "backend/loop/branch_and_bound/search_translation/y",
+        params.mapping.loop_closure.bnb_search_translation.y()));
+    params.mapping.loop_closure.bnb_search_translation.z() = static_cast<float>(node->declare_parameter<double>(
+        "backend/loop/branch_and_bound/search_translation/z",
+        params.mapping.loop_closure.bnb_search_translation.z()));
+    params.mapping.loop_closure.bnb_search_rpy.x() = static_cast<float>(node->declare_parameter<double>(
+        "backend/loop/branch_and_bound/search_rpy/roll", params.mapping.loop_closure.bnb_search_rpy.x()));
+    params.mapping.loop_closure.bnb_search_rpy.y() = static_cast<float>(node->declare_parameter<double>(
+        "backend/loop/branch_and_bound/search_rpy/pitch", params.mapping.loop_closure.bnb_search_rpy.y()));
+    params.mapping.loop_closure.bnb_search_rpy.z() = static_cast<float>(node->declare_parameter<double>(
+        "backend/loop/branch_and_bound/search_rpy/yaw", params.mapping.loop_closure.bnb_search_rpy.z()));
+    params.mapping.loop_closure.bnb.enable_timeout = node->declare_parameter<bool>(
+        "backend/loop/branch_and_bound/enable_timeout", params.mapping.loop_closure.bnb.enable_timeout);
+    const int64_t bnb_timeout_ms = node->declare_parameter<int64_t>(
+        "backend/loop/branch_and_bound/timeout_ms",
+        static_cast<int64_t>(params.mapping.loop_closure.bnb.timeout.count()));
+
+    if (loop_min_submap_gap < 2) {
+        throw std::invalid_argument("backend/loop/min_submap_gap must be at least 2");
+    }
+    if (loop_max_candidates <= 0) {
+        throw std::invalid_argument("backend/loop/max_candidates_per_submap must be positive");
+    }
+    if (loop_max_loops <= 0) {
+        throw std::invalid_argument("backend/loop/max_loops_per_submap must be positive");
+    }
+    if (loop_max_pending_queries < 0) {
+        throw std::invalid_argument("backend/loop/max_pending_queries must not be negative");
+    }
+    if (bnb_max_level < 0) {
+        throw std::invalid_argument("backend/loop/branch_and_bound/max_level must not be negative");
+    }
+    if (bnb_branch_factor < 2) {
+        throw std::invalid_argument("backend/loop/branch_and_bound/branch_factor must be at least 2");
+    }
+    if (bnb_score_batch_size <= 0) {
+        throw std::invalid_argument("backend/loop/branch_and_bound/score_batch_size must be positive");
+    }
+    if (bnb_timeout_ms < 0) {
+        throw std::invalid_argument("backend/loop/branch_and_bound/timeout_ms must not be negative");
+    }
+    params.mapping.loop_closure.min_submap_gap = static_cast<size_t>(loop_min_submap_gap);
+    params.mapping.loop_closure.max_candidates_per_submap = static_cast<size_t>(loop_max_candidates);
+    params.mapping.loop_closure.max_loops_per_submap = static_cast<size_t>(loop_max_loops);
+    params.mapping.loop_closure.max_pending_queries = static_cast<size_t>(loop_max_pending_queries);
+    params.mapping.loop_closure.bnb.max_level = static_cast<int>(bnb_max_level);
+    params.mapping.loop_closure.bnb.branch_factor = static_cast<int>(bnb_branch_factor);
+    params.mapping.loop_closure.bnb.score_batch_size = static_cast<size_t>(bnb_score_batch_size);
+    params.mapping.loop_closure.bnb.timeout = std::chrono::milliseconds(bnb_timeout_ms);
+
     params.mapping.loop_inlier_ratio_threshold = static_cast<float>(node->declare_parameter<double>(
         "backend/loop/inlier_ratio_threshold", params.mapping.loop_inlier_ratio_threshold));
     params.mapping.loop_max_translation_change = static_cast<float>(node->declare_parameter<double>(
@@ -222,6 +312,16 @@ public:
             sycl_utils::device_selector::select_device(this->parameters_.device_vendor, this->parameters_.device_type);
         this->queue_ = std::make_unique<sycl_utils::DeviceQueue>(device);
         this->queue_->print_device_info();
+        if (this->parameters_.mapping.loop_closure.enable) {
+            if (this->parameters_.loop_device_vendor == this->parameters_.device_vendor &&
+                this->parameters_.loop_device_type == this->parameters_.device_type) {
+                this->loop_queue_.emplace(device);
+            } else {
+                const auto loop_device = sycl_utils::device_selector::select_device(
+                    this->parameters_.loop_device_vendor, this->parameters_.loop_device_type);
+                this->loop_queue_.emplace(loop_device);
+            }
+        }
 
         this->msg_buffer_ = std::make_shared<shared_vector<uint8_t>>(*this->queue_->ptr);
         this->scan_cloud_ = std::make_shared<PointCloudShared>(*this->queue_);
@@ -231,7 +331,8 @@ public:
         this->base_output_directory_ = this->parameters_.mapping.output_directory;
         this->parameters_.mapping.async_submap_pcd = true;
         this->parameters_.mapping.output_directory = this->session_output_directory();
-        this->mapping_ = std::make_unique<pipeline::GlobalMapping>(*this->queue_, this->parameters_.mapping);
+        this->mapping_ =
+            std::make_unique<pipeline::GlobalMapping>(*this->queue_, this->parameters_.mapping, this->loop_queue_);
 
         this->map_pub_ = this->create_publisher<CloudMsg>(
             "sycl_map/global_map", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
@@ -271,6 +372,17 @@ public:
                     this->parameters_.mapping.scan_box_filter.min, this->parameters_.mapping.scan_box_filter.max,
                     device.get_info<sycl::info::device::name>().c_str(), this->parameters_.device_vendor.c_str(),
                     this->parameters_.device_type.c_str());
+        if (this->parameters_.mapping.loop_closure.enable && this->loop_queue_.has_value()) {
+            RCLCPP_INFO(this->get_logger(),
+                        "Loop closure thread enabled: radius=%.1fm min_gap=%zu min_dist=%.1fm "
+                        "bnb_res=%.2fm device=%s (%s/%s)",
+                        this->parameters_.mapping.loop_closure.search_radius,
+                        this->parameters_.mapping.loop_closure.min_submap_gap,
+                        this->parameters_.mapping.loop_closure.min_travel_distance,
+                        this->parameters_.mapping.loop_closure.bnb.min_resolution,
+                        this->loop_queue_->get_device().get_info<sycl::info::device::name>().c_str(),
+                        this->parameters_.loop_device_vendor.c_str(), this->parameters_.loop_device_type.c_str());
+        }
         if (!this->parameters_.mapping.output_directory.empty()) {
             RCLCPP_INFO(this->get_logger(), "Saving submaps to %s", this->parameters_.mapping.output_directory.c_str());
             if (this->parameters_.save_global_map) {
@@ -414,6 +526,23 @@ private:
                 this->record_processing_times(frame);
             }
         }
+
+        if (this->mapping_->has_pending_loop_closures()) {
+            std::lock_guard<std::mutex> lock(this->mapping_mutex_);
+            const auto applied = this->mapping_->apply_pending_loop_closures(true);
+            if (!applied.empty()) {
+                this->update_map_to_odom_cache();
+                this->log_optimization_warning();
+                for (const auto& det : applied) {
+                    RCLCPP_INFO(this->get_logger(),
+                                "Applied loop closure %zu -> %zu (bnb_score=%.3f inlier=%.3f dt=%.2fm dr=%.2fdeg "
+                                "graph_rev=%lu)",
+                                det.from, det.to, det.bnb_score_ratio, det.inlier_ratio, det.translation_change,
+                                det.rotation_change_deg,
+                                static_cast<unsigned long>(this->mapping_->graph_revision()));
+                }
+            }
+        }
     }
 
     void start_new_session() {
@@ -434,7 +563,7 @@ private:
         auto params = this->parameters_.mapping;
         params.output_directory = this->session_output_directory();
         this->parameters_.mapping.output_directory = params.output_directory;
-        this->mapping_ = std::make_unique<pipeline::GlobalMapping>(*this->queue_, params);
+        this->mapping_ = std::make_unique<pipeline::GlobalMapping>(*this->queue_, params, this->loop_queue_);
         RCLCPP_INFO(this->get_logger(), "Started mapping session %zu (output: %s)", this->session_index_,
                     params.output_directory.c_str());
     }
@@ -531,8 +660,22 @@ private:
             }
             const Eigen::Isometry3f T_odom_lidar = pose_from_msg(msg.lidar_pose.pose);
             const double scan_stamp = stamp_seconds(msg.lidar_pose.header.stamp);
+            const size_t edges_before = this->mapping_->edges().size();
             this->mapping_->add_scan_in_place(*this->scan_cloud_, T_odom_lidar, msg.sequence, scan_stamp);
             ++this->processed_;
+            if (this->mapping_->edges().size() > edges_before) {
+                const auto& edges = this->mapping_->edges();
+                for (size_t i = edges_before; i < edges.size(); ++i) {
+                    if (edges[i].is_loop()) {
+                        this->log_optimization_warning();
+                        RCLCPP_INFO(this->get_logger(),
+                                    "Applied loop closure %zu -> %zu (inlier=%.3f dt=%.2fm dr=%.2fdeg graph_rev=%lu)",
+                                    edges[i].from, edges[i].to, edges[i].inlier_ratio, edges[i].translation_change,
+                                    edges[i].rotation_change_deg,
+                                    static_cast<unsigned long>(this->mapping_->graph_revision()));
+                    }
+                }
+            }
 
             frame.processed = true;
             frame.pipeline_processing_times = this->mapping_->get_current_processing_time();
@@ -689,11 +832,13 @@ private:
     void log_diagnostics() const {
         const auto& stats = this->mapping_->submaps();
         const auto storage = this->mapping_->storage_snapshot();
+        const auto loop_stats = this->mapping_->loop_closure_stats();
         RCLCPP_INFO(
             this->get_logger(),
             "Global mapping stopped: received=%lu processed=%lu submaps=%zu edges=%zu graph_revision=%lu "
             "gaps=%lu dropped[queue=%lu frame=%lu stamp=%lu deskew=%lu pose=%lu empty=%lu] resets=%lu "
-            "storage[active=%zu/%zu old=%zu/%zu rehash_failures=%lu insertion_failures=%lu]",
+            "storage[active=%zu/%zu old=%zu/%zu rehash_failures=%lu insertion_failures=%lu] "
+            "loop[applied=%lu queries=%lu candidates=%lu bnb=%lu dropped=%lu]",
             static_cast<unsigned long>(this->received_), static_cast<unsigned long>(this->processed_), stats.size(),
             this->mapping_->edges().size(), static_cast<unsigned long>(this->mapping_->graph_revision()),
             static_cast<unsigned long>(this->sequence_gaps_), static_cast<unsigned long>(this->dropped_queue_),
@@ -702,7 +847,11 @@ private:
             static_cast<unsigned long>(this->dropped_empty_cloud_), static_cast<unsigned long>(this->session_resets_),
             storage.active_voxels, storage.active_capacity, storage.old_voxels, storage.old_capacity,
             static_cast<unsigned long>(storage.rehash_failures),
-            static_cast<unsigned long>(storage.insertion_failures));
+            static_cast<unsigned long>(storage.insertion_failures), static_cast<unsigned long>(loop_stats.loops_applied),
+            static_cast<unsigned long>(loop_stats.queries_processed),
+            static_cast<unsigned long>(loop_stats.candidates_tested),
+            static_cast<unsigned long>(loop_stats.bnb_accepted),
+            static_cast<unsigned long>(loop_stats.queries_dropped));
     }
 
     void record_processing_times(const ProcessedScan& frame) {
@@ -789,6 +938,7 @@ private:
     std::string base_output_directory_;
     size_t session_index_ = 0U;
     std::unique_ptr<sycl_utils::DeviceQueue> queue_;
+    std::optional<sycl_utils::DeviceQueue> loop_queue_;
     std::shared_ptr<shared_vector<uint8_t>> msg_buffer_;
     PointCloudShared::Ptr scan_cloud_;
     std::unique_ptr<PointCloudShared> map_cloud_;

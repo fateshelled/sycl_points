@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -47,8 +48,9 @@ public:
             high = high.cwiseMax(point.head<3>());
         }
         this->score_map_.reset();
-        this->score_map_ = std::make_shared<VoxelOccupancyMap>(this->queue_, this->resolutions_);
-        this->score_map_->set_target(map);
+        auto occ_map = std::make_shared<VoxelOccupancyMap>(this->queue_, this->resolutions_);
+        occ_map->set_target(map);
+        this->score_map_ = std::move(occ_map);
         this->target_size_ = map.size();
         if (this->params_.auto_translation_range) {
             this->min_translation_ = low;
@@ -59,9 +61,40 @@ public:
         }
     }
 
+    /// @brief Set a prebuilt target occupancy map and explicit translation search bounds.
+    void set_target(VoxelOccupancyMap::ConstPtr map, const Eigen::Vector3f& min_translation,
+                    const Eigen::Vector3f& max_translation) {
+        if (!map || map->target_size() == 0) {
+            throw std::invalid_argument("[BranchAndBoundLocalizer] empty prebuilt map");
+        }
+        if (map->level_count() != this->resolutions_.size()) {
+            throw std::invalid_argument("[BranchAndBoundLocalizer] prebuilt map level count mismatch");
+        }
+        for (size_t level = 0; level < this->resolutions_.size(); ++level) {
+            const float expected = this->resolutions_[level];
+            const float tol = 1e-5f * std::max(1.0f, expected);
+            if (std::abs(map->voxel_size(level) - expected) > tol) {
+                throw std::invalid_argument("[BranchAndBoundLocalizer] prebuilt map resolution mismatch");
+            }
+        }
+        this->validate_translation_range(min_translation, max_translation);
+        this->score_map_ = std::move(map);
+        this->target_size_ = this->score_map_->target_size();
+        this->min_translation_ = min_translation;
+        this->max_translation_ = max_translation;
+    }
+
+    /// @brief Update only the translation search bounds for the current target map.
+    void set_translation_range(const Eigen::Vector3f& min_translation, const Eigen::Vector3f& max_translation) {
+        this->validate_translation_range(min_translation, max_translation);
+        this->min_translation_ = min_translation;
+        this->max_translation_ = max_translation;
+    }
+
     /// @brief Find the pose of a scan in the target map.
     /// @param scan Scan points expressed in the scan frame.
     /// @param scan_to_reference Transform from the scan frame to the reference frame.
+    /// @param cancel Optional cancellation flag checked during search.
     /// @return Pose of the reference frame in the map frame (`T_map_reference`).
     /// @note The reference frame is the frame whose pose is estimated. An identity transform estimates the pose of
     ///       the scan frame in the map frame.
@@ -69,7 +102,8 @@ public:
     /// invalid.
     /// @throws std::runtime_error if no target was set.
     BranchAndBoundResult localize(const PointCloudShared& scan,
-                                  const Eigen::Isometry3f& scan_to_reference = Eigen::Isometry3f::Identity()) {
+                                  const Eigen::Isometry3f& scan_to_reference = Eigen::Isometry3f::Identity(),
+                                  const std::atomic<bool>* cancel = nullptr) {
         using Clock = std::chrono::steady_clock;
         const auto entry = Clock::now();
         this->validate_cloud(scan);
@@ -93,6 +127,10 @@ public:
         const auto deadline_reached = [&]() {
             return this->params_.enable_timeout && Clock::now() - start >= this->params_.timeout;
         };
+        const auto cancel_requested = [&]() {
+            return cancel != nullptr && cancel->load(std::memory_order_relaxed);
+        };
+        bool cancelled = cancel_requested();
         const TransformMatrix reference_from_scan = scan_to_reference.matrix();
         float max_norm = 0.0f;
         for (const auto& point : *scan.points) {
@@ -132,6 +170,11 @@ public:
             if (stock.empty()) {
                 return;
             }
+            if (cancel_requested()) {
+                cancelled = true;
+                stock.clear();
+                return;
+            }
             // The deadline also stops the initial enumeration and each score batch.
             if (deadline_reached()) {
                 result.timed_out = true;
@@ -154,6 +197,10 @@ public:
                 profile.flush_partition_ms += elapsed_ms(partition_begin, Clock::now());
                 auto& level_profile = profile.levels[static_cast<size_t>(level)];
                 for (size_t begin = 0; begin < indices.size(); begin += this->params_.score_batch_size) {
+                    if (cancel_requested()) {
+                        cancelled = true;
+                        break;
+                    }
                     if (deadline_reached()) {
                         result.timed_out = true;
                         break;
@@ -196,7 +243,7 @@ public:
                     profile.score_batches += 1;
                     result.evaluated_candidates += count;
                 }
-                if (result.timed_out) {
+                if (result.timed_out || cancelled) {
                     break;
                 }
             }
@@ -207,12 +254,18 @@ public:
         // Score the initial grid in batches. Do not store all candidates at the same time.
         const auto initial_begin = Clock::now();
         const double flush_before_initial = profile.flush_total_ms;
-        for (int64_t x = low[0]; x <= high[0] && !result.timed_out; ++x) {
-            for (int64_t y = low[1]; y <= high[1] && !result.timed_out; ++y) {
-                for (int64_t z = low[2]; z <= high[2] && !result.timed_out; ++z) {
-                    for (int roll = 0; roll < angular.back().num_division.x() && !result.timed_out; ++roll) {
-                        for (int pitch = 0; pitch < angular.back().num_division.y() && !result.timed_out; ++pitch) {
-                            for (int yaw = 0; yaw < angular.back().num_division.z() && !result.timed_out; ++yaw) {
+        for (int64_t x = low[0]; x <= high[0] && !result.timed_out && !cancelled; ++x) {
+            for (int64_t y = low[1]; y <= high[1] && !result.timed_out && !cancelled; ++y) {
+                for (int64_t z = low[2]; z <= high[2] && !result.timed_out && !cancelled; ++z) {
+                    for (int roll = 0; roll < angular.back().num_division.x() && !result.timed_out && !cancelled; ++roll) {
+                        for (int pitch = 0; pitch < angular.back().num_division.y() && !result.timed_out && !cancelled;
+                             ++pitch) {
+                            for (int yaw = 0; yaw < angular.back().num_division.z() && !result.timed_out && !cancelled;
+                                 ++yaw) {
+                                if (cancel_requested()) {
+                                    cancelled = true;
+                                    break;
+                                }
                                 stock.push_back({0, this->params_.max_level, static_cast<int>(x), static_cast<int>(y),
                                                  static_cast<int>(z), roll, pitch, yaw});
                                 if (stock.size() >= this->params_.score_batch_size) {
@@ -224,19 +277,27 @@ public:
                 }
             }
         }
-        flush();
+        if (!cancelled) {
+            flush();
+        } else {
+            stock.clear();
+        }
         const auto initial_end = Clock::now();
         profile.initial_flush_ms = profile.flush_total_ms - flush_before_initial;
         profile.initial_enumerate_ms = elapsed_ms(initial_begin, initial_end) - profile.initial_flush_ms;
 
         // The deadline includes initial scores, even if no candidate remains in the queue.
-        if (deadline_reached()) {
+        if (!cancelled && deadline_reached()) {
             result.timed_out = true;
         }
 
         const auto search_begin = Clock::now();
         const double flush_before_search = profile.flush_total_ms;
-        while (!result.timed_out && (!queue.empty() || !stock.empty())) {
+        while (!cancelled && !result.timed_out && (!queue.empty() || !stock.empty())) {
+            if (cancel_requested()) {
+                cancelled = true;
+                break;
+            }
             if (deadline_reached()) {
                 result.timed_out = true;
                 break;
@@ -290,7 +351,7 @@ public:
             result.inlier = best_score;
             result.score_ratio = static_cast<float>(best_score) / static_cast<float>(scan.size());
         }
-        result.converged = have_leaf && best_score > threshold && !result.timed_out;
+        result.converged = have_leaf && best_score > threshold && !result.timed_out && !cancelled;
         if (result.converged) {
             result.T.matrix() =
                 best.create_matrix(this->params_.min_resolution, angular[0].rpy_res, angular[0].min_rpy);
@@ -302,10 +363,19 @@ public:
 
     /// @brief Get the current parameters.
     const BranchAndBoundParams& params() const { return this->params_; }
+    /// @brief Get the voxel resolution per level.
+    const std::vector<float>& resolutions() const { return this->resolutions_; }
     /// @brief Get the number of points in the current target.
     size_t target_size() const { return this->target_size_; }
 
 private:
+    static void validate_translation_range(const Eigen::Vector3f& min_translation,
+                                           const Eigen::Vector3f& max_translation) {
+        if (!min_translation.allFinite() || !max_translation.allFinite() ||
+            !(min_translation.array() <= max_translation.array()).all()) {
+            throw std::invalid_argument("[BranchAndBoundLocalizer] invalid translation range");
+        }
+    }
     /// @brief Test if the cell of a leaf overlaps the requested translation range.
     /// @note The leaf cell is one minimum-resolution voxel wide.
     ///       As a result, the pose can be below the minimum translation by this width.
@@ -331,7 +401,7 @@ private:
     sycl_utils::DeviceQueue queue_;
     BranchAndBoundParams params_;
     std::vector<float> resolutions_;
-    VoxelOccupancyMap::Ptr score_map_;
+    VoxelOccupancyMap::ConstPtr score_map_;
     shared_vector<TransformMatrix> score_matrices_;
     shared_vector<uint32_t> score_counts_;
     size_t target_size_ = 0;

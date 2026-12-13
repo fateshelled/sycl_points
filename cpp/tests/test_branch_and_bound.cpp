@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -382,5 +383,68 @@ TEST_F(LocalizationTest, ValidatesInputs) {
     invalid(p);
     p.score_threshold_ratio = 1.1f;
     invalid(p);
+}
+
+TEST_F(LocalizationTest, SetTargetWithPrebuiltVoxelOccupancyMapAndRange) {
+    auto p = small_params();
+    p.max_level = 2;
+    p.max_rpy.z() = 2.0f * std::numbers::pi_v<float>;
+    p.score_threshold_ratio = 0.5f;
+
+    const auto source_points = make_scene(180);
+    const auto truth = (Eigen::Translation3f(3.0f, -3.0f, 0.0f) *
+                        Eigen::AngleAxisf(0.5f, Eigen::Vector3f::UnitZ()))
+                           .matrix();
+    std::vector<PointType> target_points;
+    target_points.reserve(source_points.size());
+    for (const auto& point : source_points) {
+        target_points.push_back(truth * point);
+    }
+    auto source = make_cloud(this->queue, source_points);
+    auto target = make_cloud(this->queue, target_points);
+
+    BranchAndBoundLocalizer localizer(this->queue, p);
+    auto occ_map = std::make_shared<VoxelOccupancyMap>(this->queue, localizer.resolutions());
+    occ_map->set_target(target);
+
+    localizer.set_target(occ_map, Eigen::Vector3f(2.0f, -4.0f, -0.5f), Eigen::Vector3f(4.0f, -2.0f, 0.5f));
+    const auto result = localizer.localize(source);
+    ASSERT_TRUE(result.converged);
+    EXPECT_LE((result.T.translation() - truth.block<3, 1>(0, 3)).norm(), 1.5f * p.min_resolution);
+
+    // Narrow the range away from the true pose so no candidate reaches the score threshold.
+    localizer.set_translation_range(Eigen::Vector3f(-50.0f, -50.0f, -10.0f),
+                                    Eigen::Vector3f(-48.0f, -48.0f, -8.0f));
+    const auto missed = localizer.localize(source);
+    EXPECT_FALSE(missed.converged);
+
+    EXPECT_THROW(localizer.set_target(VoxelOccupancyMap::ConstPtr{}, Eigen::Vector3f::Zero(), Eigen::Vector3f::Zero()),
+                 std::invalid_argument);
+    EXPECT_THROW(localizer.set_target(occ_map, Eigen::Vector3f(1.0f, 0.0f, 0.0f), Eigen::Vector3f::Zero()),
+                 std::invalid_argument);
+    auto wrong_res_map = std::make_shared<VoxelOccupancyMap>(this->queue, std::vector<float>{0.5f, 1.0f, 2.0f});
+    wrong_res_map->set_target(target);
+    EXPECT_THROW(localizer.set_target(wrong_res_map, Eigen::Vector3f::Zero(), Eigen::Vector3f::Zero()),
+                 std::invalid_argument);
+}
+
+TEST_F(LocalizationTest, StopsEarlyWhenCancelled) {
+    auto p = small_params();
+    p.max_level = 3;
+    p.max_rpy.setZero();
+    p.min_translation = Eigen::Vector3f::Constant(-30.0f);
+    p.max_translation = Eigen::Vector3f::Constant(30.0f);
+    p.score_batch_size = 8;
+
+    auto scan = make_cloud(this->queue, {PointType(0, 0, 0, 1)});
+    auto target = make_cloud(this->queue, {PointType(0, 0, 0, 1)});
+    BranchAndBoundLocalizer localizer(this->queue, p);
+    localizer.set_target(target);
+
+    std::atomic<bool> cancel{true};
+    const auto result = localizer.localize(scan, Eigen::Isometry3f::Identity(), &cancel);
+    EXPECT_FALSE(result.converged);
+    EXPECT_FALSE(result.timed_out);
+    EXPECT_EQ(result.evaluated_candidates, 0U);
 }
 }  // namespace

@@ -44,6 +44,31 @@ global_mapping:
     backend/registration/max_translation_change: 0.5  # [m] max translation correction from frontend odom relative pose
     backend/registration/max_rotation_change_deg: 2.0 # [deg] max rotation correction from frontend odom relative pose
 
+    # Loop-closure detection (runs in a background thread using Branch-and-Bound + GICP).
+    backend/loop/enable: true
+    backend/loop/sycl/device_type: ""          # gpu, cpu (empty: inherit backend/sycl/device_type)
+    backend/loop/sycl/device_vendor: ""        # default, intel, nvidia, amd, omp (empty: inherit backend)
+    backend/loop/min_submap_gap: 5             # min submap index gap between loop endpoints (>= 2)
+    backend/loop/min_travel_distance: 20.0     # [m] min cumulative travel distance before closing a loop
+    backend/loop/search_radius: 20.0           # [m] search radius in map frame around query submap
+    backend/loop/max_candidates_per_submap: 3  # max past submaps evaluated per finalized submap
+    backend/loop/max_loops_per_submap: 1       # max accepted loop edges per finalized submap
+    backend/loop/max_pending_queries: 4        # max queued query submaps (0 = unlimited)
+    backend/loop/branch_and_bound/voxel_size: 0.5             # [m] downsampling voxel size for BnB (<= 0 skips)
+    backend/loop/branch_and_bound/min_resolution: 0.5         # [m] finest BnB grid resolution
+    backend/loop/branch_and_bound/max_level: 4                # BnB pyramid depth (top res = min_res * factor^max_level)
+    backend/loop/branch_and_bound/branch_factor: 2            # BnB spatial branching factor per axis
+    backend/loop/branch_and_bound/score_threshold_ratio: 0.4  # min BnB occupied-hit ratio [0, 1]
+    backend/loop/branch_and_bound/score_batch_size: 10000     # candidate transforms scored per SYCL kernel launch
+    backend/loop/branch_and_bound/search_translation/x: 10.0  # [m] +/- x half-width around initial guess
+    backend/loop/branch_and_bound/search_translation/y: 10.0  # [m] +/- y half-width around initial guess
+    backend/loop/branch_and_bound/search_translation/z: 4.0   # [m] +/- z half-width around initial guess
+    backend/loop/branch_and_bound/search_rpy/roll: 0.17453293   # [rad] +/- roll half-width (~10 deg)
+    backend/loop/branch_and_bound/search_rpy/pitch: 0.17453293  # [rad] +/- pitch half-width (~10 deg)
+    backend/loop/branch_and_bound/search_rpy/yaw: 0.78539816    # [rad] +/- yaw half-width (~45 deg)
+    backend/loop/branch_and_bound/enable_timeout: true        # enforce per-candidate BnB timeout
+    backend/loop/branch_and_bound/timeout_ms: 2000            # [ms] per-candidate BnB timeout
+
     # Pairwise GICP verification gates for non-adjacent (loop-closure) submap pairs.
     # Looser than adjacent registration to tolerate accumulated drift; rejected loop edges are discarded.
     backend/loop/inlier_ratio_threshold: 0.5   # min GICP inlier ratio [0, 1] to accept a loop edge

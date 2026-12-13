@@ -25,6 +25,7 @@
 #include "sycl_points/algorithms/registration/registration.hpp"
 #include "sycl_points/io/point_cloud_writer.hpp"
 #include "sycl_points/io/submap_writer.hpp"
+#include "sycl_points/pipeline/loop_closure.hpp"
 #include "sycl_points/points/point_cloud.hpp"
 #include "sycl_points/utils/eigen_utils.hpp"
 #include "sycl_points/utils/time_utils.hpp"
@@ -71,6 +72,8 @@ struct GlobalMappingParams {
     float gicp_information_scale = 1.0f;
     /// @brief Sparse pose-graph optimizer parameters.
     algorithms::graph::PoseGraphSolverParams graph_solver;
+    /// @brief Asynchronous Branch-and-Bound loop closure parameters.
+    LoopClosureParams loop_closure;
     /// @brief L-infinity box filter applied to incoming scans in the LiDAR frame.
     struct BoxFilter {
         bool enable = true;
@@ -131,7 +134,8 @@ struct MappingEdge {
 /// @note The class is intended to be driven from a single processing thread.
 class GlobalMapping {
 public:
-    GlobalMapping(const sycl_utils::DeviceQueue& queue, const GlobalMappingParams& params = GlobalMappingParams())
+    GlobalMapping(const sycl_utils::DeviceQueue& queue, const GlobalMappingParams& params = GlobalMappingParams(),
+                  std::optional<sycl_utils::DeviceQueue> loop_queue = std::nullopt)
         : queue_(queue),
           params_(params),
           scan_cloud_(queue),
@@ -146,6 +150,18 @@ public:
         this->create_map(this->map_a_);
         this->create_map(this->map_b_);
         this->standby_map_ = this->map_b_.get();
+        if (this->params_.loop_closure.enable) {
+            const sycl_utils::DeviceQueue worker_queue =
+                loop_queue.has_value() ? *loop_queue : sycl_utils::DeviceQueue(this->queue_.get_device());
+            this->loop_worker_ = std::make_unique<LoopClosureWorker>(
+                worker_queue, this->params_.loop_closure, this->loop_verification_params());
+        }
+    }
+
+    ~GlobalMapping() {
+        if (this->loop_worker_) {
+            this->loop_worker_->finish(true);
+        }
     }
 
     /// @brief Insert one accepted scan.
@@ -215,11 +231,16 @@ public:
                                           dt_update);
             this->add_delta_time(ProcessName::update_submap, dt_update);
         }
+
+        if (this->has_pending_loop_closures()) {
+            this->apply_pending_loop_closures(true);
+        }
     }
 
     /// @brief Finalize the submaps that are still in progress and optimize the pose graph.
+    /// @param wait_for_loop_closure When true, drain queued loop-closure jobs before the final optimization.
     /// @note After this call the object must not be reused.
-    void flush() {
+    void flush(const bool wait_for_loop_closure = true) {
         this->current_processing_time_.clear();
 
         double dt_finalize = 0.0;
@@ -231,6 +252,11 @@ public:
             time_utils::measure_execution([&]() { this->finalize_active_submap(); }, dt_finalize);
         }
         this->add_delta_time(ProcessName::finalize_submap, dt_finalize);
+
+        if (this->loop_worker_) {
+            this->loop_worker_->finish(!wait_for_loop_closure);
+            this->apply_pending_loop_closures(false);
+        }
 
         this->submap_writer_.finish();
         this->optimize_pose_graph();
@@ -395,6 +421,78 @@ public:
         return edge;
     }
 
+    /// @brief Lock-free check indicating whether the background loop detector has pending detections.
+    bool has_pending_loop_closures() const {
+        return this->loop_worker_ && this->loop_worker_->has_pending_results();
+    }
+
+    /// @brief Drain verified loop-closure detections from the background worker, add them as
+    ///        `LoopGICP` edges, and optionally optimize the pose graph.
+    std::vector<LoopClosureDetection> apply_pending_loop_closures(const bool optimize_now = true) {
+        if (!this->loop_worker_) {
+            return {};
+        }
+        auto detections = this->loop_worker_->drain_results();
+        if (detections.empty()) {
+            return {};
+        }
+
+        std::vector<LoopClosureDetection> applied;
+        applied.reserve(detections.size());
+        for (const auto& det : detections) {
+            if (det.from >= this->submaps_.size() || det.to >= this->submaps_.size() || det.from == det.to ||
+                !this->submaps_[det.from].finalized || !this->submaps_[det.to].finalized ||
+                !this->submaps_[det.from].has_T_map || !this->submaps_[det.to].has_T_map ||
+                !det.Z.matrix().allFinite()) {
+                continue;
+            }
+            const bool duplicate = std::any_of(this->edges_.begin(), this->edges_.end(), [&](const MappingEdge& e) {
+                return e.is_loop() &&
+                       ((e.from == det.from && e.to == det.to) || (e.from == det.to && e.to == det.from));
+            });
+            if (duplicate) {
+                continue;
+            }
+            const auto sanitized_info =
+                algorithms::graph::PoseGraphSolver::sanitize_information_matrix(det.information, true);
+            if (!sanitized_info.has_value()) {
+                continue;
+            }
+
+            MappingEdge edge;
+            edge.from = det.from;
+            edge.to = det.to;
+            edge.kind = MappingEdge::Kind::LoopGICP;
+            edge.verified = true;
+            edge.Z = det.Z;
+            edge.information = *sanitized_info;
+            edge.has_gicp_information = true;
+            edge.inlier_ratio = det.inlier_ratio;
+            edge.translation_change = det.translation_change;
+            edge.rotation_change_deg = det.rotation_change_deg;
+            edge.error = det.error;
+            this->edges_.push_back(edge);
+            this->metadata_dirty_ = true;
+            ++this->applied_loops_;
+            applied.push_back(det);
+        }
+
+        if (!applied.empty() && optimize_now) {
+            this->optimize_pose_graph();
+        }
+        return applied;
+    }
+
+    /// @brief Read loop-closure statistics combined with the number of applied edges.
+    LoopClosureStats loop_closure_stats() const {
+        LoopClosureStats stats;
+        if (this->loop_worker_) {
+            stats = this->loop_worker_->stats();
+        }
+        stats.loops_applied = this->applied_loops_;
+        return stats;
+    }
+
     /// @brief Solve the submap pose graph synchronously in the current processing thread.
     /// @note Runtime scales with the total number of submaps and edges; call at loop closure or
     ///       flush() rather than per scan.
@@ -480,6 +578,16 @@ public:
                     if (any_pose_changed) {
                         ++this->graph_revision_;
                         this->metadata_dirty_ = true;
+                        if (this->loop_worker_) {
+                            std::vector<std::pair<size_t, Eigen::Isometry3f>> updated_poses;
+                            updated_poses.reserve(this->submaps_.size());
+                            for (const auto& record : this->submaps_) {
+                                if (record.finalized && record.has_T_map) {
+                                    updated_poses.emplace_back(record.id, record.T_map_S);
+                                }
+                            }
+                            this->loop_worker_->update_poses(std::move(updated_poses));
+                        }
                     }
                 }
             },
@@ -580,6 +688,16 @@ private:
             }
         }
         algorithms::graph::PoseGraphSolver validate_solver(this->params_.graph_solver);
+        validate_loop_closure_params(this->params_.loop_closure, this->loop_verification_params());
+    }
+
+    LoopVerificationParams loop_verification_params() const {
+        LoopVerificationParams v;
+        v.inlier_ratio_threshold = this->params_.loop_inlier_ratio_threshold;
+        v.max_translation_change = this->params_.loop_max_translation_change;
+        v.max_rotation_change_deg = this->params_.loop_max_rotation_change_deg;
+        v.gicp_information_scale = this->params_.gicp_information_scale;
+        return v;
     }
 
     void create_map(std::unique_ptr<algorithms::mapping::OccupancyGridMap>& map) {
@@ -807,6 +925,29 @@ private:
         }
 
         this->save_submap(record, *cloud);
+        this->enqueue_submap_for_loop_closure(record);
+    }
+
+    void enqueue_submap_for_loop_closure(SubmapRecord& record) {
+        if (!this->loop_worker_ || !record.finalized || !record.has_T_map) {
+            return;
+        }
+        const auto reg_cloud = this->get_or_build_registration_cloud(record);
+        if (!reg_cloud || reg_cloud->size() < 4U || !reg_cloud->has_cov()) {
+            return;
+        }
+        LoopSubmapSnapshot snapshot;
+        snapshot.id = record.id;
+        snapshot.T_odom_S = record.T_odom_S;
+        snapshot.T_map_S = record.T_map_S;
+        const size_t n = reg_cloud->size();
+        this->queue_.set_accessed_by_host(reg_cloud->points_ptr(), n);
+        snapshot.registration_cloud.points->assign(reg_cloud->points->begin(), reg_cloud->points->end());
+        this->queue_.clear_accessed_by_host(reg_cloud->points_ptr(), n);
+        this->queue_.set_accessed_by_host(reg_cloud->covs_ptr(), n);
+        snapshot.registration_cloud.covs->assign(reg_cloud->covs->begin(), reg_cloud->covs->end());
+        this->queue_.clear_accessed_by_host(reg_cloud->covs_ptr(), n);
+        this->loop_worker_->enqueue_submap(std::move(snapshot));
     }
 
     Eigen::Matrix<double, 6, 6> fallback_information() const {
@@ -1251,6 +1392,8 @@ private:
     std::map<std::string, double> current_processing_time_;
     std::map<std::string, std::vector<double>> total_processing_times_;
     SubmapWriter submap_writer_;
+    std::unique_ptr<LoopClosureWorker> loop_worker_;
+    uint64_t applied_loops_ = 0U;
 
     void clear_current_processing_time() {
         this->current_processing_time_.clear();
