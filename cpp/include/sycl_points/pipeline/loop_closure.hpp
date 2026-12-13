@@ -140,11 +140,17 @@ inline void validate_loop_closure_params(const LoopClosureParams& params, const 
     }
 }
 
-/// @brief Host-side submap snapshot transferred from the mapping thread to the loop detector.
+/// @brief Submap snapshot transferred from the mapping thread to the loop detector.
+/// @note Provide either `shared_registration_cloud` or `registration_cloud`. The shared cloud is used without copying
+///       when it was allocated in the same SYCL context as the detector queue; it must not be modified afterwards.
+///       Otherwise it is copied once into the detector context.
 struct LoopSubmapSnapshot {
     size_t id = 0U;
     Eigen::Isometry3f T_odom_S = Eigen::Isometry3f::Identity();
     Eigen::Isometry3f T_map_S = Eigen::Isometry3f::Identity();
+    /// @brief Immutable registration cloud (points + covariances) shared with the mapping thread (zero-copy).
+    PointCloudShared::ConstPtr shared_registration_cloud = nullptr;
+    /// @brief Host copy of the registration cloud, used when `shared_registration_cloud` is not set.
     PointCloudCPU registration_cloud;
 
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
@@ -216,17 +222,32 @@ public:
         this->last_odom_translation_ = snapshot.T_odom_S.translation();
         entry.travel_distance = this->cumulative_travel_distance_;
 
-        if (snapshot.registration_cloud.points && snapshot.registration_cloud.size() >= 4U &&
-            snapshot.registration_cloud.has_cov() && snapshot.T_odom_S.matrix().allFinite() &&
-            snapshot.T_map_S.matrix().allFinite()) {
-            entry.registration_cloud = std::move(snapshot.registration_cloud);
-            entry.bnb_points = this->build_bnb_points(entry.registration_cloud);
-            if (entry.bnb_points.points && !entry.bnb_points.points->empty()) {
-                entry.centroid = compute_centroid(*entry.bnb_points.points);
-                entry.usable = true;
+        if (snapshot.T_odom_S.matrix().allFinite() && snapshot.T_map_S.matrix().allFinite()) {
+            PointCloudShared::ConstPtr reg_cloud;
+            try {
+                reg_cloud = this->resolve_registration_cloud(snapshot);
+            } catch (const std::exception&) {
+                reg_cloud = nullptr;
+            }
+            if (reg_cloud && reg_cloud->size() >= 4U && reg_cloud->has_cov()) {
+                entry.registration_cloud = reg_cloud;
+                entry.bnb_cloud = this->build_bnb_cloud(reg_cloud);
+                if (entry.bnb_cloud && entry.bnb_cloud->size() > 0U) {
+                    entry.centroid = compute_centroid(*entry.bnb_cloud->points);
+                    entry.usable = true;
+                }
             }
         }
+        if (!entry.usable) {
+            entry.registration_cloud = nullptr;
+            entry.bnb_cloud = nullptr;
+        }
         this->submaps_[entry.id] = std::move(entry);
+    }
+
+    /// @brief True when USM allocations made with `a` can be used by kernels submitted to `b` without copying.
+    static bool shares_context(const sycl_utils::DeviceQueue& a, const sycl_utils::DeviceQueue& b) {
+        return a.ptr && b.ptr && a.ptr->get_context() == b.ptr->get_context();
     }
 
     /// @brief Update stored map-frame poses after pose-graph optimization.
@@ -311,16 +332,14 @@ public:
 
         algorithms::localization::VoxelOccupancyMap::ConstPtr query_occ_map;
         try {
-            const PointCloudShared query_bnb_shared(this->queue_, query.bnb_points);
             auto occ_map = std::make_shared<algorithms::localization::VoxelOccupancyMap>(
                 this->queue_, this->bnb_localizer_.resolutions());
-            occ_map->set_target(query_bnb_shared);
+            occ_map->set_target(*query.bnb_cloud);
             query_occ_map = std::move(occ_map);
         } catch (const std::exception&) {
             return finish_query();
         }
 
-        PointCloudShared::Ptr query_reg_shared;
         algorithms::knn::KDTree::Ptr query_kdtree;
 
         for (const auto& candidate : candidates) {
@@ -348,8 +367,7 @@ public:
                 const Eigen::Vector3f max_t = t_center + this->params_.bnb_search_translation;
                 this->bnb_localizer_.set_target(query_occ_map, min_t, max_t);
 
-                const PointCloudShared from_bnb_shared(this->queue_, from.bnb_points);
-                const auto bnb_res = this->bnb_localizer_.localize(from_bnb_shared, scan_to_ref, cancel);
+                const auto bnb_res = this->bnb_localizer_.localize(*from.bnb_cloud, scan_to_ref, cancel);
                 if (is_cancelled(cancel)) {
                     break;
                 }
@@ -364,14 +382,14 @@ public:
                 const Eigen::Isometry3f T_to_from_bnb = bnb_res.T * scan_to_ref;
                 const Eigen::Isometry3f bnb_Z_from_to = T_to_from_bnb.inverse();
 
-                if (!query_reg_shared) {
-                    query_reg_shared = std::make_shared<PointCloudShared>(this->queue_, query.registration_cloud);
-                    query_kdtree = algorithms::knn::KDTree::build(this->queue_, *query_reg_shared);
+                if (!query_kdtree) {
+                    query_kdtree = algorithms::knn::KDTree::build(this->queue_, *query.registration_cloud);
                 }
-                const PointCloudShared from_reg_shared(this->queue_, from.registration_cloud);
+                const PointCloudShared& query_reg = *query.registration_cloud;
+                const PointCloudShared& from_reg_shared = *from.registration_cloud;
 
                 const auto gicp_begin = Clock::now();
-                const auto reg_res = this->registration_.align(from_reg_shared, *query_reg_shared, *query_kdtree,
+                const auto reg_res = this->registration_.align(from_reg_shared, query_reg, *query_kdtree,
                                                                T_to_from_bnb.matrix());
                 const double gicp_elapsed_ms =
                     std::chrono::duration<double, std::milli>(Clock::now() - gicp_begin).count();
@@ -398,8 +416,8 @@ public:
                 final_lin.error = reg_res.error_raw;
                 final_lin.inlier = reg_res.inlier;
                 try {
-                    final_lin = this->registration_.compute_linearized_result(
-                        from_reg_shared, *query_reg_shared, *query_kdtree, measured.matrix());
+                    final_lin = this->registration_.compute_linearized_result(from_reg_shared, query_reg,
+                                                                              *query_kdtree, measured.matrix());
                 } catch (const std::exception&) {
                     // Fall back to the final alignment iteration linearization.
                 }
@@ -452,8 +470,10 @@ private:
         Eigen::Isometry3f T_map_S = Eigen::Isometry3f::Identity();
         float travel_distance = 0.0f;
         bool usable = false;
-        PointCloudCPU registration_cloud;
-        PointCloudCPU bnb_points;
+        /// @brief Registration cloud with covariances (shared with the mapping thread when contexts match).
+        PointCloudShared::ConstPtr registration_cloud = nullptr;
+        /// @brief Downsampled points for BnB scoring (aliases `registration_cloud` when downsampling is disabled).
+        PointCloudShared::ConstPtr bnb_cloud = nullptr;
         Eigen::Vector3f centroid = Eigen::Vector3f::Zero();
 
         EIGEN_MAKE_ALIGNED_OPERATOR_NEW
@@ -473,7 +493,7 @@ private:
         return cancel != nullptr && cancel->load(std::memory_order_relaxed);
     }
 
-    static Eigen::Vector3f compute_centroid(const PointContainerCPU& points) {
+    static Eigen::Vector3f compute_centroid(const PointContainerShared& points) {
         Eigen::Vector3d sum = Eigen::Vector3d::Zero();
         for (const auto& p : points) {
             sum += p.head<3>().cast<double>();
@@ -481,39 +501,53 @@ private:
         return (sum / static_cast<double>(points.size())).cast<float>();
     }
 
-    PointCloudCPU build_bnb_points(const PointCloudCPU& registration_cloud) {
+    static PointCloudCPU copy_to_host(const PointCloudShared& cloud) {
         PointCloudCPU out;
-        if (!registration_cloud.points || registration_cloud.points->empty()) {
+        if (!cloud.points) {
             return out;
+        }
+        out.points->assign(cloud.points->begin(), cloud.points->end());
+        if (cloud.has_cov()) {
+            out.covs->assign(cloud.covs->begin(), cloud.covs->end());
+        }
+        return out;
+    }
+
+    /// @brief Obtain a registration cloud usable with this detector's queue, avoiding copies when possible.
+    PointCloudShared::ConstPtr resolve_registration_cloud(const LoopSubmapSnapshot& snapshot) const {
+        if (snapshot.shared_registration_cloud) {
+            const auto& shared = snapshot.shared_registration_cloud;
+            if (shares_context(shared->queue, this->queue_)) {
+                return shared;
+            }
+            // Different SYCL context: USM cannot be passed to our kernels, so copy once via host memory.
+            return std::make_shared<PointCloudShared>(this->queue_, copy_to_host(*shared));
+        }
+        const auto& host = snapshot.registration_cloud;
+        if (host.points && !host.points->empty()) {
+            return std::make_shared<PointCloudShared>(this->queue_, host);
+        }
+        return nullptr;
+    }
+
+    PointCloudShared::ConstPtr build_bnb_cloud(const PointCloudShared::ConstPtr& registration_cloud) {
+        if (!registration_cloud || registration_cloud->size() == 0U) {
+            return nullptr;
         }
         if (!this->bnb_voxel_grid_) {
-            *out.points = *registration_cloud.points;
-            return out;
+            // BnB only reads point positions, so the registration cloud can be used directly.
+            return registration_cloud;
         }
         try {
-            const size_t n = registration_cloud.points->size();
-            PointContainerShared src_pts(n, *this->queue_.ptr);
-            PointContainerShared dst_pts(0, *this->queue_.ptr);
-            if (this->queue_.is_cpu()) {
-                this->queue_.ptr->memcpy(src_pts.data(), registration_cloud.points->data(), n * sizeof(PointType))
-                    .wait_and_throw();
-            } else {
-                for (size_t i = 0; i < n; ++i) {
-                    src_pts[i] = (*registration_cloud.points)[i];
-                }
-            }
-            this->bnb_voxel_grid_->downsampling(src_pts, dst_pts);
-            if (!dst_pts.empty()) {
-                this->queue_.set_accessed_by_host(dst_pts.data(), dst_pts.size());
-                out.points->assign(dst_pts.begin(), dst_pts.end());
-                this->queue_.clear_accessed_by_host(dst_pts.data(), dst_pts.size());
+            auto out = std::make_shared<PointCloudShared>(this->queue_);
+            this->bnb_voxel_grid_->downsampling(*registration_cloud->points, *out->points);
+            if (out->size() > 0U) {
                 return out;
             }
         } catch (const std::exception&) {
             // Fall back to the full registration points if downsampling fails.
         }
-        *out.points = *registration_cloud.points;
-        return out;
+        return registration_cloud;
     }
 
     sycl_utils::DeviceQueue queue_;

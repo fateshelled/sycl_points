@@ -51,6 +51,8 @@ struct Parameters {
 
     bool publish_map = true;
     bool save_global_map = true;
+    /// @brief Wait for queued loop-closure queries to finish when the node shuts down.
+    bool loop_wait_on_shutdown = true;
     double output_voxel_size = 0.1;
     int publish_period_ms = 1000;
     int tf_publish_period_ms = 100;
@@ -85,6 +87,8 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
 
     params.publish_map = node->declare_parameter<bool>("backend/publish_map", params.publish_map);
     params.save_global_map = node->declare_parameter<bool>("backend/save_global_map", params.save_global_map);
+    params.loop_wait_on_shutdown =
+        node->declare_parameter<bool>("backend/loop/wait_on_shutdown", params.loop_wait_on_shutdown);
     params.output_voxel_size = node->declare_parameter<double>("backend/output_voxel_size", params.output_voxel_size);
     params.publish_period_ms = node->declare_parameter<int>("backend/publish_period_ms", params.publish_period_ms);
     params.tf_publish_period_ms =
@@ -315,11 +319,15 @@ public:
         if (this->parameters_.mapping.loop_closure.enable) {
             if (this->parameters_.loop_device_vendor == this->parameters_.device_vendor &&
                 this->parameters_.loop_device_type == this->parameters_.device_type) {
-                this->loop_queue_.emplace(device);
+                this->loop_queue_.emplace(this->queue_->get_context(), device);
             } else {
                 const auto loop_device = sycl_utils::device_selector::select_device(
                     this->parameters_.loop_device_vendor, this->parameters_.loop_device_type);
-                this->loop_queue_.emplace(loop_device);
+                if (loop_device == device) {
+                    this->loop_queue_.emplace(this->queue_->get_context(), loop_device);
+                } else {
+                    this->loop_queue_.emplace(loop_device);
+                }
             }
         }
 
@@ -406,7 +414,7 @@ public:
             // The executor completes in-flight callbacks before destruction; these locks preserve lock order.
             std::lock_guard<std::mutex> mapping_lock(this->mapping_mutex_);
             std::lock_guard<std::mutex> queue_lock(this->scan_queue_mutex_);
-            this->flush_mapping();
+            this->flush_mapping(this->parameters_.loop_wait_on_shutdown);
             this->log_optimization_warning();
             this->save_global_map();
             this->log_diagnostics();
@@ -531,6 +539,13 @@ private:
             std::lock_guard<std::mutex> lock(this->mapping_mutex_);
             const auto applied = this->mapping_->apply_pending_loop_closures(true);
             if (!applied.empty()) {
+                const auto& current_times = this->mapping_->get_current_processing_time();
+                for (const char* label : {"5b. apply loop closure", "6. optimize graph"}) {
+                    const auto it = current_times.find(label);
+                    if (it != current_times.end()) {
+                        this->add_delta_time(it->first, it->second);
+                    }
+                }
                 this->update_map_to_odom_cache();
                 this->log_optimization_warning();
                 for (const auto& det : applied) {
@@ -551,7 +566,9 @@ private:
             this->cached_map_to_odom_.reset();
         }
         try {
-            this->flush_mapping();
+            // Do not wait for queued loop-closure queries here: this runs under mapping_mutex_ in the scan
+            // processing path, and blocking would stall scan intake for the new session.
+            this->flush_mapping(false);
             this->log_optimization_warning();
         } catch (const std::exception& e) {
             RCLCPP_WARN(this->get_logger(), "Failed to finalize the previous mapping session: %s", e.what());
@@ -894,8 +911,8 @@ private:
         }
     }
 
-    void flush_mapping() {
-        this->mapping_->flush();
+    void flush_mapping(const bool wait_for_loop_closure) {
+        this->mapping_->flush(wait_for_loop_closure);
         for (const auto& [name, dt] : this->mapping_->get_current_processing_time()) {
             this->add_delta_time(name, dt);
         }

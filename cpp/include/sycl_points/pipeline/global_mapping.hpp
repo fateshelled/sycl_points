@@ -152,7 +152,9 @@ public:
         this->standby_map_ = this->map_b_.get();
         if (this->params_.loop_closure.enable) {
             const sycl_utils::DeviceQueue worker_queue =
-                loop_queue.has_value() ? *loop_queue : sycl_utils::DeviceQueue(this->queue_.get_device());
+                loop_queue.has_value()
+                    ? *loop_queue
+                    : sycl_utils::DeviceQueue(this->queue_.get_context(), this->queue_.get_device());
             this->loop_worker_ = std::make_unique<LoopClosureWorker>(
                 worker_queue, this->params_.loop_closure, this->loop_verification_params());
         }
@@ -238,9 +240,13 @@ public:
     }
 
     /// @brief Finalize the submaps that are still in progress and optimize the pose graph.
-    /// @param wait_for_loop_closure When true, drain queued loop-closure jobs before the final optimization.
+    /// @param wait_for_loop_closure When true, block until every queued loop-closure query has been processed and
+    ///        apply the results before the final optimization. This can take up to
+    ///        `max_pending_queries * max_candidates_per_submap * bnb.timeout` (plus GICP time). When false (default),
+    ///        queued queries are cancelled, an in-flight search is interrupted, and only detections that are already
+    ///        complete are applied.
     /// @note After this call the object must not be reused.
-    void flush(const bool wait_for_loop_closure = true) {
+    void flush(const bool wait_for_loop_closure = false) {
         this->current_processing_time_.clear();
 
         double dt_finalize = 0.0;
@@ -432,50 +438,61 @@ public:
         if (!this->loop_worker_) {
             return {};
         }
-        auto detections = this->loop_worker_->drain_results();
+        std::vector<LoopClosureDetection> detections;
+        std::vector<LoopClosureDetection> applied;
+        double dt_apply = 0.0;
+        time_utils::measure_execution(
+            [&]() {
+                detections = this->loop_worker_->drain_results();
+                if (detections.empty()) {
+                    return;
+                }
+
+                applied.reserve(detections.size());
+                for (const auto& det : detections) {
+                    if (det.from >= this->submaps_.size() || det.to >= this->submaps_.size() || det.from == det.to ||
+                        !this->submaps_[det.from].finalized || !this->submaps_[det.to].finalized ||
+                        !this->submaps_[det.from].has_T_map || !this->submaps_[det.to].has_T_map ||
+                        !det.Z.matrix().allFinite()) {
+                        continue;
+                    }
+                    const bool duplicate =
+                        std::any_of(this->edges_.begin(), this->edges_.end(), [&](const MappingEdge& e) {
+                            return e.is_loop() &&
+                                   ((e.from == det.from && e.to == det.to) || (e.from == det.to && e.to == det.from));
+                        });
+                    if (duplicate) {
+                        continue;
+                    }
+                    const auto sanitized_info =
+                        algorithms::graph::PoseGraphSolver::sanitize_information_matrix(det.information, true);
+                    if (!sanitized_info.has_value()) {
+                        continue;
+                    }
+
+                    MappingEdge edge;
+                    edge.from = det.from;
+                    edge.to = det.to;
+                    edge.kind = MappingEdge::Kind::LoopGICP;
+                    edge.verified = true;
+                    edge.Z = det.Z;
+                    edge.information = *sanitized_info;
+                    edge.has_gicp_information = true;
+                    edge.inlier_ratio = det.inlier_ratio;
+                    edge.translation_change = det.translation_change;
+                    edge.rotation_change_deg = det.rotation_change_deg;
+                    edge.error = det.error;
+                    this->edges_.push_back(edge);
+                    this->metadata_dirty_ = true;
+                    ++this->applied_loops_;
+                    applied.push_back(det);
+                }
+            },
+            dt_apply);
         if (detections.empty()) {
             return {};
         }
-
-        std::vector<LoopClosureDetection> applied;
-        applied.reserve(detections.size());
-        for (const auto& det : detections) {
-            if (det.from >= this->submaps_.size() || det.to >= this->submaps_.size() || det.from == det.to ||
-                !this->submaps_[det.from].finalized || !this->submaps_[det.to].finalized ||
-                !this->submaps_[det.from].has_T_map || !this->submaps_[det.to].has_T_map ||
-                !det.Z.matrix().allFinite()) {
-                continue;
-            }
-            const bool duplicate = std::any_of(this->edges_.begin(), this->edges_.end(), [&](const MappingEdge& e) {
-                return e.is_loop() &&
-                       ((e.from == det.from && e.to == det.to) || (e.from == det.to && e.to == det.from));
-            });
-            if (duplicate) {
-                continue;
-            }
-            const auto sanitized_info =
-                algorithms::graph::PoseGraphSolver::sanitize_information_matrix(det.information, true);
-            if (!sanitized_info.has_value()) {
-                continue;
-            }
-
-            MappingEdge edge;
-            edge.from = det.from;
-            edge.to = det.to;
-            edge.kind = MappingEdge::Kind::LoopGICP;
-            edge.verified = true;
-            edge.Z = det.Z;
-            edge.information = *sanitized_info;
-            edge.has_gicp_information = true;
-            edge.inlier_ratio = det.inlier_ratio;
-            edge.translation_change = det.translation_change;
-            edge.rotation_change_deg = det.rotation_change_deg;
-            edge.error = det.error;
-            this->edges_.push_back(edge);
-            this->metadata_dirty_ = true;
-            ++this->applied_loops_;
-            applied.push_back(det);
-        }
+        this->add_delta_time(ProcessName::apply_loop_closure, dt_apply);
 
         if (!applied.empty() && optimize_now) {
             this->optimize_pose_graph();
@@ -940,13 +957,7 @@ private:
         snapshot.id = record.id;
         snapshot.T_odom_S = record.T_odom_S;
         snapshot.T_map_S = record.T_map_S;
-        const size_t n = reg_cloud->size();
-        this->queue_.set_accessed_by_host(reg_cloud->points_ptr(), n);
-        snapshot.registration_cloud.points->assign(reg_cloud->points->begin(), reg_cloud->points->end());
-        this->queue_.clear_accessed_by_host(reg_cloud->points_ptr(), n);
-        this->queue_.set_accessed_by_host(reg_cloud->covs_ptr(), n);
-        snapshot.registration_cloud.covs->assign(reg_cloud->covs->begin(), reg_cloud->covs->end());
-        this->queue_.clear_accessed_by_host(reg_cloud->covs_ptr(), n);
+        snapshot.shared_registration_cloud = reg_cloud;
         this->loop_worker_->enqueue_submap(std::move(snapshot));
     }
 
@@ -1378,6 +1389,7 @@ private:
         insert_scan,
         update_submap,
         finalize_submap,
+        apply_loop_closure,
         optimize_graph,
     };
     const std::map<ProcessName, std::string> pn_map_ = {
@@ -1386,6 +1398,7 @@ private:
         {ProcessName::insert_scan, "3. insert scan"},
         {ProcessName::update_submap, "4. update submap"},
         {ProcessName::finalize_submap, "5. finalize submap"},
+        {ProcessName::apply_loop_closure, "5b. apply loop closure"},
         {ProcessName::optimize_graph, "6. optimize graph"},
     };
 
@@ -1398,8 +1411,9 @@ private:
     void clear_current_processing_time() {
         this->current_processing_time_.clear();
         for (const auto& item : this->pn_map_) {
-            // The finalize and graph optimization stages do not run on every scan.
-            if (item.first == ProcessName::finalize_submap || item.first == ProcessName::optimize_graph) {
+            // The finalize, loop application, and graph optimization stages do not run on every scan.
+            if (item.first == ProcessName::finalize_submap || item.first == ProcessName::apply_loop_closure ||
+                item.first == ProcessName::optimize_graph) {
                 continue;
             }
             this->current_processing_time_[item.second] = 0.0;

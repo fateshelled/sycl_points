@@ -268,6 +268,7 @@ TEST(LoopClosureTest, AsynchronousGlobalMappingClosesLoopAndOptimizesPoseGraph) 
         params.loop_inlier_ratio_threshold = 0.45f;
         params.loop_max_translation_change = 5.0f;
         params.loop_max_rotation_change_deg = 20.0f;
+        params.retain_processing_history = true;
 
         params.loop_closure = make_test_loop_params();
         params.loop_closure.min_submap_gap = 3U;
@@ -329,6 +330,12 @@ TEST(LoopClosureTest, AsynchronousGlobalMappingClosesLoopAndOptimizesPoseGraph) 
         const float map_err = (last_submap.T_map_S.translation() - T_true_last.translation()).norm();
         EXPECT_GT(odom_err, 0.8f);
         EXPECT_LT(map_err, odom_err * 0.5f);
+
+        const auto& times = mapping.get_total_processing_times();
+        ASSERT_NE(times.find("5b. apply loop closure"), times.end());
+        EXPECT_GE(times.at("5b. apply loop closure").size(), 1U);
+        ASSERT_NE(times.find("6. optimize graph"), times.end());
+        EXPECT_GE(times.at("6. optimize graph").size(), 1U);
     } catch (const sycl::exception& e) {
         FAIL() << "SYCL exception caught: " << e.what();
     }
@@ -403,6 +410,86 @@ TEST(LoopClosureTest, RejectsInvalidLoopClosureParams) {
             p.loop_closure.bnb.score_threshold_ratio = 1.5f;
             EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, p), std::invalid_argument);
         }
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(LoopClosureTest, SharedRegistrationCloudZeroCopyInSameContext) {
+    try {
+        sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+        sycl_points::sycl_utils::DeviceQueue sibling_queue(queue.get_context(), queue.get_device());
+        EXPECT_TRUE(sycl_points::pipeline::LoopClosureDetector::shares_context(queue, sibling_queue));
+
+        const auto world_pts = make_6dof_room_points();
+        const Eigen::Isometry3f T_true_from_to =
+            Eigen::Translation3f(2.4f, -1.7f, 0.35f) *
+            Eigen::AngleAxisf(0.45f, Eigen::Vector3f::UnitZ()) *
+            Eigen::AngleAxisf(0.04f, Eigen::Vector3f::UnitY()) *
+            Eigen::AngleAxisf(-0.03f, Eigen::Vector3f::UnitX());
+
+        const auto cloud_0 = std::make_shared<sycl_points::PointCloudShared>(
+            queue, make_cpu_cloud_with_cov(queue, world_pts, Eigen::Isometry3f::Identity()));
+        const auto cloud_5 = std::make_shared<sycl_points::PointCloudShared>(
+            queue, make_cpu_cloud_with_cov(queue, world_pts, T_true_from_to.inverse()));
+
+        const auto params = make_test_loop_params();
+        sycl_points::pipeline::LoopVerificationParams verification;
+        verification.inlier_ratio_threshold = 0.5f;
+        verification.max_translation_change = 2.0f;
+        verification.max_rotation_change_deg = 15.0f;
+
+        sycl_points::pipeline::LoopClosureDetector detector(sibling_queue, params, verification);
+        for (size_t id = 0; id <= 5; ++id) {
+            sycl_points::pipeline::LoopSubmapSnapshot snap;
+            snap.id = id;
+            snap.T_odom_S = Eigen::Isometry3f(Eigen::Translation3f(4.0f * static_cast<float>(id), 0.0f, 0.0f));
+            snap.T_map_S = Eigen::Isometry3f::Identity();
+            snap.shared_registration_cloud = (id == 5U) ? cloud_5 : cloud_0;
+            detector.add_submap(std::move(snap));
+        }
+
+        const auto detections = detector.detect(5U);
+        ASSERT_EQ(detections.size(), 1U);
+        EXPECT_EQ(detections.front().from, 0U);
+        EXPECT_EQ(detections.front().to, 5U);
+        const Eigen::Isometry3f pose_err = T_true_from_to.inverse() * detections.front().Z;
+        EXPECT_LT(pose_err.translation().norm(), 0.15f);
+        EXPECT_LT(Eigen::AngleAxisf(pose_err.rotation()).angle(), 0.05f);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(LoopClosureTest, FlushDefaultCancelsPendingQueriesAndFinalizesCleanly) {
+    try {
+        sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        const auto world_pts = make_6dof_room_points();
+        sycl_points::pipeline::GlobalMappingParams params;
+        params.voxel_size = 0.25f;
+        params.initial_capacity = 30029U;
+        params.free_space_updates_enabled = false;
+        params.submap_restart_load_capacity = 180U;
+        params.overlap_frames = 1U;
+        params.registration_voxel_size = 0.4f;
+        params.loop_closure = make_test_loop_params();
+        params.loop_closure.min_submap_gap = 2U;
+        params.loop_closure.min_travel_distance = 1.0f;
+
+        sycl_points::pipeline::GlobalMapping mapping(queue, params);
+        for (int i = 0; i < 12; ++i) {
+            Eigen::Isometry3f T_odom = Eigen::Isometry3f::Identity();
+            T_odom.translation().x() = 0.5f * static_cast<float>(i);
+            auto scan = make_shared_scan(queue, world_pts, T_odom);
+            mapping.add_scan(scan, T_odom, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+
+        mapping.flush();
+        EXPECT_GE(mapping.finalized_submap_count(), 2U);
+        EXPECT_TRUE(mapping.last_optimization_result().valid());
     } catch (const sycl::exception& e) {
         FAIL() << "SYCL exception caught: " << e.what();
     }

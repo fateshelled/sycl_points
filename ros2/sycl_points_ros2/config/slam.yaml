@@ -45,7 +45,12 @@ global_mapping:
     backend/registration/max_rotation_change_deg: 2.0 # [deg] max rotation correction from frontend odom relative pose
 
     # Loop-closure detection (runs in a background thread using Branch-and-Bound + GICP).
+    # The loop thread shares the backend device by default. Branch-and-Bound launches large scoring kernels, so if
+    # backend scan processing latency increases, lower branch_and_bound/score_batch_size or move the loop thread to
+    # another device (e.g. backend/loop/sycl/device_type: cpu). Using a different SYCL context disables zero-copy
+    # sharing of submap registration clouds, so the loop thread then keeps its own copy.
     backend/loop/enable: true
+    backend/loop/wait_on_shutdown: true        # finish queued loop queries before the final optimization on shutdown
     backend/loop/sycl/device_type: ""          # gpu, cpu (empty: inherit backend/sycl/device_type)
     backend/loop/sycl/device_vendor: ""        # default, intel, nvidia, amd, omp (empty: inherit backend)
     backend/loop/min_submap_gap: 5             # min submap index gap between loop endpoints (>= 2)
