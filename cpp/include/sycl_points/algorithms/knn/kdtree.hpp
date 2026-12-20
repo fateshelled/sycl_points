@@ -7,6 +7,7 @@
 #include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 
 #include "sycl_points/algorithms/common/filter_by_flags.hpp"
 #include "sycl_points/algorithms/common/transform.hpp"
@@ -91,8 +92,72 @@ SYCL_EXTERNAL inline void transform_query_xyz(const PointType& p, const std::arr
     qz = sycl::fma(r2.x(), px, sycl::fma(r2.y(), py, sycl::fma(r2.z(), pz, r2.w() * pw)));
 }
 
+// Helper function to compute the exact FlatKDNode count produced by median-split construction in O(log n)
+inline size_t count_kd_nodes(size_t n, size_t leaf_threshold) {
+    if (n == 0) return 0;
+    const size_t L = std::max<size_t>(1, leaf_threshold);
+    size_t s = n;
+    size_t c0 = 1;
+    size_t c1 = 0;
+    size_t total = 0;
+
+    while (c0 > 0 || c1 > 0) {
+        if (c0 > 0 && s <= L) {
+            total += c0 * (1 + s);
+            c0 = 0;
+        }
+        if (c1 > 0 && s + 1 <= L) {
+            total += c1 * (1 + s + 1);
+            c1 = 0;
+        }
+        if (c0 == 0 && c1 == 0) break;
+
+        size_t next_s = 0;
+        size_t next_c0 = 0;
+        size_t next_c1 = 0;
+        auto add_size = [&](size_t sz, size_t cnt) {
+            if (sz == 0 || cnt == 0) return;
+            if (next_c0 == 0 && next_c1 == 0) {
+                next_s = sz;
+                next_c0 = cnt;
+            } else if (sz == next_s) {
+                next_c0 += cnt;
+            } else if (sz == next_s + 1) {
+                next_c1 += cnt;
+            } else if (sz + 1 == next_s) {
+                next_c1 = next_c0;
+                next_c0 = cnt;
+                next_s = sz;
+            } else {
+                throw std::logic_error("[KDTree::count_kd_nodes] unexpected subtree size invariant violation.");
+            }
+        };
+
+        if (c0 > 0) {
+            total += c0;
+            const size_t left = s / 2;
+            const size_t right = s - 1 - left;
+            add_size(left, c0);
+            add_size(right, c0);
+        }
+        if (c1 > 0) {
+            total += c1;
+            const size_t s1 = s + 1;
+            const size_t left = s1 / 2;
+            const size_t right = s1 - 1 - left;
+            add_size(left, c1);
+            add_size(right, c1);
+        }
+
+        s = next_s;
+        c0 = next_c0;
+        c1 = next_c1;
+    }
+    return total;
+}
+
 // Helper function to find best split axis based on range (contiguous BuildPoint buffer)
-inline uint8_t find_axis_range(const std::vector<BuildPoint>& points, uint32_t start, uint32_t end) {
+inline uint8_t find_axis_range(const BuildPoint* points, uint32_t start, uint32_t end) {
     const int64_t size = static_cast<int64_t>(end) - static_cast<int64_t>(start) + 1;
     if (size <= 1) return 0;
 
@@ -120,6 +185,142 @@ inline uint8_t find_axis_range(const std::vector<BuildPoint>& points, uint32_t s
     if (rx >= ry && rx >= rz) return 0;
     if (ry >= rx && ry >= rz) return 1;
     return 2;
+}
+
+inline void build_subtree_iterative(BuildPoint* build_points, FlatKDNode* tree_ptr, uint32_t node_offset,
+                                    uint32_t start, uint32_t end, size_t leaf_threshold) {
+    std::vector<BuildTask> taskStack;
+    taskStack.reserve(std::min<size_t>(static_cast<size_t>(end - start + 1), 1024));
+    taskStack.emplace_back(node_offset, start, end);
+
+    uint32_t nextNodeIdx = node_offset + 1;
+
+    while (!taskStack.empty()) {
+        const BuildTask task = taskStack.back();
+        taskStack.pop_back();
+
+        const auto nodeIdx = task.nodeIdx;
+        const auto startIdx = task.startIdx;
+        const auto endIdx = task.endIdx;
+        const auto indices_size = endIdx - startIdx + 1;
+
+        if (startIdx > endIdx || indices_size == 0) continue;
+
+        auto& node = tree_ptr[nodeIdx];
+
+        if (indices_size <= leaf_threshold) {
+            const uint32_t leafStart = nextNodeIdx;
+            nextNodeIdx += static_cast<uint32_t>(indices_size);
+
+            for (size_t i = 0; i < indices_size; ++i) {
+                const auto& bp = build_points[startIdx + i];
+                auto& member = tree_ptr[leafStart + i];
+
+                member.pt = PointType(bp.coords[0], bp.coords[1], bp.coords[2], 1.0f);
+                member.idx = static_cast<int32_t>(bp.idx);
+                member.is_leaf = 1;
+                member.axis = 0;
+                member.left = -1;
+                member.right = -1;
+                member.valid = 1;
+                member.pad = 0;
+            }
+
+            // Leaf descriptor (holds no point of its own).
+            node.pt = PointType(0.0f, 0.0f, 0.0f, 0.0f);
+            node.is_leaf = 1;
+            node.valid = 1;
+            node.idx = -1;  // sentinel so remove_nodes_by_flags() skips the descriptor
+            node.axis = 0;
+            node.left = static_cast<int32_t>(leafStart);      // leaf block start index
+            node.right = static_cast<int32_t>(indices_size);  // leaf block point count
+            node.pad = 0;
+            continue;
+        }
+
+        const auto axis = find_axis_range(build_points, startIdx, endIdx);
+        const uint32_t medianIdx = startIdx + indices_size / 2;
+        std::nth_element(build_points + startIdx, build_points + medianIdx, build_points + endIdx + 1,
+                         [axis](const BuildPoint& a, const BuildPoint& b) { return a.coords[axis] < b.coords[axis]; });
+
+        const auto& median_bp = build_points[medianIdx];
+
+        node.pt = PointType(median_bp.coords[0], median_bp.coords[1], median_bp.coords[2], 1.0f);
+        node.idx = static_cast<int32_t>(median_bp.idx);
+        node.axis = axis;
+        node.is_leaf = 0;
+        node.valid = 1;
+        node.left = -1;
+        node.right = -1;
+        node.pad = 0;
+
+        if (startIdx < medianIdx) {
+            const auto leftNodeIdx = nextNodeIdx++;
+            node.left = static_cast<int32_t>(leftNodeIdx);
+            taskStack.emplace_back(leftNodeIdx, startIdx, medianIdx - 1);
+        }
+
+        if (medianIdx < endIdx) {
+            const auto rightNodeIdx = nextNodeIdx++;
+            node.right = static_cast<int32_t>(rightNodeIdx);
+            taskStack.emplace_back(rightNodeIdx, medianIdx + 1, endIdx);
+        }
+    }
+}
+
+inline void build_subtree_fork_join(BuildPoint* build_points, FlatKDNode* tree_ptr, uint32_t node_offset,
+                                    uint32_t startIdx, uint32_t endIdx, size_t leaf_threshold, int remaining_depth) {
+    if (startIdx > endIdx) return;
+    const uint32_t indices_size = endIdx - startIdx + 1;
+    if (remaining_depth <= 0 || indices_size <= leaf_threshold) {
+        build_subtree_iterative(build_points, tree_ptr, node_offset, startIdx, endIdx, leaf_threshold);
+        return;
+    }
+
+    auto& node = tree_ptr[node_offset];
+    const auto axis = find_axis_range(build_points, startIdx, endIdx);
+    const uint32_t medianIdx = startIdx + indices_size / 2;
+    std::nth_element(build_points + startIdx, build_points + medianIdx, build_points + endIdx + 1,
+                     [axis](const BuildPoint& a, const BuildPoint& b) { return a.coords[axis] < b.coords[axis]; });
+
+    const auto& median_bp = build_points[medianIdx];
+    node.pt = PointType(median_bp.coords[0], median_bp.coords[1], median_bp.coords[2], 1.0f);
+    node.idx = static_cast<int32_t>(median_bp.idx);
+    node.axis = axis;
+    node.is_leaf = 0;
+    node.valid = 1;
+    node.pad = 0;
+
+    const bool has_left = (startIdx < medianIdx);
+    const bool has_right = (medianIdx < endIdx);
+    const uint32_t left_size = has_left ? (medianIdx - startIdx) : 0;
+    const uint32_t left_nodes = has_left ? static_cast<uint32_t>(count_kd_nodes(left_size, leaf_threshold)) : 0;
+
+    const uint32_t left_offset = node_offset + 1;
+    const uint32_t right_offset = left_offset + left_nodes;
+    node.left = has_left ? static_cast<int32_t>(left_offset) : -1;
+    node.right = has_right ? static_cast<int32_t>(right_offset) : -1;
+
+    if (has_left && has_right) {
+        std::thread left_thread([&]() {
+            build_subtree_fork_join(build_points, tree_ptr, left_offset, startIdx, medianIdx - 1, leaf_threshold,
+                                    remaining_depth - 1);
+        });
+        try {
+            build_subtree_fork_join(build_points, tree_ptr, right_offset, medianIdx + 1, endIdx, leaf_threshold,
+                                    remaining_depth - 1);
+        } catch (...) {
+            left_thread.join();
+            throw;
+        }
+        left_thread.join();
+    } else if (has_left) {
+        build_subtree_fork_join(build_points, tree_ptr, left_offset, startIdx, medianIdx - 1, leaf_threshold,
+                                remaining_depth - 1);
+    } else if (has_right) {
+        build_subtree_fork_join(build_points, tree_ptr, right_offset, medianIdx + 1, endIdx, leaf_threshold,
+                                remaining_depth - 1);
+    }
 }
 
 // Helper function to find best split axis based on range
@@ -412,8 +613,11 @@ private:
             return flatTree;
         }
 
-        // One-pass contiguous host copy to avoid random USM shared accesses during nth_element
-        std::vector<BuildPoint> build_points(n);
+        const size_t effective_leaf_threshold = std::max<size_t>(1, leaf_threshold);
+        const size_t total_nodes = count_kd_nodes(n, effective_leaf_threshold);
+
+        // One-pass contiguous host copy without zero-initialization to avoid random USM shared reads in nth_element
+        std::unique_ptr<BuildPoint[]> build_points(new BuildPoint[n]);
         for (size_t i = 0; i < n; ++i) {
             const PointType& pt = points[i];
             build_points[i].coords[0] = pt[0];
@@ -422,105 +626,23 @@ private:
             build_points[i].idx = static_cast<uint32_t>(i);
         }
 
-        // Estimate tree size with some margin
-        const size_t estimatedSize = n * 2;
-        std::vector<FlatKDNode> tree(estimatedSize);
+        // Allocate exact node count directly in USM shared memory (no host tree copy or 2x over-allocation)
+        KDTree::Ptr flatTree = std::make_shared<KDTree>(q);
+        flatTree->tree_->resize(total_nodes);
 
-        std::vector<BuildTask> taskStack;
-        taskStack.reserve(n);
-        // Add the first task to the stack
-        taskStack.emplace_back((uint32_t)0, (uint32_t)0, (uint32_t)(n - 1));
-
-        uint32_t nextNodeIdx = 1;  // Node 0 is root, subsequent nodes start from 1
-
-        // Process until task stack is empty
-        while (!taskStack.empty()) {
-            // Pop a task from the stack
-            BuildTask task = std::move(taskStack.back());
-            taskStack.pop_back();
-
-            const auto nodeIdx = task.nodeIdx;
-            const auto startIdx = task.startIdx;
-            const auto endIdx = task.endIdx;
-            const auto indices_size = endIdx - startIdx + 1;
-
-            if (startIdx > endIdx || indices_size == 0) continue;
-
-            auto& node = tree[nodeIdx];
-
-            // Check if this should be a leaf node
-            if (indices_size <= leaf_threshold) {
-                // Store leaf points contiguously in a block and turn this node into a
-                // leaf descriptor pointing at it. The search kernel scans [left, left + right)
-                // sequentially instead of pointer-chasing one leaf point at a time.
-                const uint32_t leafStart = nextNodeIdx;
-                nextNodeIdx += static_cast<uint32_t>(indices_size);
-
-                for (size_t i = 0; i < indices_size; ++i) {
-                    const auto& bp = build_points[startIdx + i];
-                    auto& member = tree[leafStart + i];
-
-                    member.pt = PointType(bp.coords[0], bp.coords[1], bp.coords[2], 1.0f);
-                    member.idx = static_cast<int32_t>(bp.idx);
-                    member.is_leaf = 1;
-                    member.axis = 0;
-                    member.left = -1;
-                    member.right = -1;
-                    member.valid = 1;
-                }
-
-                // Leaf descriptor (holds no point of its own).
-                node.is_leaf = 1;
-                node.valid = 1;
-                node.idx = -1;  // sentinel so remove_nodes_by_flags() skips the descriptor
-                node.axis = 0;
-                node.left = static_cast<int32_t>(leafStart);      // leaf block start index
-                node.right = static_cast<int32_t>(indices_size);  // leaf block point count
-                continue;
-            }
-
-            // Create internal node
-            node.is_leaf = 0;
-            node.valid = 1;
-            node.left = -1;
-            node.right = -1;
-
-            // Split axis
-            const auto axis = find_axis_range(build_points, startIdx, endIdx);
-
-            // Partial sort to find median directly on contiguous BuildPoint array
-            const uint32_t medianIdx = startIdx + indices_size / 2;
-            std::nth_element(
-                build_points.begin() + startIdx, build_points.begin() + medianIdx, build_points.begin() + endIdx + 1,
-                [axis](const BuildPoint& a, const BuildPoint& b) { return a.coords[axis] < b.coords[axis]; });
-
-            // Get the median point
-            const auto& median_bp = build_points[medianIdx];
-
-            // Initialize internal node
-            node.pt = PointType(median_bp.coords[0], median_bp.coords[1], median_bp.coords[2], 1.0f);
-            node.idx = static_cast<int32_t>(median_bp.idx);
-            node.axis = axis;
-
-            // Add left subtree to processing queue if not empty
-            if (startIdx < medianIdx) {
-                const auto leftNodeIdx = nextNodeIdx++;
-                node.left = static_cast<int32_t>(leftNodeIdx);
-                taskStack.emplace_back(leftNodeIdx, startIdx, medianIdx - 1);
-            }
-
-            // Add right subtree to processing queue if not empty
-            if (medianIdx < endIdx) {
-                const auto rightNodeIdx = nextNodeIdx++;
-                node.right = static_cast<int32_t>(rightNodeIdx);
-                taskStack.emplace_back(rightNodeIdx, medianIdx + 1, endIdx);
-            }
+        // Select fork-join parallelism depth based on point count and available hardware threads
+        const unsigned int hw_threads = std::thread::hardware_concurrency();
+        int split_depth = 0;
+        if (n >= 16384 && hw_threads >= 8) {
+            split_depth = 3;  // 8-way parallel
+        } else if (n >= 2048 && hw_threads >= 4) {
+            split_depth = 2;  // 4-way parallel
+        } else if (n >= 2048 && hw_threads >= 2) {
+            split_depth = 1;  // 2-way parallel
         }
 
-        // Trim the tree to actual used size
-        KDTree::Ptr flatTree = std::make_shared<KDTree>(q);
-        flatTree->tree_->resize(nextNodeIdx);
-        std::copy_n(tree.begin(), nextNodeIdx, flatTree->tree_->begin());
+        build_subtree_fork_join(build_points.get(), flatTree->tree_->data(), 0, 0, static_cast<uint32_t>(n - 1),
+                                effective_leaf_threshold, split_depth);
         return flatTree;
     }
 
