@@ -9,7 +9,6 @@
 #include <thread>
 #include <vector>
 
-#include "sycl_points/algorithms/common/filter_by_flags.hpp"
 #include "sycl_points/algorithms/common/transform.hpp"
 #include "sycl_points/algorithms/knn/knn.hpp"
 #include "sycl_points/algorithms/knn/result.hpp"
@@ -45,7 +44,7 @@ struct alignas(16) KDLeafPoint {
     float x;
     float y;
     float z;
-    int32_t idx;  // >= 0: valid original point index, < 0 (-1): removed
+    int32_t idx;  // original point index in [0, n)
 };  // Total: 16 bytes
 static_assert(sizeof(KDLeafPoint) == 16);
 
@@ -66,8 +65,8 @@ inline void extract_query_xyz(const PointType& p, float& qx, float& qy, float& q
 }
 
 // Note: eigen_utils::to_sycl_vec(Matrix4f) stores rows in vecs[0..3].
-inline void transform_query_xyz(const PointType& p, const std::array<sycl::float4, 4>& trans_vec,
-                                              float& qx, float& qy, float& qz) {
+inline void transform_query_xyz(const PointType& p, const std::array<sycl::float4, 4>& trans_vec, float& qx,
+                                float& qy, float& qz) {
     const float px = p[0];
     const float py = p[1];
     const float pz = p[2];
@@ -266,7 +265,6 @@ private:
     std::shared_ptr<KDNodeVector> nodes_;
     std::shared_ptr<KDLeafPointVector> points_;
     uintptr_t source_points_addr_ = 0;
-    bool is_full_permutation_ = false;
 
 public:
     using Ptr = std::shared_ptr<KDTree>;
@@ -280,7 +278,7 @@ public:
     }
 
     /// @brief Destructor
-    ~KDTree() {}
+    ~KDTree() = default;
 
     /// @brief Build KDTree
     /// @param q SYCL queue
@@ -289,7 +287,9 @@ public:
     /// @return KDTree shared_ptr
     static KDTree::Ptr build(const sycl_utils::DeviceQueue& q, const PointContainerShared& points,
                              size_t leaf_threshold = 16) {
-        return KDTree::build_impl(q, points, leaf_threshold);
+        auto tree = std::make_shared<KDTree>(q);
+        tree->rebuild(points, leaf_threshold);
+        return tree;
     }
 
     /// @brief Build KDTree
@@ -299,7 +299,23 @@ public:
     /// @return KDTree shared_ptr
     static KDTree::Ptr build(const sycl_utils::DeviceQueue& q, const PointCloudShared& cloud,
                              size_t leaf_threshold = 16) {
-        return KDTree::build_impl(q, *cloud.points, leaf_threshold);
+        return KDTree::build(q, *cloud.points, leaf_threshold);
+    }
+
+    /// @brief Rebuild KDTree reusing existing USM storage.
+    /// @pre Wait for all searches on this tree to finish before calling this function.
+    /// @param points Point Container
+    /// @param leaf_threshold The maximum number of points in a leaf node.
+    void rebuild(const PointContainerShared& points, size_t leaf_threshold = 16) {
+        this->rebuild_impl(points, leaf_threshold);
+    }
+
+    /// @brief Rebuild KDTree reusing existing USM storage.
+    /// @pre Wait for all searches on this tree to finish before calling this function.
+    /// @param cloud Point Cloud
+    /// @param leaf_threshold The maximum number of points in a leaf node.
+    void rebuild(const PointCloudShared& cloud, size_t leaf_threshold = 16) {
+        this->rebuild_impl(*cloud.points, leaf_threshold);
     }
 
     /// @brief async kNN search
@@ -429,14 +445,18 @@ public:
         return knn_search_async<1, MAX_DEPTH>(queries.points_ptr(), queries.size(), 1, result, depends, transT);
     }
 
-    void remove_nodes_by_flags(const shared_vector<uint8_t>& flags, const shared_vector<int32_t>& indices) {
-        this->remove_nodes_by_flags_impl(flags, indices);
-    }
-
 private:
     bool can_use_spatial_order(const PointType* queries, size_t query_size) const {
-        return this->is_full_permutation_ && query_size == this->points_->size() &&
+        return this->source_points_addr_ != 0 && query_size == this->points_->size() &&
                reinterpret_cast<uintptr_t>(queries) == this->source_points_addr_;
+    }
+
+    void prepare_result(KNNResult& result, size_t query_size, size_t k) const {
+        if (result.indices == nullptr || result.distances == nullptr) {
+            result.allocate(this->queue, query_size, k);
+        } else {
+            result.resize(query_size, k);
+        }
     }
 
     size_t get_search_work_group_size(size_t gpu_wg_cap = 128) const {
@@ -454,31 +474,31 @@ private:
         return std::max<size_t>(1UL, wg_size);
     }
 
-    /// @brief Build split-layout KDTree directly in USM shared memory
-    static KDTree::Ptr build_impl(const sycl_utils::DeviceQueue& q, const PointContainerShared& points,
-                                  size_t leaf_threshold = 16) {
+    /// @brief Rebuild split-layout KDTree directly in USM shared memory
+    void rebuild_impl(const PointContainerShared& points, size_t leaf_threshold = 16) {
         const size_t n = points.size();
         if (n == 0) {
-            return std::make_shared<KDTree>(q);
+            this->nodes_->clear();
+            this->points_->clear();
+            this->source_points_addr_ = 0;
+            return;
         }
         if (n >= (1ULL << 30)) {
-            throw std::overflow_error("[KDTree::build_impl] point count exceeds 30-bit index capacity.");
+            throw std::overflow_error("[KDTree::rebuild_impl] point count exceeds 30-bit index capacity.");
         }
 
         const size_t effective_leaf_threshold = std::max<size_t>(1, leaf_threshold);
         const size_t total_nodes = count_kd_nodes_split(n, effective_leaf_threshold);
         if (total_nodes >= (1ULL << 30)) {
-            throw std::overflow_error("[KDTree::build_impl] node count exceeds 30-bit index capacity.");
+            throw std::overflow_error("[KDTree::rebuild_impl] node count exceeds 30-bit index capacity.");
         }
 
-        KDTree::Ptr flatTree = std::make_shared<KDTree>(q);
-        flatTree->nodes_->resize(total_nodes);
-        flatTree->points_->resize(n);
-        flatTree->source_points_addr_ = reinterpret_cast<uintptr_t>(points.data());
-        flatTree->is_full_permutation_ = true;
+        this->source_points_addr_ = 0;
+        this->nodes_->resize(total_nodes);
+        this->points_->resize(n);
 
         // Copy input points directly into the leaf point buffer (no temporary BuildPoint array)
-        KDLeafPoint* pts_ptr = flatTree->points_->data();
+        KDLeafPoint* pts_ptr = this->points_->data();
         for (size_t i = 0; i < n; ++i) {
             const PointType& pt = points[i];
             pts_ptr[i] = KDLeafPoint{pt[0], pt[1], pt[2], static_cast<int32_t>(i)};
@@ -495,9 +515,9 @@ private:
             split_depth = 1;  // 2-way parallel
         }
 
-        build_subtree_fork_join(pts_ptr, flatTree->nodes_->data(), 0, 0, static_cast<uint32_t>(n - 1),
+        build_subtree_fork_join(pts_ptr, this->nodes_->data(), 0, 0, static_cast<uint32_t>(n - 1),
                                 effective_leaf_threshold, split_depth);
-        return flatTree;
+        this->source_points_addr_ = reinterpret_cast<uintptr_t>(points.data());
     }
 
     template <size_t MAX_K, size_t MAX_DEPTH, bool ApplyTransform, bool SpatialOrder = false>
@@ -565,15 +585,13 @@ private:
                         const uint32_t leafCount = node.meta >> 2;
                         for (uint32_t li = 0; li < leafCount; ++li) {
                             const auto member = points_ptr[leafStart + li];
-                            if (member.idx >= 0) {
-                                const float dx = qx - member.x;
-                                const float dy = qy - member.y;
-                                const float dz = qz - member.z;
-                                const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
-                                if (dist_sq < best_dist_sq) {
-                                    best_dist_sq = dist_sq;
-                                    best_idx = member.idx;
-                                }
+                            const float dx = qx - member.x;
+                            const float dy = qy - member.y;
+                            const float dz = qz - member.z;
+                            const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
+                            if (dist_sq < best_dist_sq) {
+                                best_dist_sq = dist_sq;
+                                best_idx = member.idx;
                             }
                         }
 
@@ -621,16 +639,14 @@ private:
                         const uint32_t leafCount = node.meta >> 2;
                         for (uint32_t li = 0; li < leafCount; ++li) {
                             const auto member = points_ptr[leafStart + li];
-                            if (member.idx >= 0) {
-                                const float dx = qx - member.x;
-                                const float dy = qy - member.y;
-                                const float dz = qz - member.z;
-                                const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
-                                if (dist_sq < kth_dist_sq) {
-                                    insert_to_bestK_fast(bestK, dist_sq, member.idx, k, found_num);
-                                    if (found_num < k) ++found_num;
-                                    if (found_num == k) kth_dist_sq = bestK[k - 1].dist_sq;
-                                }
+                            const float dx = qx - member.x;
+                            const float dy = qy - member.y;
+                            const float dz = qz - member.z;
+                            const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
+                            if (dist_sq < kth_dist_sq) {
+                                insert_to_bestK_fast(bestK, dist_sq, member.idx, k, found_num);
+                                if (found_num < k) ++found_num;
+                                if (found_num == k) kth_dist_sq = bestK[k - 1].dist_sq;
                             }
                         }
 
@@ -667,22 +683,14 @@ private:
                                              const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
                                              const TransformMatrix& transT = TransformMatrix::Identity()) const {
         if (query_size == 0 || k == 0) {
-            if (result.indices == nullptr || result.distances == nullptr) {
-                result.allocate(this->queue, 0, 0);
-            } else {
-                result.resize(0, 0);
-            }
+            this->prepare_result(result, 0, 0);
             return sycl_utils::events();
         }
         if (MAX_K < k) {
             throw std::runtime_error("[KDTree::knn_search_async] template arg `MAX_K` must be larger than `k`.");
         }
 
-        if (result.indices == nullptr || result.distances == nullptr) {
-            result.allocate(this->queue, query_size, k);
-        } else {
-            result.resize(query_size, k);
-        }
+        this->prepare_result(result, query_size, k);
 
         if (is_identity_transform(transT)) {
             if (this->can_use_spatial_order(queries, query_size)) {
@@ -765,16 +773,14 @@ private:
                         const uint32_t leafCount = node.meta >> 2;
                         for (uint32_t li = 0; li < leafCount; ++li) {
                             const auto member = points_ptr[leafStart + li];
-                            if (member.idx >= 0) {
-                                const float dx = qx - member.x;
-                                const float dy = qy - member.y;
-                                const float dz = qz - member.z;
-                                const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
-                                if (dist_sq <= limit_dist_sq && (dist_sq < best_dist_sq || best_idx < 0)) {
-                                    best_dist_sq = dist_sq;
-                                    best_idx = member.idx;
-                                    limit_dist_sq = dist_sq;
-                                }
+                            const float dx = qx - member.x;
+                            const float dy = qy - member.y;
+                            const float dz = qz - member.z;
+                            const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
+                            if (dist_sq <= limit_dist_sq && (dist_sq < best_dist_sq || best_idx < 0)) {
+                                best_dist_sq = dist_sq;
+                                best_idx = member.idx;
+                                limit_dist_sq = dist_sq;
                             }
                         }
 
@@ -825,18 +831,16 @@ private:
                         const uint32_t leafCount = node.meta >> 2;
                         for (uint32_t li = 0; li < leafCount; ++li) {
                             const auto member = points_ptr[leafStart + li];
-                            if (member.idx >= 0) {
-                                const float dx = qx - member.x;
-                                const float dy = qy - member.y;
-                                const float dz = qz - member.z;
-                                const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
-                                if (dist_sq <= limit_dist_sq && (found_num < max_k || dist_sq < kth_dist_sq)) {
-                                    insert_to_bestK_fast(bestK, dist_sq, member.idx, max_k, found_num);
-                                    if (found_num < max_k) ++found_num;
-                                    if (found_num == max_k) {
-                                        kth_dist_sq = bestK[max_k - 1].dist_sq;
-                                        limit_dist_sq = sycl::fmin(kth_dist_sq, radius_sq);
-                                    }
+                            const float dx = qx - member.x;
+                            const float dy = qy - member.y;
+                            const float dz = qz - member.z;
+                            const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
+                            if (dist_sq <= limit_dist_sq && (found_num < max_k || dist_sq < kth_dist_sq)) {
+                                insert_to_bestK_fast(bestK, dist_sq, member.idx, max_k, found_num);
+                                if (found_num < max_k) ++found_num;
+                                if (found_num == max_k) {
+                                    kth_dist_sq = bestK[max_k - 1].dist_sq;
+                                    limit_dist_sq = sycl::fmin(kth_dist_sq, radius_sq);
                                 }
                             }
                         }
@@ -875,22 +879,14 @@ private:
                                                 const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
                                                 const TransformMatrix& transT = TransformMatrix::Identity()) const {
         if (query_size == 0 || max_k == 0) {
-            if (result.indices == nullptr || result.distances == nullptr) {
-                result.allocate(this->queue, 0, 0);
-            } else {
-                result.resize(0, 0);
-            }
+            this->prepare_result(result, 0, 0);
             return sycl_utils::events();
         }
         if (MAX_K < max_k) {
             throw std::runtime_error("[KDTree::radius_search_async] template arg `MAX_K` must be larger than `max_k`.");
         }
 
-        if (result.indices == nullptr || result.distances == nullptr) {
-            result.allocate(this->queue, query_size, max_k);
-        } else {
-            result.resize(query_size, max_k);
-        }
+        this->prepare_result(result, query_size, max_k);
 
         if (is_identity_transform(transT)) {
             if (this->can_use_spatial_order(queries, query_size)) {
@@ -902,53 +898,6 @@ private:
         }
         return radius_search_async_kernel<MAX_K, MAX_DEPTH, true, false>(queries, query_size, max_k, radius, result,
                                                                          depends, transT);
-    }
-
-    void remove_nodes_by_flags_impl(const shared_vector<uint8_t>& flags, const shared_vector<int32_t>& indices) {
-        const size_t N = this->points_->size();
-        if (N == 0) return;
-        if (flags.size() != indices.size()) {
-            throw std::runtime_error("[KDTree::remove_nodes_by_flags_impl] flags and indices must have the same size.");
-        }
-        this->is_full_permutation_ = false;
-        this->source_points_addr_ = 0;
-        // mem_advise to device
-        {
-            this->queue.set_accessed_by_device(this->points_->data(), N);
-            this->queue.set_accessed_by_device(flags.data(), flags.size());
-            this->queue.set_accessed_by_device(indices.data(), indices.size());
-        }
-
-        const size_t work_group_size = this->queue.get_work_group_size();
-        const size_t global_size = this->queue.get_global_size(N);
-
-        auto remove_task = [&](sycl::handler& h) {
-            const auto points_ptr = this->points_->data();
-            const auto flags_ptr = flags.data();
-            const auto indices_ptr = indices.data();
-            const size_t flags_size = flags.size();
-
-            h.parallel_for(sycl::nd_range<1>(global_size, work_group_size), [=](sycl::nd_item<1> item) {
-                const size_t i = item.get_global_id(0);
-                if (i >= N) return;
-
-                const int32_t point_idx = points_ptr[i].idx;
-                if (point_idx < 0 || static_cast<size_t>(point_idx) >= flags_size) return;
-
-                // Map retained points to their compacted index; mark removed points with -1.
-                points_ptr[i].idx =
-                    (flags_ptr[point_idx] == filter::INCLUDE_FLAG) ? indices_ptr[point_idx] : -1;
-            });
-        };
-
-        this->queue.ptr->submit([&](sycl::handler& h) { remove_task(h); }).wait_and_throw();
-
-        // mem_advise clear
-        {
-            this->queue.clear_accessed_by_device(this->points_->data(), N);
-            this->queue.clear_accessed_by_device(flags.data(), flags.size());
-            this->queue.clear_accessed_by_device(indices.data(), indices.size());
-        }
     }
 };
 

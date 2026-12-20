@@ -3,8 +3,8 @@
 #include <algorithm>
 #include <limits>
 #include <random>
+#include <vector>
 
-#include "sycl_points/algorithms/common/filter_by_flags.hpp"
 #include "sycl_points/algorithms/feature/covariance.hpp"
 #include "sycl_points/algorithms/knn/bruteforce.hpp"
 #include "sycl_points/algorithms/knn/kdtree.hpp"
@@ -473,59 +473,77 @@ TEST_F(KDTreeTest, PerformanceLargeDataset) {
     compareKNNResults(kdtree_result, bf_result, k);
 }
 
-TEST_F(KDTreeTest, RemoveByFlags) {
+TEST_F(KDTreeTest, Rebuild) {
     const size_t k = 10;
-    const size_t target_size = 1000;
+    const float radius = 5.0f;
 
-    // Generate point cloud
-    sycl_points::PointCloudCPU target_cpu;
-    target_cpu.points->resize(target_size);
-    generateRandomPoints(target_cpu.points, target_size, point_range);
-
-    auto test_target = sycl_points::PointCloudShared(*queue, target_cpu);
-    auto test_kdtree = sycl_points::algorithms::knn::KDTree::build(*queue, test_target);
-
-    // Initial search - all points find themselves
-    auto initial_result = test_kdtree->knn_search(test_target, k);
-    for (size_t i = 0; i < target_size; ++i) {
-        EXPECT_FLOAT_EQ(0.0f, (*initial_result.distances)[i * k]);
-        EXPECT_EQ(static_cast<int32_t>(i), (*initial_result.indices)[i * k]);
-    }
-
-    // Create removal flags - remove every 10th point
-    sycl_points::shared_vector<uint8_t> flags(target_size, sycl_points::algorithms::filter::INCLUDE_FLAG, *queue->ptr);
-    sycl_points::shared_vector<int32_t> indices(target_size, *queue->ptr);
-    std::iota(indices.begin(), indices.end(), 0);
-    int32_t count = 0;
-    for (size_t i = 0; i < target_size; i += 10) {
-        flags[i] = sycl_points::algorithms::filter::REMOVE_FLAG;
-    }
-    for (size_t i = 0; i < target_size; ++i) {
-        indices[i] = (flags[i] == sycl_points::algorithms::filter::INCLUDE_FLAG) ? count++ : -1;
-    }
-
-    // Apply removal flags
-    test_kdtree->remove_nodes_by_flags(flags, indices);
-
-    // Remove points
-    sycl_points::algorithms::filter::FilterByFlags filter_by_flags(*queue);
-    auto removed_target = test_target;
-    filter_by_flags.filter_by_flags(*removed_target.points, flags);
-
-    // Search BruteForce with removed points
-    const auto bf_result =
-        sycl_points::algorithms::knn::knn_search_bruteforce(*queue, removed_target, removed_target, k);
-
-    // Verify that removed points are not in results
-    auto removed_result = test_kdtree->knn_search(removed_target, k);
-    for (size_t i = 0; i < removed_result.query_size; ++i) {
-        for (size_t j = 0; j < k; ++j) {
-            const size_t result_idx = i * k + j;
-            const int32_t point_idx = (*removed_result.indices)[result_idx];
-            ASSERT_FLOAT_EQ(bf_result.distances->at(result_idx), removed_result.distances->at(result_idx))
-                << "Mismatch in distances at query " << i << ", neighbor " << j;
+    auto make_cloud = [&](size_t n) {
+        sycl_points::PointCloudCPU cpu;
+        cpu.points->resize(n);
+        if (n > 0) {
+            generateRandomPoints(cpu.points, n, point_range);
         }
+        return sycl_points::PointCloudShared(*queue, cpu);
+    };
+
+    const std::vector<size_t> sizes = {1000, 200, 1500};
+    std::vector<sycl_points::PointCloudShared> clouds;
+    clouds.reserve(sizes.size());
+    for (size_t n : sizes) {
+        clouds.push_back(make_cloud(n));
     }
+
+    sycl_points::algorithms::knn::KDTree tree(*queue);
+    const sycl_points::PointCloudShared* prev_cloud = query_cloud.get();
+
+    auto verify_non_empty = [&](const sycl_points::PointCloudShared& current,
+                                const sycl_points::PointCloudShared& cross_query) {
+        // Self kNN (exercises SpatialOrder dispatch)
+        const auto self_res = tree.knn_search(current, k);
+        const auto self_bf = sycl_points::algorithms::knn::knn_search_bruteforce(*queue, current, current, k);
+        compareKNNResults(self_res, self_bf, k);
+
+        // Cross kNN (verifies source_points_addr_ updates when querying with previous target)
+        const auto cross_res = tree.knn_search(cross_query, k);
+        const auto cross_bf = sycl_points::algorithms::knn::knn_search_bruteforce(*queue, cross_query, current, k);
+        compareKNNResults(cross_res, cross_bf, k);
+
+        // Radius search
+        sycl_points::algorithms::knn::KNNResult rad_res;
+        tree.radius_search_async(cross_query, k, radius, rad_res).wait_and_throw();
+        const auto rad_bf = bruteForceRadiusSearch(cross_query, current, k, radius);
+        compareRadiusResults(rad_res, rad_bf, k);
+    };
+
+    for (const auto& cloud : clouds) {
+        tree.rebuild(cloud);
+        verify_non_empty(cloud, *prev_cloud);
+        prev_cloud = &cloud;
+    }
+
+    // Rebuild with 0 points
+    const auto empty_cloud = make_cloud(0);
+    tree.rebuild(empty_cloud);
+
+    const auto empty_knn = tree.knn_search(clouds.back(), k);
+    ASSERT_EQ(empty_knn.query_size, clouds.back().size());
+    ASSERT_EQ(empty_knn.k, k);
+    for (size_t i = 0; i < empty_knn.query_size * k; ++i) {
+        EXPECT_EQ((*empty_knn.indices)[i], -1);
+    }
+
+    sycl_points::algorithms::knn::KNNResult empty_rad;
+    tree.radius_search_async(clouds.back(), k, radius, empty_rad).wait_and_throw();
+    ASSERT_EQ(empty_rad.query_size, clouds.back().size());
+    ASSERT_EQ(empty_rad.k, k);
+    for (size_t i = 0; i < empty_rad.query_size * k; ++i) {
+        EXPECT_EQ((*empty_rad.indices)[i], -1);
+    }
+
+    // Rebuild back to non-empty after 0-point rebuild
+    const auto final_cloud = make_cloud(500);
+    tree.rebuild(final_cloud);
+    verify_non_empty(final_cloud, clouds.back());
 }
 
 TEST_F(KDTreeTest, RadiusSearchMatchesBruteForce) {
