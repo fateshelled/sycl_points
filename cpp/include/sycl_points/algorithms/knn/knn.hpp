@@ -1,5 +1,7 @@
 #pragma once
 
+#include <limits>
+
 #include "sycl_points/algorithms/knn/result.hpp"
 #include "sycl_points/points/point_cloud.hpp"
 
@@ -40,11 +42,15 @@ public:
     /// @param queries query points
     /// @param result Search result
     /// @param depends depends sycl events
+    /// @param transT Transform matrix applied to query points
+    /// @param max_distance Optional maximum search distance (infinity for unbounded search)
     /// @return knn search event
-    sycl_utils::events nearest_neighbor_search_async(
+    virtual sycl_utils::events nearest_neighbor_search_async(
         const PointCloudShared& queries, KNNResult& result,
         const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
-        const TransformMatrix& transT = TransformMatrix::Identity()) const {
+        const TransformMatrix& transT = TransformMatrix::Identity(),
+        float max_distance = std::numeric_limits<float>::infinity()) const {
+        (void)max_distance;
         return knn_search_async(queries, 1, result, depends, transT);
     }
 
@@ -52,11 +58,13 @@ public:
     /// @param queries query points
     /// @param result Search result
     /// @param depends depends sycl events
-    /// @return knn search event
+    /// @param transT Transform matrix applied to query points
+    /// @param max_distance Optional maximum search distance (infinity for unbounded search)
     void nearest_neighbor_search(const PointCloudShared& queries, KNNResult& result,
                                  const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
-                                 const TransformMatrix& transT = TransformMatrix::Identity()) const {
-        nearest_neighbor_search_async(queries, result, depends, transT).wait_and_throw();
+                                 const TransformMatrix& transT = TransformMatrix::Identity(),
+                                 float max_distance = std::numeric_limits<float>::infinity()) const {
+        nearest_neighbor_search_async(queries, result, depends, transT, max_distance).wait_and_throw();
     }
 };
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <execution>
 #include <limits>
 #include <memory>
@@ -349,6 +350,31 @@ public:
         } else {
             throw std::runtime_error("[KDTree::radius_search_async] `max_k` is too large. not support.");
         }
+    }
+
+    using KNNBase::nearest_neighbor_search;
+
+    /// @brief async nearest neighbor search with optional distance bound
+    /// @param queries query points
+    /// @param result Search result
+    /// @param depends depends sycl events
+    /// @param transT Transform matrix applied to query points
+    /// @param max_distance Optional maximum search distance (infinity/negative for unbounded search)
+    /// @return knn search event
+    sycl_utils::events nearest_neighbor_search_async(
+        const PointCloudShared& queries, KNNResult& result,
+        const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
+        const TransformMatrix& transT = TransformMatrix::Identity(),
+        float max_distance = std::numeric_limits<float>::infinity()) const override {
+        constexpr size_t MAX_DEPTH = 20;
+        if (max_distance >= 0.0f && std::isfinite(max_distance)) {
+            const float max_dist_sq = max_distance * max_distance;
+            if (max_dist_sq < std::numeric_limits<float>::max()) {
+                return radius_search_async<1, MAX_DEPTH>(queries.points_ptr(), queries.size(), 1, max_distance, result,
+                                                         depends, transT);
+            }
+        }
+        return knn_search_async<1, MAX_DEPTH>(queries.points_ptr(), queries.size(), 1, result, depends, transT);
     }
 
     void remove_nodes_by_flags(const shared_vector<uint8_t>& flags, const shared_vector<int32_t>& indices) {
@@ -759,7 +785,7 @@ private:
                                     const float dy = qy - member.pt[1];
                                     const float dz = qz - member.pt[2];
                                     const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
-                                    if (dist_sq <= radius_sq && (best_idx < 0 || dist_sq < best_dist_sq)) {
+                                    if (dist_sq <= limit_dist_sq && (dist_sq < best_dist_sq || best_idx < 0)) {
                                         best_dist_sq = dist_sq;
                                         best_idx = member.idx;
                                         limit_dist_sq = dist_sq;
@@ -773,7 +799,7 @@ private:
                             const float dz = qz - node.pt[2];
                             if (node.valid == filter::INCLUDE_FLAG) {
                                 const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
-                                if (dist_sq <= radius_sq && (best_idx < 0 || dist_sq < best_dist_sq)) {
+                                if (dist_sq <= limit_dist_sq && (dist_sq < best_dist_sq || best_idx < 0)) {
                                     best_dist_sq = dist_sq;
                                     best_idx = node.idx;
                                     limit_dist_sq = dist_sq;
@@ -826,7 +852,7 @@ private:
                                     const float dy = qy - member.pt[1];
                                     const float dz = qz - member.pt[2];
                                     const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
-                                    if (dist_sq <= radius_sq && (found_num < max_k || dist_sq < kth_dist_sq)) {
+                                    if (dist_sq <= limit_dist_sq && (found_num < max_k || dist_sq < kth_dist_sq)) {
                                         insert_to_bestK_fast(bestK, dist_sq, member.idx, max_k, found_num);
                                         if (found_num < max_k) ++found_num;
                                         if (found_num == max_k) {
@@ -843,7 +869,7 @@ private:
                             const float dz = qz - node.pt[2];
                             if (node.valid == filter::INCLUDE_FLAG) {
                                 const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
-                                if (dist_sq <= radius_sq && (found_num < max_k || dist_sq < kth_dist_sq)) {
+                                if (dist_sq <= limit_dist_sq && (found_num < max_k || dist_sq < kth_dist_sq)) {
                                     insert_to_bestK_fast(bestK, dist_sq, node.idx, max_k, found_num);
                                     if (found_num < max_k) ++found_num;
                                     if (found_num == max_k) {
