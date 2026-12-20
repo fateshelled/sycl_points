@@ -265,6 +265,8 @@ private:
     using KDLeafPointVector = shared_vector<KDLeafPoint>;
     std::shared_ptr<KDNodeVector> nodes_;
     std::shared_ptr<KDLeafPointVector> points_;
+    uintptr_t source_points_addr_ = 0;
+    bool is_full_permutation_ = false;
 
 public:
     using Ptr = std::shared_ptr<KDTree>;
@@ -432,6 +434,11 @@ public:
     }
 
 private:
+    bool can_use_spatial_order(const PointType* queries, size_t query_size) const {
+        return this->is_full_permutation_ && query_size == this->points_->size() &&
+               reinterpret_cast<uintptr_t>(queries) == this->source_points_addr_;
+    }
+
     size_t get_search_work_group_size(size_t gpu_wg_cap = 128) const {
         if (this->queue.is_cpu()) {
             return this->queue.get_work_group_size();
@@ -467,6 +474,8 @@ private:
         KDTree::Ptr flatTree = std::make_shared<KDTree>(q);
         flatTree->nodes_->resize(total_nodes);
         flatTree->points_->resize(n);
+        flatTree->source_points_addr_ = reinterpret_cast<uintptr_t>(points.data());
+        flatTree->is_full_permutation_ = true;
 
         // Copy input points directly into the leaf point buffer (no temporary BuildPoint array)
         KDLeafPoint* pts_ptr = flatTree->points_->data();
@@ -491,7 +500,7 @@ private:
         return flatTree;
     }
 
-    template <size_t MAX_K, size_t MAX_DEPTH, bool ApplyTransform>
+    template <size_t MAX_K, size_t MAX_DEPTH, bool ApplyTransform, bool SpatialOrder = false>
     sycl_utils::events knn_search_async_kernel(const PointType* queries, const size_t query_size, const size_t k,
                                                KNNResult& result, const std::vector<sycl::event>& depends,
                                                const TransformMatrix& transT) const {
@@ -508,8 +517,13 @@ private:
             const auto trans_vec = eigen_utils::to_sycl_vec(transT);
 
             h.parallel_for(sycl::nd_range<1>(global_size, work_group_size), [=](sycl::nd_item<1> item) {
-                const size_t queryIdx = item.get_global_id(0);
-                if (queryIdx >= query_size) return;
+                const size_t tid = item.get_global_id(0);
+                if (tid >= query_size) return;
+
+                size_t queryIdx = tid;
+                if constexpr (SpatialOrder) {
+                    queryIdx = static_cast<size_t>(points_ptr[tid].idx);
+                }
 
                 float qx, qy, qz;
                 if constexpr (ApplyTransform) {
@@ -671,12 +685,17 @@ private:
         }
 
         if (is_identity_transform(transT)) {
-            return knn_search_async_kernel<MAX_K, MAX_DEPTH, false>(queries, query_size, k, result, depends, transT);
+            if (this->can_use_spatial_order(queries, query_size)) {
+                return knn_search_async_kernel<MAX_K, MAX_DEPTH, false, true>(queries, query_size, k, result, depends,
+                                                                              transT);
+            }
+            return knn_search_async_kernel<MAX_K, MAX_DEPTH, false, false>(queries, query_size, k, result, depends,
+                                                                           transT);
         }
-        return knn_search_async_kernel<MAX_K, MAX_DEPTH, true>(queries, query_size, k, result, depends, transT);
+        return knn_search_async_kernel<MAX_K, MAX_DEPTH, true, false>(queries, query_size, k, result, depends, transT);
     }
 
-    template <size_t MAX_K, size_t MAX_DEPTH, bool ApplyTransform>
+    template <size_t MAX_K, size_t MAX_DEPTH, bool ApplyTransform, bool SpatialOrder = false>
     sycl_utils::events radius_search_async_kernel(const PointType* queries, const size_t query_size, const size_t max_k,
                                                   const float radius, KNNResult& result,
                                                   const std::vector<sycl::event>& depends,
@@ -695,8 +714,13 @@ private:
             const float radius_sq = radius * radius;
 
             h.parallel_for(sycl::nd_range<1>(global_size, work_group_size), [=](sycl::nd_item<1> item) {
-                const size_t queryIdx = item.get_global_id(0);
-                if (queryIdx >= query_size) return;
+                const size_t tid = item.get_global_id(0);
+                if (tid >= query_size) return;
+
+                size_t queryIdx = tid;
+                if constexpr (SpatialOrder) {
+                    queryIdx = static_cast<size_t>(points_ptr[tid].idx);
+                }
 
                 float qx, qy, qz;
                 if constexpr (ApplyTransform) {
@@ -869,11 +893,15 @@ private:
         }
 
         if (is_identity_transform(transT)) {
-            return radius_search_async_kernel<MAX_K, MAX_DEPTH, false>(queries, query_size, max_k, radius, result,
-                                                                       depends, transT);
+            if (this->can_use_spatial_order(queries, query_size)) {
+                return radius_search_async_kernel<MAX_K, MAX_DEPTH, false, true>(queries, query_size, max_k, radius,
+                                                                                 result, depends, transT);
+            }
+            return radius_search_async_kernel<MAX_K, MAX_DEPTH, false, false>(queries, query_size, max_k, radius,
+                                                                              result, depends, transT);
         }
-        return radius_search_async_kernel<MAX_K, MAX_DEPTH, true>(queries, query_size, max_k, radius, result, depends,
-                                                                  transT);
+        return radius_search_async_kernel<MAX_K, MAX_DEPTH, true, false>(queries, query_size, max_k, radius, result,
+                                                                         depends, transT);
     }
 
     void remove_nodes_by_flags_impl(const shared_vector<uint8_t>& flags, const shared_vector<int32_t>& indices) {
@@ -882,6 +910,8 @@ private:
         if (flags.size() != indices.size()) {
             throw std::runtime_error("[KDTree::remove_nodes_by_flags_impl] flags and indices must have the same size.");
         }
+        this->is_full_permutation_ = false;
+        this->source_points_addr_ = 0;
         // mem_advise to device
         {
             this->queue.set_accessed_by_device(this->points_->data(), N);
