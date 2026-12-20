@@ -369,13 +369,29 @@ inline void build_tree_iterative_parallel(KDLeafPoint* pts, KDNode* nodes, uint3
     }
 }
 
-inline void insert_to_bestK_fast(NodeEntry* bestK, float dist_sq, int32_t nodeIdx, size_t k, size_t found_num) {
-    size_t insert_pos = std::min(found_num, k - 1);
-    while (insert_pos > 0 && dist_sq < bestK[insert_pos - 1].dist_sq) {
-        bestK[insert_pos] = bestK[insert_pos - 1];
-        --insert_pos;
+inline void update_bestK_max(const NodeEntry* bestK, size_t k, size_t& max_pos, float& kth_dist_sq) {
+    size_t mp = 0;
+    float md = bestK[0].dist_sq;
+    for (size_t i = 1; i < k; ++i) {
+        if (bestK[i].dist_sq > md) {
+            md = bestK[i].dist_sq;
+            mp = i;
+        }
     }
-    bestK[insert_pos] = {nodeIdx, dist_sq};
+    max_pos = mp;
+    kth_dist_sq = md;
+}
+
+inline void sort_bestK(NodeEntry* bestK, size_t count) {
+    for (size_t i = 1; i < count; ++i) {
+        const NodeEntry key = bestK[i];
+        size_t j = i;
+        while (j > 0 && bestK[j - 1].dist_sq > key.dist_sq) {
+            bestK[j] = bestK[j - 1];
+            --j;
+        }
+        bestK[j] = key;
+    }
 }
 
 }  // namespace
@@ -445,6 +461,34 @@ public:
         this->rebuild_impl(*cloud.points, leaf_threshold, num_threads);
     }
 
+    using KNNBase::knn_search;
+
+    /// @brief kNN search with explicit sort option
+    /// @param queries query points
+    /// @param k number of nearest neighbors to search
+    /// @param sorted whether to sort neighbors by ascending distance (default: false)
+    /// @return knn search result
+    KNNResult knn_search(const PointCloudShared& queries, const size_t k, bool sorted) const {
+        KNNResult result;
+        this->knn_search_async(queries, k, result, sorted).wait_and_throw();
+        return result;
+    }
+
+    /// @brief kNN search with explicit sort option
+    /// @param queries query points
+    /// @param k number of nearest neighbors to search
+    /// @param depends depends sycl events
+    /// @param transT Transform matrix applied to query points
+    /// @param sorted whether to sort neighbors by ascending distance (default: false)
+    /// @return knn search result
+    KNNResult knn_search(const PointCloudShared& queries, const size_t k,
+                         const std::vector<sycl::event>& depends, const TransformMatrix& transT,
+                         bool sorted) const {
+        KNNResult result;
+        this->knn_search_async(queries, k, result, depends, transT, sorted).wait_and_throw();
+        return result;
+    }
+
     /// @brief async kNN search
     /// @tparam MAX_K maximum of k
     /// @tparam MAX_DEPTH maximum of search depth
@@ -453,39 +497,76 @@ public:
     /// @param k number of nearest neighbors to search
     /// @param result Search result
     /// @param depends depends sycl events
+    /// @param transT Transform matrix applied to query points
+    /// @param sorted whether to sort neighbors by ascending distance (default: false)
     /// @return knn search event
     template <size_t MAX_K = 20, size_t MAX_DEPTH = 32>
     sycl_utils::events knn_search_async(const PointType* queries, const size_t query_size, const size_t k,
                                         KNNResult& result,
                                         const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
-                                        const TransformMatrix& transT = TransformMatrix::Identity()) const {
-        return knn_search_async_impl<MAX_K, MAX_DEPTH>(queries, query_size, k, result, depends, transT);
+                                        const TransformMatrix& transT = TransformMatrix::Identity(),
+                                        bool sorted = false) const {
+        return knn_search_async_impl<MAX_K, MAX_DEPTH>(queries, query_size, k, result, depends, transT, sorted);
     }
 
-    /// @brief async kNN search
+    /// @brief async kNN search (defaults to unsorted for k > 1)
     /// @param queries query points
     /// @param k number of nearest neighbors to search
     /// @param result Search result
     /// @param depends depends sycl events
+    /// @param transT Transform matrix applied to query points
     /// @return knn search event
     sycl_utils::events knn_search_async(const PointCloudShared& queries, const size_t k, KNNResult& result,
                                         const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
                                         const TransformMatrix& transT = TransformMatrix::Identity()) const override {
+        return this->knn_search_async(queries, k, result, depends, transT, false);
+    }
+
+    /// @brief async kNN search with explicit sort option
+    /// @param queries query points
+    /// @param k number of nearest neighbors to search
+    /// @param result Search result
+    /// @param sorted whether to sort neighbors by ascending distance
+    /// @return knn search event
+    sycl_utils::events knn_search_async(const PointCloudShared& queries, const size_t k, KNNResult& result,
+                                        bool sorted) const {
+        return this->knn_search_async(queries, k, result, std::vector<sycl::event>(), TransformMatrix::Identity(),
+                                      sorted);
+    }
+
+    /// @brief async kNN search with explicit sort option
+    /// @param queries query points
+    /// @param k number of nearest neighbors to search
+    /// @param result Search result
+    /// @param depends depends sycl events
+    /// @param transT Transform matrix applied to query points
+    /// @param sorted whether to sort neighbors by ascending distance
+    /// @return knn search event
+    sycl_utils::events knn_search_async(const PointCloudShared& queries, const size_t k, KNNResult& result,
+                                        const std::vector<sycl::event>& depends, const TransformMatrix& transT,
+                                        bool sorted) const {
         constexpr size_t MAX_DEPTH = 20;
         if (k == 1) {
-            return knn_search_async<1, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT);
+            return knn_search_async<1, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
+                                                  sorted);
         } else if (k <= 10) {
-            return knn_search_async<10, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT);
+            return knn_search_async<10, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
+                                                   sorted);
         } else if (k <= 20) {
-            return knn_search_async<20, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT);
+            return knn_search_async<20, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
+                                                   sorted);
         } else if (k <= 30) {
-            return knn_search_async<30, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT);
+            return knn_search_async<30, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
+                                                   sorted);
         } else if (k <= 40) {
-            return knn_search_async<40, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT);
+            return knn_search_async<40, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
+                                                   sorted);
         } else if (k <= 50) {
-            return knn_search_async<50, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT);
+            return knn_search_async<50, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
+                                                   sorted);
         } else if (k <= 100) {
-            return knn_search_async<100, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT);
+            return knn_search_async<100, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
+                                                    sorted);
         } else {
             throw std::runtime_error("[KDTree::knn_search_async] `k` is too large. not support.");
         }
@@ -500,13 +581,30 @@ public:
     /// @param radius search radius
     /// @param result Search result
     /// @param depends depends sycl events
+    /// @param transT Transform matrix applied to query points
+    /// @param sorted whether to sort neighbors by ascending distance (default: false)
     /// @return radius search event
     template <size_t MAX_K = 20, size_t MAX_DEPTH = 32>
     sycl_utils::events radius_search_async(const PointType* queries, const size_t query_size, const size_t max_k,
                                            const float radius, KNNResult& result,
                                            const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
-                                           const TransformMatrix& transT = TransformMatrix::Identity()) const {
-        return radius_search_async_impl<MAX_K, MAX_DEPTH>(queries, query_size, max_k, radius, result, depends, transT);
+                                           const TransformMatrix& transT = TransformMatrix::Identity(),
+                                           bool sorted = false) const {
+        return radius_search_async_impl<MAX_K, MAX_DEPTH>(queries, query_size, max_k, radius, result, depends, transT,
+                                                          sorted);
+    }
+
+    /// @brief async radius search with explicit sort option
+    /// @param queries query points
+    /// @param max_k maximum number of neighbors to search
+    /// @param radius search radius
+    /// @param result Search result
+    /// @param sorted whether to sort neighbors by ascending distance
+    /// @return radius search event
+    sycl_utils::events radius_search_async(const PointCloudShared& queries, const size_t max_k, const float radius,
+                                           KNNResult& result, bool sorted) const {
+        return this->radius_search_async(queries, max_k, radius, result, std::vector<sycl::event>(),
+                                         TransformMatrix::Identity(), sorted);
     }
 
     /// @brief async radius search
@@ -515,33 +613,36 @@ public:
     /// @param radius search radius
     /// @param result Search result
     /// @param depends depends sycl events
+    /// @param transT Transform matrix applied to query points
+    /// @param sorted whether to sort neighbors by ascending distance (default: false)
     /// @return radius search event
     sycl_utils::events radius_search_async(const PointCloudShared& queries, const size_t max_k, const float radius,
                                            KNNResult& result,
                                            const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
-                                           const TransformMatrix& transT = TransformMatrix::Identity()) const {
+                                           const TransformMatrix& transT = TransformMatrix::Identity(),
+                                           bool sorted = false) const {
         constexpr size_t MAX_DEPTH = 20;
         if (max_k == 1) {
             return radius_search_async<1, MAX_DEPTH>(queries.points_ptr(), queries.size(), max_k, radius, result,
-                                                     depends, transT);
+                                                     depends, transT, sorted);
         } else if (max_k <= 10) {
             return radius_search_async<10, MAX_DEPTH>(queries.points_ptr(), queries.size(), max_k, radius, result,
-                                                      depends, transT);
+                                                      depends, transT, sorted);
         } else if (max_k <= 20) {
             return radius_search_async<20, MAX_DEPTH>(queries.points_ptr(), queries.size(), max_k, radius, result,
-                                                      depends, transT);
+                                                      depends, transT, sorted);
         } else if (max_k <= 30) {
             return radius_search_async<30, MAX_DEPTH>(queries.points_ptr(), queries.size(), max_k, radius, result,
-                                                      depends, transT);
+                                                      depends, transT, sorted);
         } else if (max_k <= 40) {
             return radius_search_async<40, MAX_DEPTH>(queries.points_ptr(), queries.size(), max_k, radius, result,
-                                                      depends, transT);
+                                                      depends, transT, sorted);
         } else if (max_k <= 50) {
             return radius_search_async<50, MAX_DEPTH>(queries.points_ptr(), queries.size(), max_k, radius, result,
-                                                      depends, transT);
+                                                      depends, transT, sorted);
         } else if (max_k <= 100) {
             return radius_search_async<100, MAX_DEPTH>(queries.points_ptr(), queries.size(), max_k, radius, result,
-                                                       depends, transT);
+                                                       depends, transT, sorted);
         } else {
             throw std::runtime_error("[KDTree::radius_search_async] `max_k` is too large. not support.");
         }
@@ -644,7 +745,7 @@ private:
         this->source_points_addr_ = reinterpret_cast<uintptr_t>(points.data());
     }
 
-    template <size_t MAX_K, size_t MAX_DEPTH, bool ApplyTransform, bool SpatialOrder = false>
+    template <size_t MAX_K, size_t MAX_DEPTH, bool ApplyTransform, bool SpatialOrder = false, bool Sorted = false>
     sycl_utils::events knn_search_async_kernel(const PointType* queries, const size_t query_size, const size_t k,
                                                KNNResult& result, const std::vector<sycl::event>& depends,
                                                const TransformMatrix& transT) const {
@@ -737,6 +838,7 @@ private:
 
                     float kth_dist_sq = std::numeric_limits<float>::max();
                     size_t found_num = 0;
+                    size_t max_pos = 0;
 
                     int32_t nodeIdx = (nodeCount > 0) ? 0 : -1;
                     while (nodeIdx >= 0) {
@@ -768,9 +870,15 @@ private:
                             const float dz = qz - member.z;
                             const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
                             if (dist_sq < kth_dist_sq) {
-                                insert_to_bestK_fast(bestK, dist_sq, member.idx, k, found_num);
-                                if (found_num < k) ++found_num;
-                                if (found_num == k) kth_dist_sq = bestK[k - 1].dist_sq;
+                                if (found_num < k) {
+                                    bestK[found_num++] = {member.idx, dist_sq};
+                                    if (found_num == k) {
+                                        update_bestK_max(bestK, k, max_pos, kth_dist_sq);
+                                    }
+                                } else {
+                                    bestK[max_pos] = {member.idx, dist_sq};
+                                    update_bestK_max(bestK, k, max_pos, kth_dist_sq);
+                                }
                             }
                         }
 
@@ -782,6 +890,10 @@ private:
                                 nodeIdx = next.nodeIdx;
                             }
                         }
+                    }
+
+                    if constexpr (Sorted) {
+                        sort_bestK(bestK, found_num);
                     }
 
                     for (size_t i = 0; i < k; ++i) {
@@ -805,7 +917,8 @@ private:
     sycl_utils::events knn_search_async_impl(const PointType* queries, const size_t query_size, const size_t k,
                                              KNNResult& result,
                                              const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
-                                             const TransformMatrix& transT = TransformMatrix::Identity()) const {
+                                             const TransformMatrix& transT = TransformMatrix::Identity(),
+                                             bool sorted = false) const {
         if (query_size == 0 || k == 0) {
             this->prepare_result(result, 0, 0);
             return sycl_utils::events();
@@ -816,18 +929,46 @@ private:
 
         this->prepare_result(result, query_size, k);
 
-        if (is_identity_transform(transT)) {
-            if (this->can_use_spatial_order(queries, query_size)) {
-                return knn_search_async_kernel<MAX_K, MAX_DEPTH, false, true>(queries, query_size, k, result, depends,
-                                                                              transT);
+        const bool apply_transform = !is_identity_transform(transT);
+        const bool spatial_order = !apply_transform && this->can_use_spatial_order(queries, query_size);
+        if constexpr (MAX_K == 1) {
+            if (apply_transform) {
+                return knn_search_async_kernel<MAX_K, MAX_DEPTH, true, false, false>(queries, query_size, k, result,
+                                                                                     depends, transT);
             }
-            return knn_search_async_kernel<MAX_K, MAX_DEPTH, false, false>(queries, query_size, k, result, depends,
-                                                                           transT);
+            if (spatial_order) {
+                return knn_search_async_kernel<MAX_K, MAX_DEPTH, false, true, false>(queries, query_size, k, result,
+                                                                                     depends, transT);
+            }
+            return knn_search_async_kernel<MAX_K, MAX_DEPTH, false, false, false>(queries, query_size, k, result,
+                                                                                  depends, transT);
+        } else {
+            if (apply_transform) {
+                if (sorted) {
+                    return knn_search_async_kernel<MAX_K, MAX_DEPTH, true, false, true>(queries, query_size, k, result,
+                                                                                        depends, transT);
+                }
+                return knn_search_async_kernel<MAX_K, MAX_DEPTH, true, false, false>(queries, query_size, k, result,
+                                                                                     depends, transT);
+            }
+            if (spatial_order) {
+                if (sorted) {
+                    return knn_search_async_kernel<MAX_K, MAX_DEPTH, false, true, true>(queries, query_size, k, result,
+                                                                                        depends, transT);
+                }
+                return knn_search_async_kernel<MAX_K, MAX_DEPTH, false, true, false>(queries, query_size, k, result,
+                                                                                     depends, transT);
+            }
+            if (sorted) {
+                return knn_search_async_kernel<MAX_K, MAX_DEPTH, false, false, true>(queries, query_size, k, result,
+                                                                                     depends, transT);
+            }
+            return knn_search_async_kernel<MAX_K, MAX_DEPTH, false, false, false>(queries, query_size, k, result,
+                                                                                  depends, transT);
         }
-        return knn_search_async_kernel<MAX_K, MAX_DEPTH, true, false>(queries, query_size, k, result, depends, transT);
     }
 
-    template <size_t MAX_K, size_t MAX_DEPTH, bool ApplyTransform, bool SpatialOrder = false>
+    template <size_t MAX_K, size_t MAX_DEPTH, bool ApplyTransform, bool SpatialOrder = false, bool Sorted = false>
     sycl_utils::events radius_search_async_kernel(const PointType* queries, const size_t query_size, const size_t max_k,
                                                   const float radius, KNNResult& result,
                                                   const std::vector<sycl::event>& depends,
@@ -927,6 +1068,7 @@ private:
                     float kth_dist_sq = std::numeric_limits<float>::max();
                     float limit_dist_sq = radius_sq;
                     size_t found_num = 0;
+                    size_t max_pos = 0;
 
                     int32_t nodeIdx = (nodeCount > 0) ? 0 : -1;
                     while (nodeIdx >= 0) {
@@ -960,10 +1102,15 @@ private:
                             const float dz = qz - member.z;
                             const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
                             if (dist_sq <= limit_dist_sq && (found_num < max_k || dist_sq < kth_dist_sq)) {
-                                insert_to_bestK_fast(bestK, dist_sq, member.idx, max_k, found_num);
-                                if (found_num < max_k) ++found_num;
-                                if (found_num == max_k) {
-                                    kth_dist_sq = bestK[max_k - 1].dist_sq;
+                                if (found_num < max_k) {
+                                    bestK[found_num++] = {member.idx, dist_sq};
+                                    if (found_num == max_k) {
+                                        update_bestK_max(bestK, max_k, max_pos, kth_dist_sq);
+                                        limit_dist_sq = sycl::fmin(kth_dist_sq, radius_sq);
+                                    }
+                                } else {
+                                    bestK[max_pos] = {member.idx, dist_sq};
+                                    update_bestK_max(bestK, max_k, max_pos, kth_dist_sq);
                                     limit_dist_sq = sycl::fmin(kth_dist_sq, radius_sq);
                                 }
                             }
@@ -978,6 +1125,10 @@ private:
                                 nodeIdx = next.nodeIdx;
                             }
                         }
+                    }
+
+                    if constexpr (Sorted) {
+                        sort_bestK(bestK, found_num);
                     }
 
                     for (size_t i = 0; i < max_k; ++i) {
@@ -1001,7 +1152,8 @@ private:
     sycl_utils::events radius_search_async_impl(const PointType* queries, const size_t query_size, const size_t max_k,
                                                 const float radius, KNNResult& result,
                                                 const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
-                                                const TransformMatrix& transT = TransformMatrix::Identity()) const {
+                                                const TransformMatrix& transT = TransformMatrix::Identity(),
+                                                bool sorted = false) const {
         if (query_size == 0 || max_k == 0) {
             this->prepare_result(result, 0, 0);
             return sycl_utils::events();
@@ -1012,16 +1164,43 @@ private:
 
         this->prepare_result(result, query_size, max_k);
 
-        if (is_identity_transform(transT)) {
-            if (this->can_use_spatial_order(queries, query_size)) {
-                return radius_search_async_kernel<MAX_K, MAX_DEPTH, false, true>(queries, query_size, max_k, radius,
-                                                                                 result, depends, transT);
+        const bool apply_transform = !is_identity_transform(transT);
+        const bool spatial_order = !apply_transform && this->can_use_spatial_order(queries, query_size);
+        if constexpr (MAX_K == 1) {
+            if (apply_transform) {
+                return radius_search_async_kernel<MAX_K, MAX_DEPTH, true, false, false>(queries, query_size, max_k,
+                                                                                        radius, result, depends, transT);
             }
-            return radius_search_async_kernel<MAX_K, MAX_DEPTH, false, false>(queries, query_size, max_k, radius,
-                                                                              result, depends, transT);
+            if (spatial_order) {
+                return radius_search_async_kernel<MAX_K, MAX_DEPTH, false, true, false>(queries, query_size, max_k,
+                                                                                        radius, result, depends, transT);
+            }
+            return radius_search_async_kernel<MAX_K, MAX_DEPTH, false, false, false>(queries, query_size, max_k,
+                                                                                     radius, result, depends, transT);
+        } else {
+            if (apply_transform) {
+                if (sorted) {
+                    return radius_search_async_kernel<MAX_K, MAX_DEPTH, true, false, true>(
+                        queries, query_size, max_k, radius, result, depends, transT);
+                }
+                return radius_search_async_kernel<MAX_K, MAX_DEPTH, true, false, false>(
+                    queries, query_size, max_k, radius, result, depends, transT);
+            }
+            if (spatial_order) {
+                if (sorted) {
+                    return radius_search_async_kernel<MAX_K, MAX_DEPTH, false, true, true>(
+                        queries, query_size, max_k, radius, result, depends, transT);
+                }
+                return radius_search_async_kernel<MAX_K, MAX_DEPTH, false, true, false>(
+                    queries, query_size, max_k, radius, result, depends, transT);
+            }
+            if (sorted) {
+                return radius_search_async_kernel<MAX_K, MAX_DEPTH, false, false, true>(
+                    queries, query_size, max_k, radius, result, depends, transT);
+            }
+            return radius_search_async_kernel<MAX_K, MAX_DEPTH, false, false, false>(
+                queries, query_size, max_k, radius, result, depends, transT);
         }
-        return radius_search_async_kernel<MAX_K, MAX_DEPTH, true, false>(queries, query_size, max_k, radius, result,
-                                                                         depends, transT);
     }
 };
 

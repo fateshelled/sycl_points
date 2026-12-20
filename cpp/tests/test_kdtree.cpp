@@ -616,3 +616,65 @@ TEST_F(KDTreeTest, BuildWithCustomThreadCounts) {
     }
 }
 
+TEST_F(KDTreeTest, SortedOptionMatchesAscendingOrderAndUnsortedSet) {
+    auto verify_sorted_order = [](const sycl_points::algorithms::knn::KNNResult& res, size_t k) {
+        for (size_t i = 0; i < res.query_size; ++i) {
+            bool seen_invalid = false;
+            float prev_dist = -1.0f;
+            for (size_t j = 0; j < k; ++j) {
+                const int32_t idx = (*res.indices)[i * k + j];
+                const float d = (*res.distances)[i * k + j];
+                if (idx < 0) {
+                    seen_invalid = true;
+                    EXPECT_EQ(d, std::numeric_limits<float>::max());
+                } else {
+                    EXPECT_FALSE(seen_invalid) << "Valid entry after invalid slot at query " << i << ", slot " << j;
+                    if (j > 0) {
+                        EXPECT_LE(prev_dist, d) << "Distances not ascending at query " << i << ", slot " << j;
+                    }
+                    prev_dist = d;
+                }
+            }
+        }
+    };
+
+    for (const size_t k : {size_t{10}, size_t{20}}) {
+        const auto bf_cross = sycl_points::algorithms::knn::knn_search_bruteforce(*queue, *query_cloud, *target_cloud, k);
+        const auto res_unsorted = kdtree->knn_search(*query_cloud, k);
+        const auto res_sorted = kdtree->knn_search(*query_cloud, k, true);
+        compareKNNResults(res_unsorted, bf_cross, k);
+        compareKNNResults(res_sorted, bf_cross, k);
+        verify_sorted_order(res_sorted, k);
+
+        // Also test SpatialOrder + Sorted=true path
+        const auto bf_self = sycl_points::algorithms::knn::knn_search_bruteforce(*queue, *target_cloud, *target_cloud, k);
+        const auto self_sorted = kdtree->knn_search(*target_cloud, k, true);
+        compareKNNResults(self_sorted, bf_self, k);
+        verify_sorted_order(self_sorted, k);
+    }
+
+    // Test radius_search_async sorted=false (default) and sorted=true with partial fills
+    const size_t max_k = 10;
+    const float radius = 3.0f;
+    const auto bf_rad = bruteForceRadiusSearch(*query_cloud, *target_cloud, max_k, radius);
+
+    sycl_points::algorithms::knn::KNNResult rad_unsorted;
+    kdtree->radius_search_async(*query_cloud, max_k, radius, rad_unsorted).wait_and_throw();
+    compareRadiusResults(rad_unsorted, bf_rad, max_k);
+    for (size_t i = 0; i < rad_unsorted.query_size; ++i) {
+        bool seen_invalid = false;
+        for (size_t j = 0; j < max_k; ++j) {
+            if ((*rad_unsorted.indices)[i * max_k + j] < 0) {
+                seen_invalid = true;
+            } else {
+                EXPECT_FALSE(seen_invalid) << "Unsorted radius result not packed at query " << i << ", slot " << j;
+            }
+        }
+    }
+
+    sycl_points::algorithms::knn::KNNResult rad_sorted;
+    kdtree->radius_search_async(*query_cloud, max_k, radius, rad_sorted, true).wait_and_throw();
+    compareRadiusResults(rad_sorted, bf_rad, max_k);
+    verify_sorted_order(rad_sorted, max_k);
+}
+
