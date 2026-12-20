@@ -686,8 +686,8 @@ private:
         }
 
         cloud.resize_covs(N);
-        this->scratch_tree_.rebuild(*cloud.points, this->tree_workspace_);
-        auto knn_events = this->scratch_tree_.knn_search_async(cloud, k, this->covariance_knn_result_);
+        auto tree = algorithms::knn::KDTree::build(this->queue_, cloud);
+        auto knn_events = tree->knn_search_async(cloud, k, this->covariance_knn_result_);
         algorithms::covariance::estimate_async(this->covariance_knn_result_, cloud, knn_events.evs).wait_and_throw();
     }
 
@@ -964,8 +964,8 @@ private:
             return make_fallback_edge();
         }
 
-        this->scratch_tree_.rebuild(*target_cloud->points, this->tree_workspace_);
-        return this->register_submap_pair(from_id, to_id, *from_cloud, *target_cloud, this->scratch_tree_,
+        auto target_tree = algorithms::knn::KDTree::build(this->queue_, *target_cloud);
+        return this->register_submap_pair(from_id, to_id, *from_cloud, *target_cloud, *target_tree,
                                           odom_relative, MappingEdge::Kind::GICP);
     }
 
@@ -1207,8 +1207,6 @@ private:
     algorithms::filter::VoxelGrid registration_voxel_grid_;
     mutable algorithms::filter::VoxelGrid map_voxel_grid_;
     algorithms::registration::Registration registration_;
-    algorithms::knn::KDTree scratch_tree_{this->queue_};
-    algorithms::knn::KDTree::BuildWorkspace tree_workspace_;
     algorithms::knn::KNNResult covariance_knn_result_;
 
     std::unique_ptr<algorithms::mapping::OccupancyGridMap> map_a_;

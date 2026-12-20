@@ -147,11 +147,6 @@ private:
 
 public:
     using Ptr = std::shared_ptr<KDTree>;
-    struct BuildWorkspace {
-        std::vector<FlatKDNode> nodes;
-        std::vector<uint32_t> indices;
-        std::vector<BuildTask> tasks;
-    };
     sycl_utils::DeviceQueue queue;
 
     /// @brief Constructor
@@ -170,10 +165,7 @@ public:
     /// @return KDTree shared_ptr
     static KDTree::Ptr build(const sycl_utils::DeviceQueue& q, const PointContainerShared& points,
                              size_t leaf_threshold = 16) {
-        auto result = std::make_shared<KDTree>(q);
-        BuildWorkspace workspace;
-        result->rebuild(points, workspace, leaf_threshold);
-        return result;
+        return KDTree::build_impl(q, points, leaf_threshold);
     }
 
     /// @brief Build KDTree
@@ -183,7 +175,7 @@ public:
     /// @return KDTree shared_ptr
     static KDTree::Ptr build(const sycl_utils::DeviceQueue& q, const PointCloudShared& cloud,
                              size_t leaf_threshold = 16) {
-        return KDTree::build(q, *cloud.points, leaf_threshold);
+        return KDTree::build_impl(q, *cloud.points, leaf_threshold);
     }
 
     /// @brief async kNN search
@@ -292,27 +284,31 @@ public:
         this->remove_nodes_by_flags_impl(flags, indices);
     }
 
-    /// @pre Wait for all searches on this tree to finish before you call this function.
-    void rebuild(const PointContainerShared& points, BuildWorkspace& workspace, size_t leaf_threshold = 16) {
+private:
+    /// @brief Build KDTree
+    /// @param q SYCL queue
+    /// @param points Point Container
+    /// @param leaf_threshold The maximum number of points in a leaf node.
+    /// @return KDTree shared_ptr
+    static KDTree::Ptr build_impl(const sycl_utils::DeviceQueue& q, const PointContainerShared& points,
+                                  size_t leaf_threshold = 16) {
         const size_t n = points.size();
 
         if (n == 0) {
-            this->tree_->clear();
-            return;
+            KDTree::Ptr flatTree = std::make_shared<KDTree>(q);
+            flatTree->tree_->resize(0);
+            return flatTree;
         }
-
-        auto& tree = workspace.nodes;
 
         // Estimate tree size with some margin
         const size_t estimatedSize = n * 2;
-        tree.resize(estimatedSize);
+        std::vector<FlatKDNode> tree(estimatedSize);
 
-        auto& globalIndices = workspace.indices;
-        globalIndices.resize(n);
+        std::vector<uint32_t> globalIndices(n);
         std::iota(globalIndices.begin(), globalIndices.end(), 0);
 
-        auto& taskStack = workspace.tasks;
-        taskStack.clear();
+        std::vector<BuildTask> taskStack;
+        taskStack.reserve(n);
         // Add the first task to the stack
         taskStack.emplace_back((uint32_t)0, (uint32_t)0, (uint32_t)(n - 1));
 
@@ -410,11 +406,11 @@ public:
         }
 
         // Trim the tree to actual used size
-        this->tree_->resize(nextNodeIdx);
-        std::copy_n(tree.begin(), nextNodeIdx, this->tree_->begin());
+        KDTree::Ptr flatTree = std::make_shared<KDTree>(q);
+        flatTree->tree_->resize(nextNodeIdx);
+        std::copy_n(tree.begin(), nextNodeIdx, flatTree->tree_->begin());
+        return flatTree;
     }
-
-private:
     /// @brief async kNN search
     /// @tparam MAX_K maximum of k
     /// @tparam MAX_DEPTH maximum of search depth
