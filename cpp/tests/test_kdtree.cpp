@@ -585,3 +585,34 @@ TEST_F(KDTreeTest, RadiusSearchFillsInvalidEntries) {
     compareRadiusResults(kdtree_result, bruteforce_result, max_k);
 }
 
+TEST_F(KDTreeTest, BuildWithCustomThreadCounts) {
+    const size_t n = 5000;
+    const size_t q_size = 200;
+    const size_t k = 10;
+
+    sycl_points::PointCloudCPU target_cpu;
+    target_cpu.points->resize(n);
+    generateRandomPoints(target_cpu.points, n, point_range);
+
+    sycl_points::PointCloudCPU query_cpu;
+    query_cpu.points->resize(q_size);
+    generateRandomPoints(query_cpu.points, q_size, point_range);
+
+    const sycl_points::PointCloudShared target(*queue, target_cpu);
+    const sycl_points::PointCloudShared query(*queue, query_cpu);
+    const auto bf_result = sycl_points::algorithms::knn::knn_search_bruteforce(*queue, query, target, k);
+
+    sycl_points::algorithms::knn::KDTree reusable_tree(*queue);
+    const std::vector<size_t> thread_counts = {0, 1, 2, 3, 4, 6, 8, 64};
+
+    for (const size_t nt : thread_counts) {
+        auto built_tree = sycl_points::algorithms::knn::KDTree::build(*queue, target, 16, nt);
+        const auto built_res = built_tree->knn_search(query, k);
+        compareKNNResults(built_res, bf_result, k);
+
+        reusable_tree.rebuild(target, 16, nt);
+        const auto rebuilt_res = reusable_tree.knn_search(query, k);
+        compareKNNResults(rebuilt_res, bf_result, k);
+    }
+}
+

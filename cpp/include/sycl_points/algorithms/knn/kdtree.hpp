@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -191,59 +193,180 @@ inline void partition_by_axis(KDLeafPoint* points, uint32_t start, uint32_t mid,
     }
 }
 
-// Build a subtree in strict DFS pre-order so left_child == my_idx + 1.
-// Returns the next unused node index immediately following this subtree.
-inline uint32_t build_subtree_recursive(KDLeafPoint* pts, KDNode* nodes, uint32_t my_idx, uint32_t start, uint32_t end,
-                                        size_t leaf_threshold) {
-    const uint32_t size = end - start + 1;
-    if (size <= leaf_threshold) {
-        nodes[my_idx].leaf_start = start;
-        nodes[my_idx].meta = (size << 2) | LEAF_TAG;
-        return my_idx + 1;
+struct BuildTask {
+    uint32_t start;
+    uint32_t end;
+    uint32_t right_parent;
+};
+
+struct SubtreeTask {
+    uint32_t node_idx;
+    uint32_t start;
+    uint32_t end;
+};
+
+// Build a subtree iteratively in strict DFS pre-order so left_child == my_idx + 1.
+inline void build_subtree_iterative(KDLeafPoint* pts, KDNode* nodes, uint32_t root_idx, uint32_t start, uint32_t end,
+                                    size_t leaf_threshold) {
+    constexpr uint32_t NO_PARENT = std::numeric_limits<uint32_t>::max();
+    // n < 2^30 with balanced index-median splitting bounds tree height to 30 (max stack usage <= 31).
+    constexpr uint32_t MAX_BUILD_STACK_DEPTH = 64;
+    BuildTask stack[MAX_BUILD_STACK_DEPTH];
+    uint32_t sp = 0;
+    uint32_t next_idx = root_idx;
+
+    stack[sp++] = {start, end, NO_PARENT};
+
+    while (sp > 0) {
+        const BuildTask task = stack[--sp];
+        const uint32_t my_idx = next_idx++;
+        if (task.right_parent != NO_PARENT) {
+            nodes[task.right_parent].meta |= (my_idx << 2);
+        }
+
+        const uint32_t size = task.end - task.start + 1;
+        if (size <= leaf_threshold) {
+            nodes[my_idx].leaf_start = task.start;
+            nodes[my_idx].meta = (size << 2) | LEAF_TAG;
+            continue;
+        }
+
+        const uint8_t axis = find_axis_range_split(pts, task.start, task.end);
+        const uint32_t mid = task.start + size / 2;
+        partition_by_axis(pts, task.start, mid, task.end, axis);
+
+        nodes[my_idx].split_val = leaf_coord(pts[mid], axis);
+        nodes[my_idx].meta = static_cast<uint32_t>(axis);
+
+        if (sp + 2 > MAX_BUILD_STACK_DEPTH) {
+            throw std::overflow_error("[KDTree::build_subtree_iterative] build stack depth overflow.");
+        }
+
+        // Push right child first so left child is popped and assigned my_idx + 1 immediately.
+        stack[sp++] = {mid, task.end, my_idx};
+        stack[sp++] = {task.start, mid - 1, NO_PARENT};
     }
-
-    const uint8_t axis = find_axis_range_split(pts, start, end);
-    const uint32_t mid = start + size / 2;
-    partition_by_axis(pts, start, mid, end, axis);
-    const float split_val = leaf_coord(pts[mid], axis);
-
-    const uint32_t right_idx = build_subtree_recursive(pts, nodes, my_idx + 1, start, mid - 1, leaf_threshold);
-    nodes[my_idx].split_val = split_val;
-    nodes[my_idx].meta = (right_idx << 2) | static_cast<uint32_t>(axis);
-    return build_subtree_recursive(pts, nodes, right_idx, mid, end, leaf_threshold);
 }
 
-inline void build_subtree_fork_join(KDLeafPoint* pts, KDNode* nodes, uint32_t my_idx, uint32_t start, uint32_t end,
-                                    size_t leaf_threshold, int remaining_depth) {
-    const uint32_t size = end - start + 1;
-    if (remaining_depth <= 0 || size <= leaf_threshold) {
-        build_subtree_recursive(pts, nodes, my_idx, start, end, leaf_threshold);
+inline size_t resolve_build_thread_count(size_t n, size_t leaf_threshold, size_t num_threads) {
+    if (n <= leaf_threshold || n < 2048 || num_threads == 1) {
+        return 1;
+    }
+
+    size_t target = num_threads;
+    if (target == 0) {
+        const unsigned int hw_threads = std::thread::hardware_concurrency();
+        if (n >= 16384 && hw_threads >= 8) {
+            target = 8;
+        } else if (hw_threads >= 4) {
+            target = 4;
+        } else if (hw_threads >= 2) {
+            target = 2;
+        } else {
+            return 1;
+        }
+    }
+
+    constexpr size_t MIN_POINTS_PER_THREAD = 512;
+    const size_t max_useful = std::max<size_t>(1, n / std::max<size_t>(MIN_POINTS_PER_THREAD, leaf_threshold * 2));
+    return std::max<size_t>(1, std::min(target, max_useful));
+}
+
+inline void build_tree_iterative_parallel(KDLeafPoint* pts, KDNode* nodes, uint32_t n, size_t leaf_threshold,
+                                          size_t worker_count) {
+    if (worker_count <= 1) {
+        build_subtree_iterative(pts, nodes, 0, 0, n - 1, leaf_threshold);
         return;
     }
 
-    const uint8_t axis = find_axis_range_split(pts, start, end);
-    const uint32_t mid = start + size / 2;
-    partition_by_axis(pts, start, mid, end, axis);
-    const float split_val = leaf_coord(pts[mid], axis);
+    std::vector<SubtreeTask> tasks;
+    tasks.reserve(worker_count * 2);
+    tasks.push_back({0, 0, n - 1});
 
-    const uint32_t left_size = mid - start;
-    const uint32_t left_nodes = static_cast<uint32_t>(count_kd_nodes_split(left_size, leaf_threshold));
-    const uint32_t left_idx = my_idx + 1;
-    const uint32_t right_idx = left_idx + left_nodes;
+    size_t head = 0;
+    while ((tasks.size() - head) < worker_count && head < tasks.size()) {
+        const SubtreeTask task = tasks[head];
+        const uint32_t size = task.end - task.start + 1;
+        if (size <= leaf_threshold) {
+            break;
+        }
+        ++head;
 
-    nodes[my_idx].split_val = split_val;
-    nodes[my_idx].meta = (right_idx << 2) | static_cast<uint32_t>(axis);
+        const uint8_t axis = find_axis_range_split(pts, task.start, task.end);
+        const uint32_t mid = task.start + size / 2;
+        partition_by_axis(pts, task.start, mid, task.end, axis);
+        const float split_val = leaf_coord(pts[mid], axis);
 
-    std::thread left_thread([&]() {
-        build_subtree_fork_join(pts, nodes, left_idx, start, mid - 1, leaf_threshold, remaining_depth - 1);
-    });
+        const uint32_t left_size = mid - task.start;
+        const uint32_t left_nodes = static_cast<uint32_t>(count_kd_nodes_split(left_size, leaf_threshold));
+        const uint32_t left_idx = task.node_idx + 1;
+        const uint32_t right_idx = left_idx + left_nodes;
+
+        nodes[task.node_idx].split_val = split_val;
+        nodes[task.node_idx].meta = (right_idx << 2) | static_cast<uint32_t>(axis);
+
+        tasks.push_back({left_idx, task.start, mid - 1});
+        tasks.push_back({right_idx, mid, task.end});
+    }
+
+    const size_t num_tasks = tasks.size() - head;
+    if (num_tasks <= 1) {
+        if (num_tasks == 1) {
+            const SubtreeTask& t = tasks[head];
+            build_subtree_iterative(pts, nodes, t.node_idx, t.start, t.end, leaf_threshold);
+        }
+        return;
+    }
+
+    std::exception_ptr worker_exception = nullptr;
+    std::mutex exception_mutex;
+    std::vector<std::thread> workers;
+    workers.reserve(num_tasks - 1);
+    size_t fallback_start = num_tasks;
+
+    for (size_t t = 1; t < num_tasks; ++t) {
+        const SubtreeTask task = tasks[head + t];
+        try {
+            workers.emplace_back([pts, nodes, task, leaf_threshold, &worker_exception, &exception_mutex]() {
+                try {
+                    build_subtree_iterative(pts, nodes, task.node_idx, task.start, task.end, leaf_threshold);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(exception_mutex);
+                    if (!worker_exception) {
+                        worker_exception = std::current_exception();
+                    }
+                }
+            });
+        } catch (const std::system_error&) {
+            fallback_start = t;
+            break;
+        }
+    }
+
+    auto join_workers = [&]() {
+        for (auto& w : workers) {
+            if (w.joinable()) {
+                w.join();
+            }
+        }
+    };
+
     try {
-        build_subtree_fork_join(pts, nodes, right_idx, mid, end, leaf_threshold, remaining_depth - 1);
+        const SubtreeTask& main_task = tasks[head];
+        build_subtree_iterative(pts, nodes, main_task.node_idx, main_task.start, main_task.end, leaf_threshold);
+        for (size_t t = fallback_start; t < num_tasks; ++t) {
+            const SubtreeTask& fb_task = tasks[head + t];
+            build_subtree_iterative(pts, nodes, fb_task.node_idx, fb_task.start, fb_task.end, leaf_threshold);
+        }
     } catch (...) {
-        left_thread.join();
+        join_workers();
         throw;
     }
-    left_thread.join();
+    join_workers();
+
+    if (worker_exception) {
+        std::rethrow_exception(worker_exception);
+    }
 }
 
 inline void insert_to_bestK_fast(NodeEntry* bestK, float dist_sq, int32_t nodeIdx, size_t k, size_t found_num) {
@@ -284,11 +407,12 @@ public:
     /// @param q SYCL queue
     /// @param points Point Container
     /// @param leaf_threshold The maximum number of points in a leaf node.
+    /// @param num_threads Maximum number of CPU threads for building (0 = auto)
     /// @return KDTree shared_ptr
     static KDTree::Ptr build(const sycl_utils::DeviceQueue& q, const PointContainerShared& points,
-                             size_t leaf_threshold = 16) {
+                             size_t leaf_threshold = 16, size_t num_threads = 0) {
         auto tree = std::make_shared<KDTree>(q);
-        tree->rebuild(points, leaf_threshold);
+        tree->rebuild(points, leaf_threshold, num_threads);
         return tree;
     }
 
@@ -296,26 +420,29 @@ public:
     /// @param q SYCL queue
     /// @param cloud Point Cloud
     /// @param leaf_threshold The maximum number of points in a leaf node.
+    /// @param num_threads Maximum number of CPU threads for building (0 = auto)
     /// @return KDTree shared_ptr
     static KDTree::Ptr build(const sycl_utils::DeviceQueue& q, const PointCloudShared& cloud,
-                             size_t leaf_threshold = 16) {
-        return KDTree::build(q, *cloud.points, leaf_threshold);
+                             size_t leaf_threshold = 16, size_t num_threads = 0) {
+        return KDTree::build(q, *cloud.points, leaf_threshold, num_threads);
     }
 
     /// @brief Rebuild KDTree reusing existing USM storage.
     /// @pre Wait for all searches on this tree to finish before calling this function.
     /// @param points Point Container
     /// @param leaf_threshold The maximum number of points in a leaf node.
-    void rebuild(const PointContainerShared& points, size_t leaf_threshold = 16) {
-        this->rebuild_impl(points, leaf_threshold);
+    /// @param num_threads Maximum number of CPU threads for building (0 = auto)
+    void rebuild(const PointContainerShared& points, size_t leaf_threshold = 16, size_t num_threads = 0) {
+        this->rebuild_impl(points, leaf_threshold, num_threads);
     }
 
     /// @brief Rebuild KDTree reusing existing USM storage.
     /// @pre Wait for all searches on this tree to finish before calling this function.
     /// @param cloud Point Cloud
     /// @param leaf_threshold The maximum number of points in a leaf node.
-    void rebuild(const PointCloudShared& cloud, size_t leaf_threshold = 16) {
-        this->rebuild_impl(*cloud.points, leaf_threshold);
+    /// @param num_threads Maximum number of CPU threads for building (0 = auto)
+    void rebuild(const PointCloudShared& cloud, size_t leaf_threshold = 16, size_t num_threads = 0) {
+        this->rebuild_impl(*cloud.points, leaf_threshold, num_threads);
     }
 
     /// @brief async kNN search
@@ -475,7 +602,7 @@ private:
     }
 
     /// @brief Rebuild split-layout KDTree directly in USM shared memory
-    void rebuild_impl(const PointContainerShared& points, size_t leaf_threshold = 16) {
+    void rebuild_impl(const PointContainerShared& points, size_t leaf_threshold = 16, size_t num_threads = 0) {
         const size_t n = points.size();
         if (n == 0) {
             this->nodes_->clear();
@@ -504,19 +631,16 @@ private:
             pts_ptr[i] = KDLeafPoint{pt[0], pt[1], pt[2], static_cast<int32_t>(i)};
         }
 
-        // Select fork-join parallelism depth based on point count and available hardware threads
-        const unsigned int hw_threads = std::thread::hardware_concurrency();
-        int split_depth = 0;
-        if (n >= 16384 && hw_threads >= 8) {
-            split_depth = 3;  // 8-way parallel
-        } else if (n >= 2048 && hw_threads >= 4) {
-            split_depth = 2;  // 4-way parallel
-        } else if (n >= 2048 && hw_threads >= 2) {
-            split_depth = 1;  // 2-way parallel
+        const size_t worker_count = resolve_build_thread_count(n, effective_leaf_threshold, num_threads);
+        try {
+            build_tree_iterative_parallel(pts_ptr, this->nodes_->data(), static_cast<uint32_t>(n),
+                                          effective_leaf_threshold, worker_count);
+        } catch (...) {
+            this->nodes_->clear();
+            this->points_->clear();
+            this->source_points_addr_ = 0;
+            throw;
         }
-
-        build_subtree_fork_join(pts_ptr, this->nodes_->data(), 0, 0, static_cast<uint32_t>(n - 1),
-                                effective_leaf_threshold, split_depth);
         this->source_points_addr_ = reinterpret_cast<uintptr_t>(points.data());
     }
 
