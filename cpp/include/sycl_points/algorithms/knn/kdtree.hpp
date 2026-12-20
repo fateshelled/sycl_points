@@ -275,7 +275,7 @@ public:
     /// @return knn search event
     sycl_utils::events knn_search_async(const PointCloudShared& queries, const size_t k, KNNResult& result,
                                         const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
-                                        const TransformMatrix& transT = TransformMatrix::Identity()) const {
+                                        const TransformMatrix& transT = TransformMatrix::Identity()) const override {
         constexpr size_t MAX_DEPTH = 20;
         if (k == 1) {
             return knn_search_async<1, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT);
@@ -607,7 +607,7 @@ private:
 
                         while (nodeIdx < 0 && farStackPtr > 0) {
                             const NodeEntry next = farStack[--farStackPtr];
-                            if (next.dist_sq <= best_dist_sq) {
+                            if (next.dist_sq < best_dist_sq) {
                                 nodeIdx = next.nodeIdx;
                             }
                         }
@@ -673,7 +673,7 @@ private:
 
                         while (nodeIdx < 0 && farStackPtr > 0) {
                             const NodeEntry next = farStack[--farStackPtr];
-                            if (next.dist_sq <= kth_dist_sq) {
+                            if (next.dist_sq < kth_dist_sq) {
                                 nodeIdx = next.nodeIdx;
                             }
                         }
@@ -811,7 +811,9 @@ private:
                             const int32_t furtherNode = (axisDistance <= 0.0f) ? node.right : node.left;
                             const float splitDistSq = axisDistance * axisDistance;
 
-                            if (splitDistSq <= limit_dist_sq && furtherNode >= 0 &&
+                            const bool searchFurther =
+                                (best_idx >= 0) ? (splitDistSq < limit_dist_sq) : (splitDistSq <= limit_dist_sq);
+                            if (searchFurther && furtherNode >= 0 &&
                                 static_cast<size_t>(furtherNode) < treeSize &&
                                 farStackPtr < static_cast<int32_t>(MAX_DEPTH)) {
                                 farStack[farStackPtr++] = {furtherNode, splitDistSq};
@@ -822,7 +824,7 @@ private:
 
                         while (nodeIdx < 0 && farStackPtr > 0) {
                             const NodeEntry next = farStack[--farStackPtr];
-                            if (next.dist_sq <= limit_dist_sq) {
+                            if ((best_idx >= 0) ? (next.dist_sq < limit_dist_sq) : (next.dist_sq <= limit_dist_sq)) {
                                 nodeIdx = next.nodeIdx;
                             }
                         }
@@ -884,7 +886,9 @@ private:
                             const int32_t furtherNode = (axisDistance <= 0.0f) ? node.right : node.left;
                             const float splitDistSq = axisDistance * axisDistance;
 
-                            if (splitDistSq <= limit_dist_sq && furtherNode >= 0 &&
+                            const bool searchFurther =
+                                (found_num == max_k) ? (splitDistSq < limit_dist_sq) : (splitDistSq <= limit_dist_sq);
+                            if (searchFurther && furtherNode >= 0 &&
                                 static_cast<size_t>(furtherNode) < treeSize &&
                                 farStackPtr < static_cast<int32_t>(MAX_DEPTH)) {
                                 farStack[farStackPtr++] = {furtherNode, splitDistSq};
@@ -895,7 +899,8 @@ private:
 
                         while (nodeIdx < 0 && farStackPtr > 0) {
                             const NodeEntry next = farStack[--farStackPtr];
-                            if (next.dist_sq <= limit_dist_sq) {
+                            if ((found_num == max_k) ? (next.dist_sq < limit_dist_sq)
+                                                     : (next.dist_sq <= limit_dist_sq)) {
                                 nodeIdx = next.nodeIdx;
                             }
                         }
