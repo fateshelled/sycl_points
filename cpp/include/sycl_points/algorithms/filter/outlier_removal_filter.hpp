@@ -161,13 +161,16 @@ public:
     void radius(PointCloudShared& cloud, knn::KDTree& tree, size_t min_k, float radius, bool remove_from_tree = false) {
         std::lock_guard<std::mutex> lock(*this->statistical_mutex_);
         const size_t N = cloud.size();
+        if (N == 0) {
+            return;
+        }
         if (N < min_k) {
             std::cerr << "Not enough points in the cloud [ points = " << N << ", min_k = " << min_k << " ]"
                       << std::endl;
             return;
         }
         // tree include the point itself, so search min_k + 1
-        auto knn_event = tree.knn_search_async(cloud, min_k + 1, *this->neighbors_);
+        auto knn_event = tree.radius_search_async(cloud, min_k + 1, radius, *this->neighbors_);
 
         this->flags_->resize(cloud.size());
 
@@ -179,10 +182,7 @@ public:
 
                 // get pointers
                 const auto neighbors_index_ptr = this->neighbors_->indices->data();
-                const auto neighbors_distances_ptr = this->neighbors_->distances->data();
                 const auto flag_ptr = this->flags_->data();
-
-                const auto threshold = radius;
 
                 // wait for knn search
                 h.depends_on(knn_event.evs);
@@ -191,8 +191,8 @@ public:
                     const size_t index = item.get_global_id(0);
                     if (index >= N) return;
 
-                    const auto max_dist = neighbors_distances_ptr[index * (min_k + 1) + min_k];
-                    flag_ptr[index] = (max_dist > threshold) ? REMOVE_FLAG : INCLUDE_FLAG;
+                    const int32_t last_idx = neighbors_index_ptr[index * (min_k + 1) + min_k];
+                    flag_ptr[index] = (last_idx < 0) ? REMOVE_FLAG : INCLUDE_FLAG;
                 });
             })
             .wait_and_throw();
