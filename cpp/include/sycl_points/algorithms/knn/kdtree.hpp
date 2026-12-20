@@ -59,6 +59,68 @@ struct NodeEntry {
     float dist_sq;    // squared distance to splitting plane
 };
 
+// Compact host-side point record for contiguous KD-tree construction
+struct BuildPoint {
+    float coords[3];
+    uint32_t idx;
+};
+
+inline bool is_identity_transform(const TransformMatrix& transT) {
+    return transT == TransformMatrix::Identity();
+}
+
+SYCL_EXTERNAL inline void extract_query_xyz(const PointType& p, float& qx, float& qy, float& qz) {
+    qx = p[0];
+    qy = p[1];
+    qz = p[2];
+}
+
+// Note: eigen_utils::to_sycl_vec(Matrix4f) stores rows in vecs[0..3].
+SYCL_EXTERNAL inline void transform_query_xyz(const PointType& p, const std::array<sycl::float4, 4>& trans_vec,
+                                              float& qx, float& qy, float& qz) {
+    const float px = p[0];
+    const float py = p[1];
+    const float pz = p[2];
+    const float pw = p[3];
+    const auto& r0 = trans_vec[0];
+    const auto& r1 = trans_vec[1];
+    const auto& r2 = trans_vec[2];
+    qx = sycl::fma(r0.x(), px, sycl::fma(r0.y(), py, sycl::fma(r0.z(), pz, r0.w() * pw)));
+    qy = sycl::fma(r1.x(), px, sycl::fma(r1.y(), py, sycl::fma(r1.z(), pz, r1.w() * pw)));
+    qz = sycl::fma(r2.x(), px, sycl::fma(r2.y(), py, sycl::fma(r2.z(), pz, r2.w() * pw)));
+}
+
+// Helper function to find best split axis based on range (contiguous BuildPoint buffer)
+inline uint8_t find_axis_range(const std::vector<BuildPoint>& points, uint32_t start, uint32_t end) {
+    const int64_t size = static_cast<int64_t>(end) - static_cast<int64_t>(start) + 1;
+    if (size <= 1) return 0;
+
+    float min_x = std::numeric_limits<float>::max();
+    float min_y = std::numeric_limits<float>::max();
+    float min_z = std::numeric_limits<float>::max();
+    float max_x = std::numeric_limits<float>::lowest();
+    float max_y = std::numeric_limits<float>::lowest();
+    float max_z = std::numeric_limits<float>::lowest();
+
+    const size_t step = static_cast<size_t>(std::max(size / 100, static_cast<int64_t>(1)));
+    for (size_t i = start; i <= end; i += step) {
+        const auto& bp = points[i];
+        min_x = std::min(min_x, bp.coords[0]);
+        max_x = std::max(max_x, bp.coords[0]);
+        min_y = std::min(min_y, bp.coords[1]);
+        max_y = std::max(max_y, bp.coords[1]);
+        min_z = std::min(min_z, bp.coords[2]);
+        max_z = std::max(max_z, bp.coords[2]);
+    }
+
+    const float rx = max_x - min_x;
+    const float ry = max_y - min_y;
+    const float rz = max_z - min_z;
+    if (rx >= ry && rx >= rz) return 0;
+    if (ry >= rx && ry >= rz) return 1;
+    return 2;
+}
+
 // Helper function to find best split axis based on range
 template <typename ALLOCATOR>
 inline uint8_t find_axis_range(const std::vector<PointType, ALLOCATOR>& points, const std::vector<uint32_t>& indices,
@@ -115,6 +177,15 @@ inline uint8_t find_axis_variance(const std::vector<PointType, ALLOCATOR>& point
     if (variance[0] >= variance[1] && variance[0] >= variance[2]) return 0;
     if (variance[1] >= variance[0] && variance[1] >= variance[2]) return 1;
     return 2;
+}
+
+inline void insert_to_bestK_fast(NodeEntry* bestK, float dist_sq, int32_t nodeIdx, size_t k, size_t found_num) {
+    size_t insert_pos = std::min(found_num, k - 1);
+    while (insert_pos > 0 && dist_sq < bestK[insert_pos - 1].dist_sq) {
+        bestK[insert_pos] = bestK[insert_pos - 1];
+        --insert_pos;
+    }
+    bestK[insert_pos] = {nodeIdx, dist_sq};
 }
 
 template <size_t MAX_K>
@@ -204,7 +275,7 @@ public:
     sycl_utils::events knn_search_async(const PointCloudShared& queries, const size_t k, KNNResult& result,
                                         const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
                                         const TransformMatrix& transT = TransformMatrix::Identity()) const {
-        constexpr size_t MAX_DEPTH = 32;
+        constexpr size_t MAX_DEPTH = 20;
         if (k == 1) {
             return knn_search_async<1, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT);
         } else if (k <= 10) {
@@ -253,7 +324,7 @@ public:
                                            KNNResult& result,
                                            const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
                                            const TransformMatrix& transT = TransformMatrix::Identity()) const {
-        constexpr size_t MAX_DEPTH = 32;
+        constexpr size_t MAX_DEPTH = 20;
         if (max_k == 1) {
             return radius_search_async<1, MAX_DEPTH>(queries.points_ptr(), queries.size(), max_k, radius, result,
                                                      depends, transT);
@@ -285,6 +356,21 @@ public:
     }
 
 private:
+    size_t get_search_work_group_size(size_t gpu_wg_cap = 128) const {
+        if (this->queue.is_cpu()) {
+            return this->queue.get_work_group_size();
+        }
+        const size_t max_wg = this->queue.get_device().get_info<sycl::info::device::max_work_group_size>();
+        const size_t sub_group_size = std::max<size_t>(1UL, this->queue.get_max_sub_group_size());
+        size_t wg_size = std::min(max_wg, gpu_wg_cap);
+        if (wg_size >= sub_group_size) {
+            wg_size -= wg_size % sub_group_size;
+        } else {
+            wg_size = std::min(max_wg, sub_group_size);
+        }
+        return std::max<size_t>(1UL, wg_size);
+    }
+
     /// @brief Build KDTree
     /// @param q SYCL queue
     /// @param points Point Container
@@ -300,12 +386,19 @@ private:
             return flatTree;
         }
 
+        // One-pass contiguous host copy to avoid random USM shared accesses during nth_element
+        std::vector<BuildPoint> build_points(n);
+        for (size_t i = 0; i < n; ++i) {
+            const PointType& pt = points[i];
+            build_points[i].coords[0] = pt[0];
+            build_points[i].coords[1] = pt[1];
+            build_points[i].coords[2] = pt[2];
+            build_points[i].idx = static_cast<uint32_t>(i);
+        }
+
         // Estimate tree size with some margin
         const size_t estimatedSize = n * 2;
         std::vector<FlatKDNode> tree(estimatedSize);
-
-        std::vector<uint32_t> globalIndices(n);
-        std::iota(globalIndices.begin(), globalIndices.end(), 0);
 
         std::vector<BuildTask> taskStack;
         taskStack.reserve(n);
@@ -338,11 +431,11 @@ private:
                 nextNodeIdx += static_cast<uint32_t>(indices_size);
 
                 for (size_t i = 0; i < indices_size; ++i) {
-                    const auto pointIdx = globalIndices[startIdx + i];
+                    const auto& bp = build_points[startIdx + i];
                     auto& member = tree[leafStart + i];
 
-                    member.pt = points[pointIdx];
-                    member.idx = pointIdx;
+                    member.pt = PointType(bp.coords[0], bp.coords[1], bp.coords[2], 1.0f);
+                    member.idx = static_cast<int32_t>(bp.idx);
                     member.is_leaf = 1;
                     member.axis = 0;
                     member.left = -1;
@@ -367,40 +460,33 @@ private:
             node.right = -1;
 
             // Split axis
-            const auto axis = find_axis_range(points, globalIndices, startIdx, endIdx);
-            // const auto axis = find_axis_variance(points, subIndices, startIdx, endIdx);
+            const auto axis = find_axis_range(build_points, startIdx, endIdx);
 
-            // Partial sort to find median
+            // Partial sort to find median directly on contiguous BuildPoint array
             const uint32_t medianIdx = startIdx + indices_size / 2;
-#if __cplusplus >= 202002L
-            std::nth_element(std::execution::unseq, globalIndices.begin() + startIdx, globalIndices.begin() + medianIdx,
-                             globalIndices.begin() + endIdx + 1,
-                             [&](uint32_t a, uint32_t b) { return points[a](axis) < points[b](axis); });
-#else
-            std::nth_element(globalIndices.begin() + startIdx, globalIndices.begin() + medianIdx,
-                             globalIndices.begin() + endIdx + 1,
-                             [&](uint32_t a, uint32_t b) { return points[a](axis) < points[b](axis); });
-#endif
+            std::nth_element(
+                build_points.begin() + startIdx, build_points.begin() + medianIdx, build_points.begin() + endIdx + 1,
+                [axis](const BuildPoint& a, const BuildPoint& b) { return a.coords[axis] < b.coords[axis]; });
 
             // Get the median point
-            const auto pointIdx = globalIndices[medianIdx];
+            const auto& median_bp = build_points[medianIdx];
 
             // Initialize internal node
-            node.pt = points[pointIdx];
-            node.idx = pointIdx;
+            node.pt = PointType(median_bp.coords[0], median_bp.coords[1], median_bp.coords[2], 1.0f);
+            node.idx = static_cast<int32_t>(median_bp.idx);
             node.axis = axis;
 
             // Add left subtree to processing queue if not empty
             if (startIdx < medianIdx) {
                 const auto leftNodeIdx = nextNodeIdx++;
-                node.left = leftNodeIdx;
+                node.left = static_cast<int32_t>(leftNodeIdx);
                 taskStack.emplace_back(leftNodeIdx, startIdx, medianIdx - 1);
             }
 
             // Add right subtree to processing queue if not empty
             if (medianIdx < endIdx) {
                 const auto rightNodeIdx = nextNodeIdx++;
-                node.right = rightNodeIdx;
+                node.right = static_cast<int32_t>(rightNodeIdx);
                 taskStack.emplace_back(rightNodeIdx, medianIdx + 1, endIdx);
             }
         }
@@ -411,6 +497,178 @@ private:
         std::copy_n(tree.begin(), nextNodeIdx, flatTree->tree_->begin());
         return flatTree;
     }
+
+    template <size_t MAX_K, size_t MAX_DEPTH, bool ApplyTransform>
+    sycl_utils::events knn_search_async_kernel(const PointType* queries, const size_t query_size, const size_t k,
+                                               KNNResult& result, const std::vector<sycl::event>& depends,
+                                               const TransformMatrix& transT) const {
+        const size_t treeSize = this->tree_->size();
+        const size_t work_group_size = this->get_search_work_group_size();
+        const size_t global_size = sycl_utils::get_global_size(query_size, work_group_size);
+
+        auto search_task = [&](sycl::handler& h) {
+            const auto query_ptr = queries;
+            const auto distance_ptr = result.distances->data();
+            const auto index_ptr = result.indices->data();
+            const auto tree_ptr = (*this->tree_).data();
+            const auto trans_vec = eigen_utils::to_sycl_vec(transT);
+
+            h.parallel_for(sycl::nd_range<1>(global_size, work_group_size), [=](sycl::nd_item<1> item) {
+                const size_t queryIdx = item.get_global_id(0);
+                if (queryIdx >= query_size) return;
+
+                float qx, qy, qz;
+                if constexpr (ApplyTransform) {
+                    transform_query_xyz(query_ptr[queryIdx], trans_vec, qx, qy, qz);
+                } else {
+                    extract_query_xyz(query_ptr[queryIdx], qx, qy, qz);
+                }
+
+                // Single far-side traversal stack
+                NodeEntry farStack[MAX_DEPTH];
+                int32_t farStackPtr = 0;
+
+                if constexpr (MAX_K == 1) {
+                    float best_dist_sq = std::numeric_limits<float>::max();
+                    int32_t best_idx = -1;
+
+                    int32_t nodeIdx = (treeSize > 0) ? 0 : -1;
+                    while (nodeIdx >= 0) {
+                        const auto node = tree_ptr[nodeIdx];
+
+                        if (node.is_leaf != 0) {
+                            const int32_t leafStart = node.left;
+                            const int32_t leafCount = node.right;
+                            for (int32_t li = 0; li < leafCount; ++li) {
+                                const auto member = tree_ptr[leafStart + li];
+                                if (member.valid == filter::INCLUDE_FLAG) {
+                                    const float dx = qx - member.pt[0];
+                                    const float dy = qy - member.pt[1];
+                                    const float dz = qz - member.pt[2];
+                                    const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
+                                    if (dist_sq < best_dist_sq) {
+                                        best_dist_sq = dist_sq;
+                                        best_idx = member.idx;
+                                    }
+                                }
+                            }
+                            nodeIdx = -1;
+                        } else {
+                            const float dx = qx - node.pt[0];
+                            const float dy = qy - node.pt[1];
+                            const float dz = qz - node.pt[2];
+                            if (node.valid == filter::INCLUDE_FLAG) {
+                                const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
+                                if (dist_sq < best_dist_sq) {
+                                    best_dist_sq = dist_sq;
+                                    best_idx = node.idx;
+                                }
+                            }
+
+                            const float axisDistance = (node.axis == 0) ? dx : ((node.axis == 1) ? dy : dz);
+                            const int32_t nearerNode = (axisDistance <= 0.0f) ? node.left : node.right;
+                            const int32_t furtherNode = (axisDistance <= 0.0f) ? node.right : node.left;
+                            const float splitDistSq = axisDistance * axisDistance;
+
+                            if (splitDistSq < best_dist_sq && furtherNode >= 0 &&
+                                static_cast<size_t>(furtherNode) < treeSize &&
+                                farStackPtr < static_cast<int32_t>(MAX_DEPTH)) {
+                                farStack[farStackPtr++] = {furtherNode, splitDistSq};
+                            }
+
+                            nodeIdx = (nearerNode >= 0 && static_cast<size_t>(nearerNode) < treeSize) ? nearerNode : -1;
+                        }
+
+                        while (nodeIdx < 0 && farStackPtr > 0) {
+                            const NodeEntry next = farStack[--farStackPtr];
+                            if (next.dist_sq <= best_dist_sq) {
+                                nodeIdx = next.nodeIdx;
+                            }
+                        }
+                    }
+
+                    distance_ptr[queryIdx] = best_dist_sq;
+                    index_ptr[queryIdx] = best_idx;
+                } else {
+                    NodeEntry bestK[MAX_K];
+                    std::fill(bestK, bestK + MAX_K, NodeEntry{-1, std::numeric_limits<float>::max()});
+
+                    float kth_dist_sq = std::numeric_limits<float>::max();
+                    size_t found_num = 0;
+
+                    int32_t nodeIdx = (treeSize > 0) ? 0 : -1;
+                    while (nodeIdx >= 0) {
+                        const auto node = tree_ptr[nodeIdx];
+
+                        if (node.is_leaf != 0) {
+                            const int32_t leafStart = node.left;
+                            const int32_t leafCount = node.right;
+                            for (int32_t li = 0; li < leafCount; ++li) {
+                                const auto member = tree_ptr[leafStart + li];
+                                if (member.valid == filter::INCLUDE_FLAG) {
+                                    const float dx = qx - member.pt[0];
+                                    const float dy = qy - member.pt[1];
+                                    const float dz = qz - member.pt[2];
+                                    const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
+                                    if (dist_sq < kth_dist_sq) {
+                                        insert_to_bestK_fast(bestK, dist_sq, member.idx, k, found_num);
+                                        if (found_num < k) ++found_num;
+                                        if (found_num == k) kth_dist_sq = bestK[k - 1].dist_sq;
+                                    }
+                                }
+                            }
+                            nodeIdx = -1;
+                        } else {
+                            const float dx = qx - node.pt[0];
+                            const float dy = qy - node.pt[1];
+                            const float dz = qz - node.pt[2];
+                            if (node.valid == filter::INCLUDE_FLAG) {
+                                const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
+                                if (dist_sq < kth_dist_sq) {
+                                    insert_to_bestK_fast(bestK, dist_sq, node.idx, k, found_num);
+                                    if (found_num < k) ++found_num;
+                                    if (found_num == k) kth_dist_sq = bestK[k - 1].dist_sq;
+                                }
+                            }
+
+                            const float axisDistance = (node.axis == 0) ? dx : ((node.axis == 1) ? dy : dz);
+                            const int32_t nearerNode = (axisDistance <= 0.0f) ? node.left : node.right;
+                            const int32_t furtherNode = (axisDistance <= 0.0f) ? node.right : node.left;
+                            const float splitDistSq = axisDistance * axisDistance;
+
+                            if (splitDistSq < kth_dist_sq && furtherNode >= 0 &&
+                                static_cast<size_t>(furtherNode) < treeSize &&
+                                farStackPtr < static_cast<int32_t>(MAX_DEPTH)) {
+                                farStack[farStackPtr++] = {furtherNode, splitDistSq};
+                            }
+
+                            nodeIdx = (nearerNode >= 0 && static_cast<size_t>(nearerNode) < treeSize) ? nearerNode : -1;
+                        }
+
+                        while (nodeIdx < 0 && farStackPtr > 0) {
+                            const NodeEntry next = farStack[--farStackPtr];
+                            if (next.dist_sq <= kth_dist_sq) {
+                                nodeIdx = next.nodeIdx;
+                            }
+                        }
+                    }
+
+                    for (size_t i = 0; i < k; ++i) {
+                        distance_ptr[queryIdx * k + i] = bestK[i].dist_sq;
+                        index_ptr[queryIdx * k + i] = bestK[i].nodeIdx;
+                    }
+                }
+            });
+        };
+
+        sycl_utils::events events;
+        events += this->queue.ptr->submit([&](sycl::handler& h) {
+            h.depends_on(depends);
+            search_task(h);
+        });
+        return events;
+    }
+
     /// @brief async kNN search
     /// @tparam MAX_K maximum of k
     /// @tparam MAX_DEPTH maximum of search depth
@@ -425,7 +683,7 @@ private:
                                              KNNResult& result,
                                              const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
                                              const TransformMatrix& transT = TransformMatrix::Identity()) const {
-        if (query_size == 0) {
+        if (query_size == 0 || k == 0) {
             if (result.indices == nullptr || result.distances == nullptr) {
                 result.allocate(this->queue, 0, 0);
             } else {
@@ -433,121 +691,194 @@ private:
             }
             return sycl_utils::events();
         }
-        constexpr size_t MAX_DEPTH_HALF = MAX_DEPTH / 2;
         if (MAX_K < k) {
             throw std::runtime_error("[KDTree::knn_search_async] template arg `MAX_K` must be larger than `k`.");
         }
 
-        const size_t treeSize = this->tree_->size();
-
         // Initialize result structure
-        const size_t total_size = query_size * k;
         if (result.indices == nullptr || result.distances == nullptr) {
             result.allocate(this->queue, query_size, k);
         } else {
             result.resize(query_size, k);
         }
 
-        const size_t work_group_size = this->queue.get_work_group_size();
-        const size_t global_size = this->queue.get_global_size(query_size);
+        if (is_identity_transform(transT)) {
+            return knn_search_async_kernel<MAX_K, MAX_DEPTH, false>(queries, query_size, k, result, depends, transT);
+        }
+        return knn_search_async_kernel<MAX_K, MAX_DEPTH, true>(queries, query_size, k, result, depends, transT);
+    }
+
+    template <size_t MAX_K, size_t MAX_DEPTH, bool ApplyTransform>
+    sycl_utils::events radius_search_async_kernel(const PointType* queries, const size_t query_size, const size_t max_k,
+                                                  const float radius, KNNResult& result,
+                                                  const std::vector<sycl::event>& depends,
+                                                  const TransformMatrix& transT) const {
+        const size_t treeSize = this->tree_->size();
+        const size_t work_group_size = this->get_search_work_group_size();
+        const size_t global_size = sycl_utils::get_global_size(query_size, work_group_size);
 
         auto search_task = [&](sycl::handler& h) {
-            // Get pointers
             const auto query_ptr = queries;
             const auto distance_ptr = result.distances->data();
             const auto index_ptr = result.indices->data();
             const auto tree_ptr = (*this->tree_).data();
             const auto trans_vec = eigen_utils::to_sycl_vec(transT);
+            const float radius_sq = radius * radius;
 
             h.parallel_for(sycl::nd_range<1>(global_size, work_group_size), [=](sycl::nd_item<1> item) {
                 const size_t queryIdx = item.get_global_id(0);
+                if (queryIdx >= query_size) return;
 
-                if (queryIdx >= query_size) return;  // Early return for extra threads
-
-                // Query point
-                PointType query;
-                transform::kernel::transform_point(query_ptr[queryIdx], query, trans_vec);
-
-                // Arrays to store K nearest points
-                NodeEntry bestK[MAX_K];
-                // Initialize
-                std::fill(bestK, bestK + MAX_K, NodeEntry{-1, std::numeric_limits<float>::max()});
-
-                // Stack
-                NodeEntry nearStack[MAX_DEPTH_HALF];
-                NodeEntry farStack[MAX_DEPTH_HALF];
-                size_t nearStackPtr = 0;
-                size_t farStackPtr = 0;
-
-                // Start from root node
-                nearStack[nearStackPtr++] = {0, 0.0f};
-
-                size_t found_num = 0;
-
-                // Explore until stack is empty
-                while (nearStackPtr > 0 || farStackPtr > 0) {
-                    // Pop a node from stack
-                    const NodeEntry current = nearStackPtr > 0 ? nearStack[--nearStackPtr] : farStack[--farStackPtr];
-                    const auto nodeIdx = current.nodeIdx;
-
-                    // Skip condition: nodes farther than current kth distance
-                    if (current.dist_sq > bestK[k - 1].dist_sq) continue;
-
-                    // Skip invalid nodes
-                    if (nodeIdx == -1 || nodeIdx >= treeSize) continue;
-
-                    const auto node = tree_ptr[nodeIdx];
-
-                    // Leaf descriptor: scan the contiguous point block [left, left + right).
-                    if (node.is_leaf != 0) {
-                        const int32_t leafStart = node.left;
-                        const int32_t leafCount = node.right;
-                        for (int32_t li = 0; li < leafCount; ++li) {
-                            const auto& member = tree_ptr[leafStart + li];
-                            const bool is_valid = (member.valid == filter::INCLUDE_FLAG);
-                            const PointType diff = eigen_utils::subtract<4, 1>(query, member.pt);
-                            const float dist_sq =
-                                is_valid ? eigen_utils::dot<4>(diff, diff) : std::numeric_limits<float>::max();
-                            found_num = is_valid ? found_num + 1 : found_num;
-                            insert_to_bestK<MAX_K>(bestK, dist_sq, member.idx, k, found_num);
-                        }
-                        continue;
-                    }
-
-                    // Internal node: evaluate the split point, then descend.
-                    const bool is_valid = (node.valid == filter::INCLUDE_FLAG);
-                    const PointType diff = eigen_utils::subtract<4, 1>(query, node.pt);
-                    const float dist_sq =
-                        is_valid ? eigen_utils::dot<4>(diff, diff) : std::numeric_limits<float>::max();
-                    found_num = is_valid ? found_num + 1 : found_num;
-                    insert_to_bestK<MAX_K>(bestK, dist_sq, node.idx, k, found_num);
-
-                    // Distance along split axis decides nearer/further subtree.
-                    const float axisDistance = diff[node.axis];
-                    const auto nearerNode = (axisDistance <= 0) ? node.left : node.right;
-                    const auto furtherNode = (axisDistance <= 0) ? node.right : node.left;
-
-                    // Squared distance to splitting plane
-                    const float splitDistSq = axisDistance * axisDistance;
-
-                    // Check if further subtree needs to be explored
-                    const bool searchFurther = (splitDistSq < bestK[k - 1].dist_sq);
-
-                    // Push further subtree to stack (conditional)
-                    if (searchFurther && furtherNode != -1 && farStackPtr < MAX_DEPTH_HALF) {
-                        farStack[farStackPtr++] = {furtherNode, splitDistSq};
-                    }
-
-                    // Push nearer subtree to stack (always explore)
-                    if (nearerNode != -1 && nearStackPtr < MAX_DEPTH_HALF) {
-                        nearStack[nearStackPtr++] = {nearerNode, 0.0f};  // Prioritize near side with distance 0
-                    }
+                float qx, qy, qz;
+                if constexpr (ApplyTransform) {
+                    transform_query_xyz(query_ptr[queryIdx], trans_vec, qx, qy, qz);
+                } else {
+                    extract_query_xyz(query_ptr[queryIdx], qx, qy, qz);
                 }
 
-                // Write final results to global memory
-                for (size_t i = 0; i < k; ++i) {
-                    distance_ptr[queryIdx * k + i] = bestK[i].dist_sq;
-                    index_ptr[queryIdx * k + i] = bestK[i].nodeIdx;
+                // Single far-side traversal stack
+                NodeEntry farStack[MAX_DEPTH];
+                int32_t farStackPtr = 0;
+
+                if constexpr (MAX_K == 1) {
+                    float best_dist_sq = std::numeric_limits<float>::max();
+                    int32_t best_idx = -1;
+                    float limit_dist_sq = radius_sq;
+
+                    int32_t nodeIdx = (treeSize > 0) ? 0 : -1;
+                    while (nodeIdx >= 0) {
+                        const auto node = tree_ptr[nodeIdx];
+
+                        if (node.is_leaf != 0) {
+                            const int32_t leafStart = node.left;
+                            const int32_t leafCount = node.right;
+                            for (int32_t li = 0; li < leafCount; ++li) {
+                                const auto member = tree_ptr[leafStart + li];
+                                if (member.valid == filter::INCLUDE_FLAG) {
+                                    const float dx = qx - member.pt[0];
+                                    const float dy = qy - member.pt[1];
+                                    const float dz = qz - member.pt[2];
+                                    const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
+                                    if (dist_sq <= radius_sq && (best_idx < 0 || dist_sq < best_dist_sq)) {
+                                        best_dist_sq = dist_sq;
+                                        best_idx = member.idx;
+                                        limit_dist_sq = dist_sq;
+                                    }
+                                }
+                            }
+                            nodeIdx = -1;
+                        } else {
+                            const float dx = qx - node.pt[0];
+                            const float dy = qy - node.pt[1];
+                            const float dz = qz - node.pt[2];
+                            if (node.valid == filter::INCLUDE_FLAG) {
+                                const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
+                                if (dist_sq <= radius_sq && (best_idx < 0 || dist_sq < best_dist_sq)) {
+                                    best_dist_sq = dist_sq;
+                                    best_idx = node.idx;
+                                    limit_dist_sq = dist_sq;
+                                }
+                            }
+
+                            const float axisDistance = (node.axis == 0) ? dx : ((node.axis == 1) ? dy : dz);
+                            const int32_t nearerNode = (axisDistance <= 0.0f) ? node.left : node.right;
+                            const int32_t furtherNode = (axisDistance <= 0.0f) ? node.right : node.left;
+                            const float splitDistSq = axisDistance * axisDistance;
+
+                            if (splitDistSq <= limit_dist_sq && furtherNode >= 0 &&
+                                static_cast<size_t>(furtherNode) < treeSize &&
+                                farStackPtr < static_cast<int32_t>(MAX_DEPTH)) {
+                                farStack[farStackPtr++] = {furtherNode, splitDistSq};
+                            }
+
+                            nodeIdx = (nearerNode >= 0 && static_cast<size_t>(nearerNode) < treeSize) ? nearerNode : -1;
+                        }
+
+                        while (nodeIdx < 0 && farStackPtr > 0) {
+                            const NodeEntry next = farStack[--farStackPtr];
+                            if (next.dist_sq <= limit_dist_sq) {
+                                nodeIdx = next.nodeIdx;
+                            }
+                        }
+                    }
+
+                    distance_ptr[queryIdx] = best_dist_sq;
+                    index_ptr[queryIdx] = best_idx;
+                } else {
+                    NodeEntry bestK[MAX_K];
+                    std::fill(bestK, bestK + MAX_K, NodeEntry{-1, std::numeric_limits<float>::max()});
+
+                    float kth_dist_sq = std::numeric_limits<float>::max();
+                    float limit_dist_sq = radius_sq;
+                    size_t found_num = 0;
+
+                    int32_t nodeIdx = (treeSize > 0) ? 0 : -1;
+                    while (nodeIdx >= 0) {
+                        const auto node = tree_ptr[nodeIdx];
+
+                        if (node.is_leaf != 0) {
+                            const int32_t leafStart = node.left;
+                            const int32_t leafCount = node.right;
+                            for (int32_t li = 0; li < leafCount; ++li) {
+                                const auto member = tree_ptr[leafStart + li];
+                                if (member.valid == filter::INCLUDE_FLAG) {
+                                    const float dx = qx - member.pt[0];
+                                    const float dy = qy - member.pt[1];
+                                    const float dz = qz - member.pt[2];
+                                    const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
+                                    if (dist_sq <= radius_sq && (found_num < max_k || dist_sq < kth_dist_sq)) {
+                                        insert_to_bestK_fast(bestK, dist_sq, member.idx, max_k, found_num);
+                                        if (found_num < max_k) ++found_num;
+                                        if (found_num == max_k) {
+                                            kth_dist_sq = bestK[max_k - 1].dist_sq;
+                                            limit_dist_sq = sycl::fmin(kth_dist_sq, radius_sq);
+                                        }
+                                    }
+                                }
+                            }
+                            nodeIdx = -1;
+                        } else {
+                            const float dx = qx - node.pt[0];
+                            const float dy = qy - node.pt[1];
+                            const float dz = qz - node.pt[2];
+                            if (node.valid == filter::INCLUDE_FLAG) {
+                                const float dist_sq = sycl::fma(dz, dz, sycl::fma(dy, dy, dx * dx));
+                                if (dist_sq <= radius_sq && (found_num < max_k || dist_sq < kth_dist_sq)) {
+                                    insert_to_bestK_fast(bestK, dist_sq, node.idx, max_k, found_num);
+                                    if (found_num < max_k) ++found_num;
+                                    if (found_num == max_k) {
+                                        kth_dist_sq = bestK[max_k - 1].dist_sq;
+                                        limit_dist_sq = sycl::fmin(kth_dist_sq, radius_sq);
+                                    }
+                                }
+                            }
+
+                            const float axisDistance = (node.axis == 0) ? dx : ((node.axis == 1) ? dy : dz);
+                            const int32_t nearerNode = (axisDistance <= 0.0f) ? node.left : node.right;
+                            const int32_t furtherNode = (axisDistance <= 0.0f) ? node.right : node.left;
+                            const float splitDistSq = axisDistance * axisDistance;
+
+                            if (splitDistSq <= limit_dist_sq && furtherNode >= 0 &&
+                                static_cast<size_t>(furtherNode) < treeSize &&
+                                farStackPtr < static_cast<int32_t>(MAX_DEPTH)) {
+                                farStack[farStackPtr++] = {furtherNode, splitDistSq};
+                            }
+
+                            nodeIdx = (nearerNode >= 0 && static_cast<size_t>(nearerNode) < treeSize) ? nearerNode : -1;
+                        }
+
+                        while (nodeIdx < 0 && farStackPtr > 0) {
+                            const NodeEntry next = farStack[--farStackPtr];
+                            if (next.dist_sq <= limit_dist_sq) {
+                                nodeIdx = next.nodeIdx;
+                            }
+                        }
+                    }
+
+                    for (size_t i = 0; i < max_k; ++i) {
+                        distance_ptr[queryIdx * max_k + i] = bestK[i].dist_sq;
+                        index_ptr[queryIdx * max_k + i] = bestK[i].nodeIdx;
+                    }
                 }
             });
         };
@@ -583,12 +914,9 @@ private:
             }
             return sycl_utils::events();
         }
-        constexpr size_t MAX_DEPTH_HALF = MAX_DEPTH / 2;
         if (MAX_K < max_k) {
             throw std::runtime_error("[KDTree::radius_search_async] template arg `MAX_K` must be larger than `max_k`.");
         }
-
-        const size_t treeSize = this->tree_->size();
 
         // Initialize result structure
         if (result.indices == nullptr || result.distances == nullptr) {
@@ -597,124 +925,12 @@ private:
             result.resize(query_size, max_k);
         }
 
-        const size_t work_group_size = this->queue.get_work_group_size();
-        const size_t global_size = this->queue.get_global_size(query_size);
-
-        auto search_task = [&](sycl::handler& h) {
-            // Get pointers
-            const auto query_ptr = queries;
-            const auto distance_ptr = result.distances->data();
-            const auto index_ptr = result.indices->data();
-            const auto tree_ptr = (*this->tree_).data();
-            const auto trans_vec = eigen_utils::to_sycl_vec(transT);
-            const float radius_sq = radius * radius;
-
-            h.parallel_for(sycl::nd_range<1>(global_size, work_group_size), [=](sycl::nd_item<1> item) {
-                const size_t queryIdx = item.get_global_id(0);
-
-                if (queryIdx >= query_size) return;  // Early return for extra threads
-
-                // Query point
-                PointType query;
-                transform::kernel::transform_point(query_ptr[queryIdx], query, trans_vec);
-
-                // Arrays to store radius neighbors
-                NodeEntry bestK[MAX_K];
-                // Initialize
-                std::fill(bestK, bestK + MAX_K, NodeEntry{-1, std::numeric_limits<float>::max()});
-
-                // Stack
-                NodeEntry nearStack[MAX_DEPTH_HALF];
-                NodeEntry farStack[MAX_DEPTH_HALF];
-                size_t nearStackPtr = 0;
-                size_t farStackPtr = 0;
-
-                // Start from root node
-                nearStack[nearStackPtr++] = {0, 0.0f};
-
-                size_t found_num = 0;
-
-                // Explore until stack is empty
-                while (nearStackPtr > 0 || farStackPtr > 0) {
-                    // Pop a node from stack
-                    const NodeEntry current = nearStackPtr > 0 ? nearStack[--nearStackPtr] : farStack[--farStackPtr];
-                    const auto nodeIdx = current.nodeIdx;
-
-                    // Skip condition: nodes farther than radius or current kth distance
-                    const float limit_dist_sq = sycl::fmin(bestK[max_k - 1].dist_sq, radius_sq);
-                    if (current.dist_sq > limit_dist_sq) continue;
-
-                    // Skip invalid nodes
-                    if (nodeIdx == -1 || nodeIdx >= treeSize) continue;
-
-                    const auto node = tree_ptr[nodeIdx];
-
-                    // Leaf descriptor: scan the contiguous point block [left, left + right).
-                    if (node.is_leaf != 0) {
-                        const int32_t leafStart = node.left;
-                        const int32_t leafCount = node.right;
-                        for (int32_t li = 0; li < leafCount; ++li) {
-                            const auto& member = tree_ptr[leafStart + li];
-                            const bool is_valid = (member.valid == filter::INCLUDE_FLAG);
-                            const PointType diff = eigen_utils::subtract<4, 1>(query, member.pt);
-                            const float dist_sq =
-                                is_valid ? eigen_utils::dot<4>(diff, diff) : std::numeric_limits<float>::max();
-                            if (is_valid && dist_sq <= radius_sq) {
-                                ++found_num;
-                                insert_to_bestK<MAX_K>(bestK, dist_sq, member.idx, max_k, found_num);
-                            }
-                        }
-                        continue;
-                    }
-
-                    // Internal node: evaluate the split point, then descend.
-                    const bool is_valid = (node.valid == filter::INCLUDE_FLAG);
-                    const PointType diff = eigen_utils::subtract<4, 1>(query, node.pt);
-                    const float dist_sq =
-                        is_valid ? eigen_utils::dot<4>(diff, diff) : std::numeric_limits<float>::max();
-
-                    // Insert if the node is within the radius
-                    if (is_valid && dist_sq <= radius_sq) {
-                        ++found_num;
-                        insert_to_bestK<MAX_K>(bestK, dist_sq, node.idx, max_k, found_num);
-                    }
-
-                    // Distance along split axis decides nearer/further subtree.
-                    const float axisDistance = diff[node.axis];
-                    const auto nearerNode = (axisDistance <= 0) ? node.left : node.right;
-                    const auto furtherNode = (axisDistance <= 0) ? node.right : node.left;
-
-                    // Squared distance to splitting plane
-                    const float splitDistSq = axisDistance * axisDistance;
-
-                    // Check if further subtree needs to be explored
-                    const bool searchFurther = (splitDistSq <= limit_dist_sq);
-
-                    // Push further subtree to stack (conditional)
-                    if (searchFurther && furtherNode != -1 && farStackPtr < MAX_DEPTH_HALF) {
-                        farStack[farStackPtr++] = {furtherNode, splitDistSq};
-                    }
-
-                    // Push nearer subtree to stack (always explore)
-                    if (nearerNode != -1 && nearStackPtr < MAX_DEPTH_HALF) {
-                        nearStack[nearStackPtr++] = {nearerNode, 0.0f};  // Prioritize near side with distance 0
-                    }
-                }
-
-                // Write final results to global memory
-                for (size_t i = 0; i < max_k; ++i) {
-                    distance_ptr[queryIdx * max_k + i] = bestK[i].dist_sq;
-                    index_ptr[queryIdx * max_k + i] = bestK[i].nodeIdx;
-                }
-            });
-        };
-
-        sycl_utils::events events;
-        events += this->queue.ptr->submit([&](sycl::handler& h) {
-            h.depends_on(depends);
-            search_task(h);
-        });
-        return events;
+        if (is_identity_transform(transT)) {
+            return radius_search_async_kernel<MAX_K, MAX_DEPTH, false>(queries, query_size, max_k, radius, result,
+                                                                       depends, transT);
+        }
+        return radius_search_async_kernel<MAX_K, MAX_DEPTH, true>(queries, query_size, max_k, radius, result, depends,
+                                                                  transT);
     }
 
     void remove_nodes_by_flags_impl(const shared_vector<uint8_t>& flags, const shared_vector<int32_t>& indices) {
