@@ -59,14 +59,14 @@ inline bool is_identity_transform(const TransformMatrix& transT) {
     return transT == TransformMatrix::Identity();
 }
 
-SYCL_EXTERNAL inline void extract_query_xyz(const PointType& p, float& qx, float& qy, float& qz) {
+inline void extract_query_xyz(const PointType& p, float& qx, float& qy, float& qz) {
     qx = p[0];
     qy = p[1];
     qz = p[2];
 }
 
 // Note: eigen_utils::to_sycl_vec(Matrix4f) stores rows in vecs[0..3].
-SYCL_EXTERNAL inline void transform_query_xyz(const PointType& p, const std::array<sycl::float4, 4>& trans_vec,
+inline void transform_query_xyz(const PointType& p, const std::array<sycl::float4, 4>& trans_vec,
                                               float& qx, float& qy, float& qz) {
     const float px = p[0];
     const float py = p[1];
