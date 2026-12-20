@@ -478,11 +478,12 @@ TEST_F(KDTreeTest, Rebuild) {
     const float radius = 5.0f;
 
     auto make_cloud = [&](size_t n) {
+        if (n == 0) {
+            return sycl_points::PointCloudShared(*queue);
+        }
         sycl_points::PointCloudCPU cpu;
         cpu.points->resize(n);
-        if (n > 0) {
-            generateRandomPoints(cpu.points, n, point_range);
-        }
+        generateRandomPoints(cpu.points, n, point_range);
         return sycl_points::PointCloudShared(*queue, cpu);
     };
 
