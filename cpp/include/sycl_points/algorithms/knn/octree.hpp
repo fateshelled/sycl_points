@@ -12,7 +12,6 @@
 #include <utility>
 #include <vector>
 
-#include "sycl_points/algorithms/common/filter_by_flags.hpp"
 #include "sycl_points/algorithms/common/transform.hpp"
 #include "sycl_points/algorithms/knn/knn.hpp"
 #include "sycl_points/algorithms/knn/result.hpp"
@@ -117,9 +116,6 @@ public:
     /// @brief Number of points stored in the Octree.
     [[nodiscard]] size_t size() const { return this->total_point_count_; }
 
-    /// @brief Compact the tree by removing nodes flagged for deletion.
-    void remove_nodes_by_flags(const shared_vector<uint8_t>& flags, const shared_vector<int32_t>& indices);
-
 private:
     /// @brief Host-side storage for a point and its persistent identifier.
     struct PointRecord {
@@ -144,8 +140,6 @@ private:
 
     /// @brief Compute the bounding box of a specific child octant.
     BoundingBox child_bounds(const Node& node, size_t child_index) const;
-    /// @brief Refresh the cached subtree size after structural changes.
-    void recompute_subtree_size(int32_t node_index);
     /// @brief Synchronise host-side data into device-visible buffers.
     void sync_device_buffers();
     /// @brief Const-qualified overload that forwards to the non-const synchronisation path.
@@ -168,7 +162,6 @@ private:
     Eigen::Vector3f bbox_max_;
     int32_t root_index_;
     size_t total_point_count_;
-    int32_t next_point_id_;
     /// @brief Host-side mirror of the node array shared with device buffers.
     mutable std::vector<Node> host_nodes_;
     /// @brief Points stored per leaf node for host-side updates.
@@ -200,7 +193,6 @@ inline Octree::Octree(const sycl_utils::DeviceQueue& queue, float resolution, si
                 std::numeric_limits<float>::lowest()),
       root_index_(-1),
       total_point_count_(0),
-      next_point_id_(0),
       host_nodes_(),
       host_leaf_points_(),
       host_subtree_sizes_(),
@@ -214,7 +206,6 @@ inline void Octree::reset_tree_state() {
     this->bbox_max_.fill(std::numeric_limits<float>::lowest());
     this->root_index_ = -1;
     this->total_point_count_ = 0;
-    this->next_point_id_ = 0;
 
     this->host_nodes_.clear();
     this->host_leaf_points_.clear();
@@ -270,113 +261,6 @@ inline void Octree::build_from_cloud(const PointCloudShared& points) {
 
     this->root_index_ = this->create_host_node(this->bbox_min_, this->bbox_max_, std::move(records), 0);
     this->total_point_count_ = point_count;
-    this->next_point_id_ = static_cast<int32_t>(point_count);
-}
-
-inline void Octree::remove_nodes_by_flags(const shared_vector<uint8_t>& flags, const shared_vector<int32_t>& indices) {
-    if (!this->queue_.ptr) {
-        throw std::runtime_error("[Octree::remove_nodes_by_flags] Octree queue is not initialised");
-    }
-
-    if (flags.size() != indices.size()) {
-        throw std::runtime_error("[Octree::remove_nodes_by_flags] flags and indices must have the same size");
-    }
-
-    const size_t expected_size = static_cast<size_t>(this->next_point_id_);
-    if (flags.size() != expected_size) {
-        throw std::runtime_error(
-            "[Octree::remove_nodes_by_flags] flags and indices must match the octree point identifier range");
-    }
-
-    if (expected_size == 0 || this->root_index_ < 0 || this->host_nodes_.empty()) {
-        this->reset_tree_state();
-        return;
-    }
-
-    bool modified = false;
-    int32_t max_new_id = -1;
-
-    for (size_t node_idx = 0; node_idx < this->host_nodes_.size(); ++node_idx) {
-        Node& node = this->host_nodes_[node_idx];
-        if (node.is_leaf == 0u) {
-            continue;
-        }
-
-        auto& points = this->host_leaf_points_[node_idx];
-        const size_t original_size = points.size();
-        size_t write_pos = 0;
-
-        for (size_t i = 0; i < original_size; ++i) {
-            const PointRecord& record = points[i];
-            const int32_t record_id = record.id;
-            if (record_id < 0) {
-                continue;
-            }
-
-            const size_t id_index = static_cast<size_t>(record_id);
-            if (id_index >= expected_size) {
-                throw std::runtime_error(
-                    "[Octree::remove_nodes_by_flags] flags array does not cover the stored point identifier");
-            }
-
-            const int32_t new_id = indices[id_index];
-            const bool keep = flags[id_index] == filter::INCLUDE_FLAG && new_id >= 0;
-            if (!keep) {
-                modified = true;
-                continue;
-            }
-
-            if (new_id >= static_cast<int32_t>(expected_size)) {
-                throw std::runtime_error(
-                    "[Octree::remove_nodes_by_flags] remapped point identifier in indices exceeds the allocated range");
-            }
-
-            if (new_id != record_id) {
-                modified = true;
-            }
-
-            points[write_pos++] = PointRecord{record.point, new_id};
-            max_new_id = std::max(max_new_id, new_id);
-        }
-
-        if (write_pos != original_size) {
-            points.resize(write_pos);
-        }
-    }
-
-    if (!modified) {
-        return;
-    }
-
-    this->device_dirty_ = true;
-
-    for (size_t idx = this->host_nodes_.size(); idx-- > 0;) {
-        this->recompute_subtree_size(static_cast<int32_t>(idx));
-    }
-
-    if (this->root_index_ >= 0) {
-        this->total_point_count_ = this->host_subtree_sizes_[static_cast<size_t>(this->root_index_)];
-    } else {
-        this->total_point_count_ = 0;
-    }
-
-    if (this->total_point_count_ == 0) {
-        this->reset_tree_state();
-        return;
-    }
-
-    int64_t candidate_next_id = (max_new_id >= 0) ? (static_cast<int64_t>(max_new_id) + 1) : 0;
-    if (candidate_next_id < 0) {
-        candidate_next_id = 0;
-    }
-
-    const int64_t total_count_candidate = static_cast<int64_t>(this->total_point_count_);
-    const int64_t next_id_64 = std::max(candidate_next_id, total_count_candidate);
-    if (next_id_64 > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
-        throw std::runtime_error("[Octree::remove_nodes_by_flags] compacted point identifiers exceed int32_t capacity");
-    }
-
-    this->next_point_id_ = static_cast<int32_t>(next_id_64);
 }
 
 /// @brief Create a host node and recursively subdivide it when necessary.
@@ -495,36 +379,6 @@ inline Octree::BoundingBox Octree::child_bounds(const Node& node, size_t child_i
     result.max_bounds.z() = (child_index & 4) ? max_bounds.z() : center.z();
 
     return result;
-}
-
-/// @brief Recalculate the number of points contained inside the subtree rooted at @p node_index.
-/// @param node_index Index of the subtree's root node.
-inline void Octree::recompute_subtree_size(int32_t node_index) {
-    Node& node = this->host_nodes_[static_cast<size_t>(node_index)];
-    if (node.is_leaf) {
-        const size_t count = this->host_leaf_points_[static_cast<size_t>(node_index)].size();
-        this->host_subtree_sizes_[static_cast<size_t>(node_index)] = count;
-        node.data.leaf.point_count = static_cast<uint32_t>(count);
-        return;
-    }
-
-    size_t total = 0;
-    for (size_t child = 0; child < 8; ++child) {
-        const int32_t child_index = node.data.children[child];
-        if (child_index >= 0) {
-            total += this->host_subtree_sizes_[static_cast<size_t>(child_index)];
-        }
-    }
-
-    this->host_subtree_sizes_[static_cast<size_t>(node_index)] = total;
-    if (total == 0) {
-        node.is_leaf = 1u;
-        for (size_t child = 0; child < 8; ++child) {
-            node.data.children[child] = -1;
-        }
-        this->host_leaf_points_[static_cast<size_t>(node_index)].clear();
-        node.data.leaf.point_count = 0;
-    }
 }
 
 SYCL_EXTERNAL float Octree::distance_to_aabb(const Eigen::Vector3f& min_bounds, const Eigen::Vector3f& max_bounds,
