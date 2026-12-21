@@ -236,8 +236,8 @@ public:
 
             for (size_t iter = 0; iter < this->params_.max_iterations; ++iter) {
                 // Nearest neighbor search on device
-                auto knn_event =
-                    target_knn.nearest_neighbor_search_async(source, (*this->neighbors_)[0], {}, result.T.matrix());
+                auto knn_event = target_knn.nearest_neighbor_search_async(
+                    source, (*this->neighbors_)[0], {}, result.T.matrix(), this->params_.max_correspondence_distance);
 
                 // Linearize on device for the current robust scale
                 const LinearizedResult linearized_result = this->linearize(
@@ -295,7 +295,8 @@ public:
             return;
         }
 
-        auto knn_event = target_knn.nearest_neighbor_search_async(source, (*this->neighbors_)[0], {}, pose);
+        auto knn_event = target_knn.nearest_neighbor_search_async(source, (*this->neighbors_)[0], {}, pose,
+                                                                  this->params_.max_correspondence_distance);
         auto events = this->dispatch([&]<RegType reg, robust::RobustLossType loss>() {
             return this->compute_icp_robust_weights_async<reg, loss>(source, target, pose, robust_scale, out,
                                                                      knn_event.evs);
@@ -328,7 +329,8 @@ public:
         const float rotation_robust_scale = options.rotation_robust_scale > 0.0f
                                                 ? options.rotation_robust_scale
                                                 : this->params_.rotation_constraint.robust.default_scale;
-        auto knn_event = target_knn.nearest_neighbor_search_async(source, (*this->neighbors_)[0], {}, pose);
+        auto knn_event = target_knn.nearest_neighbor_search_async(source, (*this->neighbors_)[0], {}, pose,
+                                                                  this->params_.max_correspondence_distance);
         const auto raw = this->linearize(source, target, pose, robust_scale, rotation_robust_scale, knn_event.evs);
         return this->degenerate_reg_.regularize(raw, Eigen::Isometry3f(pose), Eigen::Isometry3f(initial_pose));
     }

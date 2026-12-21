@@ -21,12 +21,7 @@ namespace voxel_detail {
 
 /// @brief Mix a voxel key for open addressing.
 SYCL_EXTERNAL inline uint64_t hash_voxel_key(uint64_t key) {
-    key ^= key >> 30;
-    key *= 0xbf58476d1ce4e5b9ULL;
-    key ^= key >> 27;
-    key *= 0x94d049bb133111ebULL;
-    key ^= key >> 31;
-    return key;
+    return filter::kernel::hash_voxel_key(key);
 }
 
 /// @brief Test whether a voxel key is in the table.

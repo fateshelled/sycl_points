@@ -470,11 +470,11 @@ TEST(VoxelHashMapTest, PreservesDataAfterRehash) {
             {20.5f, 0.5f, 0.5f},
         };
         auto cloud1 = MakePointCloud(queue, batch1_positions);
-        // This call should trigger rehash (threshold 0.0 < 0/30029 is false at first,
+        // This call should trigger rehash (threshold 0.0 < 0/32768 is false at first,
         // but after the first add the voxel count becomes 3, so next add triggers rehash).
         voxel_map.add_point_cloud(cloud1, Eigen::Isometry3f::Identity());
 
-        // Insert a second batch to trigger rehash (voxel_num=3, 3/30029 > 0.0).
+        // Insert a second batch to trigger rehash (voxel_num=3, 3/32768 > 0.0).
         const std::vector<Eigen::Vector3f> batch2_positions = {
             {30.5f, 0.5f, 0.5f},
             {40.5f, 0.5f, 0.5f},
@@ -532,6 +532,54 @@ TEST(VoxelHashMapTest, RemovesStaleVoxelsAfterConfiguredCycles) {
         EXPECT_NEAR(remaining_positions[0].x(), 1.0f, 1e-5f);
         EXPECT_NEAR(remaining_positions[0].y(), 0.0f, 1e-5f);
         EXPECT_NEAR(remaining_positions[0].z(), 0.0f, 1e-5f);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(VoxelHashMapTest, PreservesLinearProbeChainsAcrossRemovals) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        sycl_points::algorithms::mapping::VoxelHashMap voxel_map(queue, 1.0f);
+        voxel_map.set_max_staleness(1);
+        voxel_map.set_remove_old_data_cycle(1);
+
+        // Insert enough voxels so linear probe collisions occur across slots.
+        std::vector<Eigen::Vector3f> even_positions;
+        std::vector<Eigen::Vector3f> odd_positions;
+        for (int i = 0; i < 200; ++i) {
+            const Eigen::Vector3f p(static_cast<float>(i) * 2.0f + 0.5f, 0.5f, 0.5f);
+            if ((i % 2) == 0) {
+                even_positions.push_back(p);
+            } else {
+                odd_positions.push_back(p);
+            }
+        }
+
+        auto even_cloud = MakePointCloud(queue, even_positions);
+        auto odd_cloud = MakePointCloud(queue, odd_positions);
+
+        // Step 0: insert odd voxels; Step 1: insert even voxels (odd voxels become stale after step 2).
+        voxel_map.add_point_cloud(odd_cloud, Eigen::Isometry3f::Identity());
+        voxel_map.add_point_cloud(even_cloud, Eigen::Isometry3f::Identity());
+        // Step 2: refresh even voxels and trigger remove_old_data() for odd voxels.
+        voxel_map.add_point_cloud(even_cloud, Eigen::Isometry3f::Identity());
+
+        sycl_points::PointCloudShared result(queue);
+        voxel_map.downsampling(result, Eigen::Vector3f::Zero(), 1000.0f);
+        ASSERT_EQ(result.size(), even_positions.size());
+
+        // Surviving even voxels must all be found by compute_overlap_ratio().
+        EXPECT_FLOAT_EQ(voxel_map.compute_overlap_ratio(even_cloud, Eigen::Isometry3f::Identity()), 1.0f);
+        // Removed odd voxels must not be found.
+        EXPECT_FLOAT_EQ(voxel_map.compute_overlap_ratio(odd_cloud, Eigen::Isometry3f::Identity()), 0.0f);
+
+        // Re-inserting even voxels must update existing entries rather than creating duplicates.
+        voxel_map.add_point_cloud(even_cloud, Eigen::Isometry3f::Identity());
+        voxel_map.downsampling(result, Eigen::Vector3f::Zero(), 1000.0f);
+        EXPECT_EQ(result.size(), even_positions.size());
     } catch (const sycl::exception& e) {
         FAIL() << "SYCL exception caught: " << e.what();
     }

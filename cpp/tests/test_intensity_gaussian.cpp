@@ -160,3 +160,32 @@ TEST(IntensityGaussianTest, EmptyCloudNoThrow) {
 
     EXPECT_NO_THROW(sycl_points::algorithms::intensity_gaussian::smooth_intensity(cloud, empty_neighbors, 0.1f, 0.1f));
 }
+
+TEST(IntensityGaussianTest, SortedPrefixSliceMatchesDirectSearch) {
+    sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
+    sycl_points::sycl_utils::DeviceQueue queue(device);
+
+    std::vector<sycl_points::PointType> pts;
+    std::vector<float> intensities;
+    for (int i = 0; i < 12; ++i) {
+        pts.push_back(sycl_points::PointType(2.0f + 0.05f * static_cast<float>(i), 0.02f * static_cast<float>(i % 3),
+                                             0.0f, 1.0f));
+        intensities.push_back(10.0f + static_cast<float>(i * i));
+    }
+
+    auto cloud_direct = make_cloud(queue, pts, intensities);
+    auto cloud_sliced = make_cloud(queue, pts, intensities);
+    auto kdtree = sycl_points::algorithms::knn::KDTree::build(queue, cloud_direct);
+
+    // Direct search with k=5 vs sorted search with k=10 sliced to k_limit=5
+    auto neighbors_5 = kdtree->knn_search(cloud_direct, 5, true);
+    auto neighbors_10 = kdtree->knn_search(cloud_sliced, 10, true);
+
+    sycl_points::algorithms::intensity_gaussian::smooth_intensity(cloud_direct, neighbors_5, 0.2f, 0.2f, 0.2f);
+    sycl_points::algorithms::intensity_gaussian::smooth_intensity(cloud_sliced, neighbors_10, 0.2f, 0.2f, 0.2f, 5);
+
+    ASSERT_EQ(cloud_direct.intensities->size(), cloud_sliced.intensities->size());
+    for (size_t i = 0; i < pts.size(); ++i) {
+        EXPECT_NEAR((*cloud_sliced.intensities)[i], (*cloud_direct.intensities)[i], 1e-5f);
+    }
+}

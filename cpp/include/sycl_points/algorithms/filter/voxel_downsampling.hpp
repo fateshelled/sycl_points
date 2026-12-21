@@ -142,7 +142,8 @@ private:
                 const uint32_t i = item.get_global_id(0);
                 if (i >= N) return;
 
-                bit_ptr[i] = kernel::compute_voxel_bit(point_ptr[i], voxel_size_inv);
+                // Use 3D Morton key so downsampled points preserve 3D spatial locality.
+                bit_ptr[i] = kernel::compute_voxel_morton_bit(point_ptr[i], voxel_size_inv);
             });
         });
         event.wait_and_throw();

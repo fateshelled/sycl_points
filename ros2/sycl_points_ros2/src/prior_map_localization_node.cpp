@@ -899,7 +899,8 @@ private:
 
         // Verify that the map near the current robot position actually overlaps the source.
         // Older submap points can match a map even after the robot leaves it.
-        target->tree->nearest_neighbor_search(*this->registration_pc_, this->neighbors_, {}, result.T.matrix());
+        target->tree->nearest_neighbor_search(*this->registration_pc_, this->neighbors_, {}, result.T.matrix(),
+                                              this->parameters_.runtime.corr_distance);
         const auto current_odom_position = pose(job.odom->pose.pose).translation();
         size_t nearby = 0, nearby_matched = 0;
         for (size_t i = 0; i < this->registration_pc_->size(); ++i) {
