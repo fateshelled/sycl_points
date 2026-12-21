@@ -44,6 +44,9 @@ public:
                      bool remove_from_tree = false) {
         std::lock_guard<std::mutex> lock(*this->statistical_mutex_);
         const size_t N = cloud.size();
+        if (N == 0 || mean_k == 0) {
+            return;
+        }
         if (N < mean_k) {
             std::cerr << "Not enough points in the cloud [ points = " << N << ", mean_k = " << mean_k << " ]"
                       << std::endl;

@@ -466,3 +466,31 @@ TEST(OctreeTest, BenchmarkOctreeWithDatasetTargets) {
         FAIL() << "SYCL exception caught: " << e.what();
     }
 }
+
+TEST(OctreeTest, NearestNeighborSearchRespectsMaxDistance) {
+    sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
+    sycl_points::sycl_utils::DeviceQueue queue(device);
+
+    sycl_points::PointCloudCPU target_cpu;
+    target_cpu.points->push_back(sycl_points::PointType(0.0f, 0.0f, 0.0f, 1.0f));
+    target_cpu.points->push_back(sycl_points::PointType(5.0f, 0.0f, 0.0f, 1.0f));
+    sycl_points::PointCloudShared target(queue, target_cpu);
+
+    sycl_points::PointCloudCPU query_cpu;
+    query_cpu.points->push_back(sycl_points::PointType(0.5f, 0.0f, 0.0f, 1.0f));  // dist = 0.5 -> hit
+    query_cpu.points->push_back(sycl_points::PointType(2.0f, 0.0f, 0.0f, 1.0f));  // dist = 2.0 -> boundary hit
+    query_cpu.points->push_back(sycl_points::PointType(2.5f, 0.0f, 0.0f, 1.0f));  // dist = 2.5 -> miss
+    sycl_points::PointCloudShared query(queue, query_cpu);
+
+    auto octree = sycl_points::algorithms::knn::Octree::build(queue, target, 0.5f, 4);
+    sycl_points::algorithms::knn::KNNResult res;
+    octree->nearest_neighbor_search(query, res, {}, sycl_points::TransformMatrix::Identity(), 2.0f);
+
+    ASSERT_EQ(res.indices->size(), 3U);
+    EXPECT_EQ((*res.indices)[0], 0);
+    EXPECT_NEAR((*res.distances)[0], 0.25f, 1e-5f);
+    EXPECT_EQ((*res.indices)[1], 0);
+    EXPECT_NEAR((*res.distances)[1], 4.0f, 1e-5f);
+    EXPECT_EQ((*res.indices)[2], -1);
+    EXPECT_EQ((*res.distances)[2], std::numeric_limits<float>::max());
+}

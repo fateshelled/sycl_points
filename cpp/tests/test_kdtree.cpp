@@ -678,3 +678,46 @@ TEST_F(KDTreeTest, SortedOptionMatchesAscendingOrderAndUnsortedSet) {
     verify_sorted_order(rad_sorted, max_k);
 }
 
+TEST_F(KDTreeTest, RadiusSearchRejectsNegativeAndNaNRadius) {
+    sycl_points::PointCloudCPU target_cpu;
+    target_cpu.points->push_back(sycl_points::PointType(0.0f, 0.0f, 0.0f, 1.0f));
+    target_cpu.points->push_back(sycl_points::PointType(1.0f, 0.0f, 0.0f, 1.0f));
+    sycl_points::PointCloudShared target_cloud(*queue, target_cpu);
+
+    sycl_points::PointCloudCPU query_cpu;
+    query_cpu.points->push_back(sycl_points::PointType(0.1f, 0.0f, 0.0f, 1.0f));
+    sycl_points::PointCloudShared query_cloud(*queue, query_cpu);
+
+    auto kdtree = sycl_points::algorithms::knn::KDTree::build(*queue, target_cloud);
+
+    sycl_points::algorithms::knn::KNNResult res;
+    EXPECT_THROW(kdtree->radius_search_async(query_cloud, 2, -1.0f, res), std::invalid_argument);
+    EXPECT_THROW(kdtree->radius_search_async(query_cloud, 2, std::numeric_limits<float>::quiet_NaN(), res),
+                 std::invalid_argument);
+}
+
+TEST_F(KDTreeTest, NearestNeighborSearchRespectsMaxDistance) {
+    sycl_points::PointCloudCPU target_cpu;
+    target_cpu.points->push_back(sycl_points::PointType(0.0f, 0.0f, 0.0f, 1.0f));
+    target_cpu.points->push_back(sycl_points::PointType(5.0f, 0.0f, 0.0f, 1.0f));
+    auto target = std::make_shared<sycl_points::PointCloudShared>(*queue, target_cpu);
+
+    sycl_points::PointCloudCPU query_cpu;
+    query_cpu.points->push_back(sycl_points::PointType(0.5f, 0.0f, 0.0f, 1.0f));   // dist = 0.5 -> hit
+    query_cpu.points->push_back(sycl_points::PointType(2.0f, 0.0f, 0.0f, 1.0f));   // dist = 2.0 -> boundary hit
+    query_cpu.points->push_back(sycl_points::PointType(2.5f, 0.0f, 0.0f, 1.0f));   // dist = 2.5 -> miss
+    auto query = std::make_shared<sycl_points::PointCloudShared>(*queue, query_cpu);
+
+    auto kdtree = sycl_points::algorithms::knn::KDTree::build(*queue, *target);
+    sycl_points::algorithms::knn::KNNResult res;
+    kdtree->nearest_neighbor_search(*query, res, {}, sycl_points::TransformMatrix::Identity(), 2.0f);
+
+    ASSERT_EQ(res.indices->size(), 3U);
+    EXPECT_EQ((*res.indices)[0], 0);
+    EXPECT_NEAR((*res.distances)[0], 0.25f, 1e-5f);
+    EXPECT_EQ((*res.indices)[1], 0);
+    EXPECT_NEAR((*res.distances)[1], 4.0f, 1e-5f);
+    EXPECT_EQ((*res.indices)[2], -1);
+    EXPECT_EQ((*res.distances)[2], std::numeric_limits<float>::max());
+}
+

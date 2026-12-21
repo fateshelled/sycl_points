@@ -49,6 +49,7 @@ SYCL_EXTERNAL inline float compute(const PointType* points, const float* intensi
 /// @param mean_min        Floor applied to the local mean before division.
 ///                        Prevents near-zero division while keeping output continuous.
 /// @param k_limit         If > 0, use only the first k_limit neighbors from neighbors.
+///                        When k_limit > 0 && k_limit < neighbors.k, `neighbors` must be sorted in ascending distance order.
 inline void normalize(PointCloudShared& cloud, const knn::KNNResult& neighbors, float sigma_azimuth,
                       float sigma_elevation, float sigma_range = 0.05f, float mean_min = 1e-3f, size_t k_limit = 0) {
     const size_t N = cloud.size();

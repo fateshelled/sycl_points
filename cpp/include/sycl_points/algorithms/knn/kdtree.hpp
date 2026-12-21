@@ -23,9 +23,9 @@ namespace algorithms {
 
 namespace knn {
 
-namespace {
+namespace detail {
 
-static constexpr uint32_t LEAF_TAG = 3U;
+inline constexpr uint32_t LEAF_TAG = 3U;
 
 // 8-byte KD-tree node stored in DFS pre-order so left_child is implicitly nodeIdx + 1.
 //   - Internal node (meta & 3 != LEAF_TAG): `split_val` holds the splitting plane coordinate,
@@ -144,6 +144,19 @@ inline size_t count_kd_nodes_split(size_t n, size_t leaf_threshold) {
         c1 = next_c1;
     }
     return total;
+}
+
+inline size_t compute_kd_max_depth(size_t n, size_t leaf_threshold) {
+    if (n == 0) return 0;
+    const size_t L = std::max<size_t>(1, leaf_threshold);
+    size_t s = n;
+    size_t depth = 0;
+    while (s > L) {
+        // Larger half of split(s) is s - s / 2 = (s + 1) / 2
+        s = s - (s / 2);
+        ++depth;
+    }
+    return depth;
 }
 
 inline uint8_t find_axis_range_split(const KDLeafPoint* points, uint32_t start, uint32_t end) {
@@ -394,16 +407,17 @@ inline void sort_bestK(NodeEntry* bestK, size_t count) {
     }
 }
 
-}  // namespace
+}  // namespace detail
 
 /// @brief KDTree with SYCL implementation (split 8B implicit-left node / 16B leaf point layout)
 class KDTree : public KNNBase {
 private:
-    using KDNodeVector = shared_vector<KDNode>;
-    using KDLeafPointVector = shared_vector<KDLeafPoint>;
+    using KDNodeVector = shared_vector<detail::KDNode>;
+    using KDLeafPointVector = shared_vector<detail::KDLeafPoint>;
     std::shared_ptr<KDNodeVector> nodes_;
     std::shared_ptr<KDLeafPointVector> points_;
     uintptr_t source_points_addr_ = 0;
+    size_t max_depth_ = 0;
 
 public:
     using Ptr = std::shared_ptr<KDTree>;
@@ -496,31 +510,10 @@ public:
                                         const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
                                         const TransformMatrix& transT = TransformMatrix::Identity(),
                                         bool sorted = false) const override {
-        constexpr size_t MAX_DEPTH = 20;
-        if (k == 1) {
-            return knn_search_async<1, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
-                                                  sorted);
-        } else if (k <= 10) {
-            return knn_search_async<10, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
-                                                   sorted);
-        } else if (k <= 20) {
-            return knn_search_async<20, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
-                                                   sorted);
-        } else if (k <= 30) {
-            return knn_search_async<30, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
-                                                   sorted);
-        } else if (k <= 40) {
-            return knn_search_async<40, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
-                                                   sorted);
-        } else if (k <= 50) {
-            return knn_search_async<50, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
-                                                   sorted);
-        } else if (k <= 100) {
-            return knn_search_async<100, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
-                                                    sorted);
-        } else {
-            throw std::runtime_error("[KDTree::knn_search_async] `k` is too large. not support.");
+        if (this->max_depth_ <= 20) {
+            return this->dispatch_knn_k<20>(queries, k, result, depends, transT, sorted);
         }
+        return this->dispatch_knn_k<32>(queries, k, result, depends, transT, sorted);
     }
 
     /// @brief async radius search
@@ -572,7 +565,78 @@ public:
                                            const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
                                            const TransformMatrix& transT = TransformMatrix::Identity(),
                                            bool sorted = false) const {
-        constexpr size_t MAX_DEPTH = 20;
+        if (this->max_depth_ <= 20) {
+            return this->dispatch_radius_k<20>(queries, max_k, radius, result, depends, transT, sorted);
+        }
+        return this->dispatch_radius_k<32>(queries, max_k, radius, result, depends, transT, sorted);
+    }
+
+    using KNNBase::nearest_neighbor_search;
+
+    /// @brief async nearest neighbor search with optional distance bound
+    /// @param queries query points
+    /// @param result Search result
+    /// @param depends depends sycl events
+    /// @param transT Transform matrix applied to query points
+    /// @param max_distance Optional maximum search distance (infinity/negative for unbounded search)
+    /// @return knn search event
+    sycl_utils::events nearest_neighbor_search_async(
+        const PointCloudShared& queries, KNNResult& result,
+        const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
+        const TransformMatrix& transT = TransformMatrix::Identity(),
+        float max_distance = std::numeric_limits<float>::infinity()) const override {
+        if (max_distance >= 0.0f && std::isfinite(max_distance)) {
+            const float max_dist_sq = max_distance * max_distance;
+            if (max_dist_sq < std::numeric_limits<float>::max()) {
+                if (this->max_depth_ <= 20) {
+                    return radius_search_async<1, 20>(queries.points_ptr(), queries.size(), 1, max_distance, result,
+                                                      depends, transT);
+                }
+                return radius_search_async<1, 32>(queries.points_ptr(), queries.size(), 1, max_distance, result,
+                                                  depends, transT);
+            }
+        }
+        if (this->max_depth_ <= 20) {
+            return knn_search_async<1, 20>(queries.points_ptr(), queries.size(), 1, result, depends, transT);
+        }
+        return knn_search_async<1, 32>(queries.points_ptr(), queries.size(), 1, result, depends, transT);
+    }
+
+private:
+    template <size_t MAX_DEPTH>
+    sycl_utils::events dispatch_knn_k(const PointCloudShared& queries, const size_t k, KNNResult& result,
+                                      const std::vector<sycl::event>& depends, const TransformMatrix& transT,
+                                      bool sorted) const {
+        if (k == 1) {
+            return knn_search_async<1, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
+                                                  sorted);
+        } else if (k <= 10) {
+            return knn_search_async<10, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
+                                                   sorted);
+        } else if (k <= 20) {
+            return knn_search_async<20, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
+                                                   sorted);
+        } else if (k <= 30) {
+            return knn_search_async<30, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
+                                                   sorted);
+        } else if (k <= 40) {
+            return knn_search_async<40, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
+                                                   sorted);
+        } else if (k <= 50) {
+            return knn_search_async<50, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
+                                                   sorted);
+        } else if (k <= 100) {
+            return knn_search_async<100, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,
+                                                    sorted);
+        } else {
+            throw std::runtime_error("[KDTree::knn_search_async] `k` is too large. not support.");
+        }
+    }
+
+    template <size_t MAX_DEPTH>
+    sycl_utils::events dispatch_radius_k(const PointCloudShared& queries, const size_t max_k, const float radius,
+                                         KNNResult& result, const std::vector<sycl::event>& depends,
+                                         const TransformMatrix& transT, bool sorted) const {
         if (max_k == 1) {
             return radius_search_async<1, MAX_DEPTH>(queries.points_ptr(), queries.size(), max_k, radius, result,
                                                      depends, transT, sorted);
@@ -598,33 +662,6 @@ public:
             throw std::runtime_error("[KDTree::radius_search_async] `max_k` is too large. not support.");
         }
     }
-
-    using KNNBase::nearest_neighbor_search;
-
-    /// @brief async nearest neighbor search with optional distance bound
-    /// @param queries query points
-    /// @param result Search result
-    /// @param depends depends sycl events
-    /// @param transT Transform matrix applied to query points
-    /// @param max_distance Optional maximum search distance (infinity/negative for unbounded search)
-    /// @return knn search event
-    sycl_utils::events nearest_neighbor_search_async(
-        const PointCloudShared& queries, KNNResult& result,
-        const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
-        const TransformMatrix& transT = TransformMatrix::Identity(),
-        float max_distance = std::numeric_limits<float>::infinity()) const override {
-        constexpr size_t MAX_DEPTH = 20;
-        if (max_distance >= 0.0f && std::isfinite(max_distance)) {
-            const float max_dist_sq = max_distance * max_distance;
-            if (max_dist_sq < std::numeric_limits<float>::max()) {
-                return radius_search_async<1, MAX_DEPTH>(queries.points_ptr(), queries.size(), 1, max_distance, result,
-                                                         depends, transT);
-            }
-        }
-        return knn_search_async<1, MAX_DEPTH>(queries.points_ptr(), queries.size(), 1, result, depends, transT);
-    }
-
-private:
     bool can_use_spatial_order(const PointType* queries, size_t query_size) const {
         return this->source_points_addr_ != 0 && query_size == this->points_->size() &&
                reinterpret_cast<uintptr_t>(queries) == this->source_points_addr_;
@@ -660,6 +697,7 @@ private:
             this->nodes_->clear();
             this->points_->clear();
             this->source_points_addr_ = 0;
+            this->max_depth_ = 0;
             return;
         }
         if (n >= (1ULL << 30)) {
@@ -667,30 +705,32 @@ private:
         }
 
         const size_t effective_leaf_threshold = std::max<size_t>(1, leaf_threshold);
-        const size_t total_nodes = count_kd_nodes_split(n, effective_leaf_threshold);
+        const size_t total_nodes = detail::count_kd_nodes_split(n, effective_leaf_threshold);
         if (total_nodes >= (1ULL << 30)) {
             throw std::overflow_error("[KDTree::rebuild_impl] node count exceeds 30-bit index capacity.");
         }
 
         this->source_points_addr_ = 0;
+        this->max_depth_ = detail::compute_kd_max_depth(n, effective_leaf_threshold);
         this->nodes_->resize(total_nodes);
         this->points_->resize(n);
 
         // Copy input points directly into the leaf point buffer (no temporary BuildPoint array)
-        KDLeafPoint* pts_ptr = this->points_->data();
+        detail::KDLeafPoint* pts_ptr = this->points_->data();
         for (size_t i = 0; i < n; ++i) {
             const PointType& pt = points[i];
-            pts_ptr[i] = KDLeafPoint{pt[0], pt[1], pt[2], static_cast<int32_t>(i)};
+            pts_ptr[i] = detail::KDLeafPoint{pt[0], pt[1], pt[2], static_cast<int32_t>(i)};
         }
 
-        const size_t worker_count = resolve_build_thread_count(n, effective_leaf_threshold, num_threads);
+        const size_t worker_count = detail::resolve_build_thread_count(n, effective_leaf_threshold, num_threads);
         try {
-            build_tree_iterative_parallel(pts_ptr, this->nodes_->data(), static_cast<uint32_t>(n),
-                                          effective_leaf_threshold, worker_count);
+            detail::build_tree_iterative_parallel(pts_ptr, this->nodes_->data(), static_cast<uint32_t>(n),
+                                                  effective_leaf_threshold, worker_count);
         } catch (...) {
             this->nodes_->clear();
             this->points_->clear();
             this->source_points_addr_ = 0;
+            this->max_depth_ = 0;
             throw;
         }
         this->source_points_addr_ = reinterpret_cast<uintptr_t>(points.data());
@@ -723,13 +763,13 @@ private:
 
                 float qx, qy, qz;
                 if constexpr (ApplyTransform) {
-                    transform_query_xyz(query_ptr[queryIdx], trans_vec, qx, qy, qz);
+                    detail::transform_query_xyz(query_ptr[queryIdx], trans_vec, qx, qy, qz);
                 } else {
-                    extract_query_xyz(query_ptr[queryIdx], qx, qy, qz);
+                    detail::extract_query_xyz(query_ptr[queryIdx], qx, qy, qz);
                 }
 
                 // Single far-side traversal stack
-                NodeEntry farStack[MAX_DEPTH];
+                detail::NodeEntry farStack[MAX_DEPTH];
                 int32_t farStackPtr = 0;
 
                 if constexpr (MAX_K == 1) {
@@ -740,7 +780,7 @@ private:
                     while (nodeIdx >= 0) {
                         auto node = nodes_ptr[nodeIdx];
                         uint32_t tag = node.meta & 3U;
-                        while (tag != LEAF_TAG) {
+                        while (tag != detail::LEAF_TAG) {
                             const float q_coord = (tag == 0U) ? qx : ((tag == 1U) ? qy : qz);
                             const float diff = q_coord - node.split_val;
                             const int32_t leftNode = nodeIdx + 1;
@@ -774,7 +814,7 @@ private:
                         // Avoid `break` inside the pop loop to work around an AdaptiveCpp SSCP/NVPTX miscompile.
                         nodeIdx = -1;
                         while (nodeIdx < 0 && farStackPtr > 0) {
-                            const NodeEntry next = farStack[--farStackPtr];
+                            const detail::NodeEntry next = farStack[--farStackPtr];
                             if (next.dist_sq < best_dist_sq) {
                                 nodeIdx = next.nodeIdx;
                             }
@@ -784,8 +824,8 @@ private:
                     distance_ptr[queryIdx] = best_dist_sq;
                     index_ptr[queryIdx] = best_idx;
                 } else {
-                    NodeEntry bestK[MAX_K];
-                    std::fill(bestK, bestK + MAX_K, NodeEntry{-1, std::numeric_limits<float>::max()});
+                    detail::NodeEntry bestK[MAX_K];
+                    std::fill(bestK, bestK + MAX_K, detail::NodeEntry{-1, std::numeric_limits<float>::max()});
 
                     float kth_dist_sq = std::numeric_limits<float>::max();
                     size_t found_num = 0;
@@ -795,7 +835,7 @@ private:
                     while (nodeIdx >= 0) {
                         auto node = nodes_ptr[nodeIdx];
                         uint32_t tag = node.meta & 3U;
-                        while (tag != LEAF_TAG) {
+                        while (tag != detail::LEAF_TAG) {
                             const float q_coord = (tag == 0U) ? qx : ((tag == 1U) ? qy : qz);
                             const float diff = q_coord - node.split_val;
                             const int32_t leftNode = nodeIdx + 1;
@@ -824,11 +864,11 @@ private:
                                 if (found_num < k) {
                                     bestK[found_num++] = {member.idx, dist_sq};
                                     if (found_num == k) {
-                                        update_bestK_max(bestK, k, max_pos, kth_dist_sq);
+                                        detail::update_bestK_max(bestK, k, max_pos, kth_dist_sq);
                                     }
                                 } else {
                                     bestK[max_pos] = {member.idx, dist_sq};
-                                    update_bestK_max(bestK, k, max_pos, kth_dist_sq);
+                                    detail::update_bestK_max(bestK, k, max_pos, kth_dist_sq);
                                 }
                             }
                         }
@@ -836,7 +876,7 @@ private:
                         // Avoid `break` inside the pop loop to work around an AdaptiveCpp SSCP/NVPTX miscompile.
                         nodeIdx = -1;
                         while (nodeIdx < 0 && farStackPtr > 0) {
-                            const NodeEntry next = farStack[--farStackPtr];
+                            const detail::NodeEntry next = farStack[--farStackPtr];
                             if (next.dist_sq < kth_dist_sq) {
                                 nodeIdx = next.nodeIdx;
                             }
@@ -844,7 +884,7 @@ private:
                     }
 
                     if constexpr (Sorted) {
-                        sort_bestK(bestK, found_num);
+                        detail::sort_bestK(bestK, found_num);
                     }
 
                     for (size_t i = 0; i < k; ++i) {
@@ -880,7 +920,7 @@ private:
 
         this->prepare_result(result, query_size, k);
 
-        const bool apply_transform = !is_identity_transform(transT);
+        const bool apply_transform = !detail::is_identity_transform(transT);
         const bool spatial_order = !apply_transform && this->can_use_spatial_order(queries, query_size);
         if constexpr (MAX_K == 1) {
             if (apply_transform) {
@@ -948,13 +988,13 @@ private:
 
                 float qx, qy, qz;
                 if constexpr (ApplyTransform) {
-                    transform_query_xyz(query_ptr[queryIdx], trans_vec, qx, qy, qz);
+                    detail::transform_query_xyz(query_ptr[queryIdx], trans_vec, qx, qy, qz);
                 } else {
-                    extract_query_xyz(query_ptr[queryIdx], qx, qy, qz);
+                    detail::extract_query_xyz(query_ptr[queryIdx], qx, qy, qz);
                 }
 
                 // Single far-side traversal stack
-                NodeEntry farStack[MAX_DEPTH];
+                detail::NodeEntry farStack[MAX_DEPTH];
                 int32_t farStackPtr = 0;
 
                 if constexpr (MAX_K == 1) {
@@ -966,7 +1006,7 @@ private:
                     while (nodeIdx >= 0) {
                         auto node = nodes_ptr[nodeIdx];
                         uint32_t tag = node.meta & 3U;
-                        while (tag != LEAF_TAG) {
+                        while (tag != detail::LEAF_TAG) {
                             const float q_coord = (tag == 0U) ? qx : ((tag == 1U) ? qy : qz);
                             const float diff = q_coord - node.split_val;
                             const int32_t leftNode = nodeIdx + 1;
@@ -1003,7 +1043,7 @@ private:
                         // Avoid `break` inside the pop loop to work around an AdaptiveCpp SSCP/NVPTX miscompile.
                         nodeIdx = -1;
                         while (nodeIdx < 0 && farStackPtr > 0) {
-                            const NodeEntry next = farStack[--farStackPtr];
+                            const detail::NodeEntry next = farStack[--farStackPtr];
                             if ((best_idx >= 0) ? (next.dist_sq < limit_dist_sq) : (next.dist_sq <= limit_dist_sq)) {
                                 nodeIdx = next.nodeIdx;
                             }
@@ -1013,8 +1053,8 @@ private:
                     distance_ptr[queryIdx] = best_dist_sq;
                     index_ptr[queryIdx] = best_idx;
                 } else {
-                    NodeEntry bestK[MAX_K];
-                    std::fill(bestK, bestK + MAX_K, NodeEntry{-1, std::numeric_limits<float>::max()});
+                    detail::NodeEntry bestK[MAX_K];
+                    std::fill(bestK, bestK + MAX_K, detail::NodeEntry{-1, std::numeric_limits<float>::max()});
 
                     float kth_dist_sq = std::numeric_limits<float>::max();
                     float limit_dist_sq = radius_sq;
@@ -1025,7 +1065,7 @@ private:
                     while (nodeIdx >= 0) {
                         auto node = nodes_ptr[nodeIdx];
                         uint32_t tag = node.meta & 3U;
-                        while (tag != LEAF_TAG) {
+                        while (tag != detail::LEAF_TAG) {
                             const float q_coord = (tag == 0U) ? qx : ((tag == 1U) ? qy : qz);
                             const float diff = q_coord - node.split_val;
                             const int32_t leftNode = nodeIdx + 1;
@@ -1056,12 +1096,12 @@ private:
                                 if (found_num < max_k) {
                                     bestK[found_num++] = {member.idx, dist_sq};
                                     if (found_num == max_k) {
-                                        update_bestK_max(bestK, max_k, max_pos, kth_dist_sq);
+                                        detail::update_bestK_max(bestK, max_k, max_pos, kth_dist_sq);
                                         limit_dist_sq = sycl::fmin(kth_dist_sq, radius_sq);
                                     }
                                 } else {
                                     bestK[max_pos] = {member.idx, dist_sq};
-                                    update_bestK_max(bestK, max_k, max_pos, kth_dist_sq);
+                                    detail::update_bestK_max(bestK, max_k, max_pos, kth_dist_sq);
                                     limit_dist_sq = sycl::fmin(kth_dist_sq, radius_sq);
                                 }
                             }
@@ -1070,7 +1110,7 @@ private:
                         // Avoid `break` inside the pop loop to work around an AdaptiveCpp SSCP/NVPTX miscompile.
                         nodeIdx = -1;
                         while (nodeIdx < 0 && farStackPtr > 0) {
-                            const NodeEntry next = farStack[--farStackPtr];
+                            const detail::NodeEntry next = farStack[--farStackPtr];
                             if ((found_num == max_k) ? (next.dist_sq < limit_dist_sq)
                                                      : (next.dist_sq <= limit_dist_sq)) {
                                 nodeIdx = next.nodeIdx;
@@ -1079,7 +1119,7 @@ private:
                     }
 
                     if constexpr (Sorted) {
-                        sort_bestK(bestK, found_num);
+                        detail::sort_bestK(bestK, found_num);
                     }
 
                     for (size_t i = 0; i < max_k; ++i) {
@@ -1105,6 +1145,9 @@ private:
                                                 const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
                                                 const TransformMatrix& transT = TransformMatrix::Identity(),
                                                 bool sorted = false) const {
+        if (std::isnan(radius) || radius < 0.0f) {
+            throw std::invalid_argument("[KDTree::radius_search_async] radius must be non-negative and non-NaN.");
+        }
         if (query_size == 0 || max_k == 0) {
             this->prepare_result(result, 0, 0);
             return sycl_utils::events();
@@ -1115,7 +1158,7 @@ private:
 
         this->prepare_result(result, query_size, max_k);
 
-        const bool apply_transform = !is_identity_transform(transT);
+        const bool apply_transform = !detail::is_identity_transform(transT);
         const bool spatial_order = !apply_transform && this->can_use_spatial_order(queries, query_size);
         if constexpr (MAX_K == 1) {
             if (apply_transform) {

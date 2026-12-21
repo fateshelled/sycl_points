@@ -66,10 +66,13 @@ public:
 
     /// @brief async nearest neighbor search
     /// @param queries query points
-    /// @param result Search result
+    /// @param result Search result. Implementations that enforce `max_distance` (e.g. KDTree, Octree) set
+    ///               `indices[i] = -1` and `distances[i] = std::numeric_limits<float>::max()` when no neighbor
+    ///               is found within `max_distance`. The base fallback ignores `max_distance` and delegates to
+    ///               `knn_search_async(queries, 1, result, depends, transT)`.
     /// @param depends depends sycl events
     /// @param transT Transform matrix applied to query points
-    /// @param max_distance Optional maximum search distance (infinity for unbounded search)
+    /// @param max_distance Optional maximum search distance (infinity/negative for unbounded search)
     /// @return knn search event
     virtual sycl_utils::events nearest_neighbor_search_async(
         const PointCloudShared& queries, KNNResult& result,

@@ -38,6 +38,7 @@ public:
         this->overlap_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->add_voxel_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->remove_voxel_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
+        this->remove_tombstone_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->rehash_voxel_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->downsample_point_counter_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
         this->map_mutex_ = std::make_shared<std::mutex>();
@@ -94,6 +95,7 @@ public:
         std::lock_guard<std::mutex> lock(*this->map_mutex_);
         this->capacity_ = kCapacityCandidates[0];
         this->voxel_num_ = 0;
+        this->tombstone_num_ = 0;
         this->staleness_counter_ = 0;
         this->has_cov_data_ = false;
         this->has_rgb_data_ = false;
@@ -129,11 +131,20 @@ public:
         std::lock_guard<std::mutex> lock(*this->map_mutex_);
         const size_t N = cloud.size();
 
-        // rehash
-        if (this->rehash_threshold_ < (float)this->voxel_num_ / (float)this->capacity_) {
-            const size_t next_capacity = this->get_next_capacity_value();
-            if (next_capacity > this->capacity_) {
-                this->rehash(next_capacity);
+        // Rehash or compact when live voxels + tombstones exceed the load factor threshold.
+        const float occupied_ratio =
+            static_cast<float>(this->voxel_num_ + this->tombstone_num_) / static_cast<float>(this->capacity_);
+        if (this->rehash_threshold_ < occupied_ratio) {
+            const float live_ratio = static_cast<float>(this->voxel_num_) / static_cast<float>(this->capacity_);
+            if (this->tombstone_num_ > 0 && live_ratio <= this->rehash_threshold_ * 0.5f) {
+                this->rehash(this->capacity_, true);
+            } else {
+                const size_t next_capacity = this->get_next_capacity_value();
+                if (next_capacity > this->capacity_) {
+                    this->rehash(next_capacity);
+                } else if (this->tombstone_num_ > 0) {
+                    this->rehash(this->capacity_, true);
+                }
             }
         }
 
@@ -253,6 +264,7 @@ public:
                         }
                         return;
                     }
+                    // Only stop on truly empty slots (invalid_coord); continue past tombstones (deleted_coord).
                     if (stored_key == VoxelConstants::invalid_coord) {
                         return;
                     }
@@ -434,7 +446,7 @@ private:
     SYCL_EXTERNAL static bool should_include_voxel(uint64_t key, const VoxelCoreData& core, uint32_t min_num_point,
                                                    float min_x, float min_y, float min_z, float max_x, float max_y,
                                                    float max_z) {
-        if (key == VoxelConstants::invalid_coord || core.count < min_num_point) {
+        if (key == VoxelConstants::invalid_coord || key == VoxelConstants::deleted_coord || core.count < min_num_point) {
             return false;
         }
 
@@ -517,6 +529,7 @@ private:
     shared_vector_ptr<uint32_t> overlap_counter_ = nullptr;
     shared_vector_ptr<uint32_t> add_voxel_counter_ = nullptr;
     shared_vector_ptr<uint32_t> remove_voxel_counter_ = nullptr;
+    shared_vector_ptr<uint32_t> remove_tombstone_counter_ = nullptr;
     shared_vector_ptr<uint32_t> rehash_voxel_counter_ = nullptr;
     shared_vector_ptr<uint32_t> downsample_point_counter_ = nullptr;
     // Serializes map updates and queries that reuse device-side counters and storage.
@@ -533,6 +546,7 @@ private:
     size_t wg_size_add_point_cloud_ = 128UL;
 
     size_t voxel_num_ = 0;
+    size_t tombstone_num_ = 0;
     bool has_cov_data_ = false;
     bool has_rgb_data_ = false;
     bool has_intensity_data_ = false;
@@ -596,11 +610,13 @@ private:
                                                uint32_t* last_update_ptr, size_t max_probe, size_t capacity,
                                                Func voxel_num_counter, bool has_cov, bool has_rgb, bool has_intensity) {
         const uint64_t voxel_hash = data.voxel_idx;
-        if (voxel_hash == VoxelConstants::invalid_coord) return;
+        if (voxel_hash == VoxelConstants::invalid_coord || voxel_hash == VoxelConstants::deleted_coord) return;
 
         const size_t mask = capacity - 1;
         size_t slot_idx = static_cast<size_t>(hash_voxel_key(voxel_hash)) & mask;
         for (size_t j = 0; j < max_probe; ++j) {
+            // Only claim genuinely empty slots (invalid_coord); skip tombstones (deleted_coord)
+            // so we never insert a duplicate of a key that already sits further along the chain.
             uint64_t expected = VoxelConstants::invalid_coord;
             if (atomic_ref_uint64_t(key_ptr[slot_idx]).compare_exchange_strong(expected, voxel_hash)) {
                 // count up num of voxel
@@ -816,6 +832,7 @@ private:
         if (this->staleness_counter_ <= this->max_staleness_) return;
 
         this->remove_voxel_counter_->at(0) = 0U;
+        this->remove_tombstone_counter_->at(0) = 0U;
 
         this->queue_.ptr
             ->submit([&](sycl::handler& h) {
@@ -832,7 +849,8 @@ private:
                 const auto last_update_ptr = this->last_update_ptr_->data();
                 auto clear_function = [](uint64_t& key, VoxelCoreData& core, VoxelCovarianceData& covariance,
                                          VoxelColorData& color, VoxelIntensityData& intensity, uint32_t& last_update) {
-                    key = VoxelConstants::invalid_coord;
+                    // Mark deleted slots with a tombstone so linear probe chains stay intact.
+                    key = VoxelConstants::deleted_coord;
                     core = VoxelCoreData{};
                     covariance = VoxelCovarianceData{};
                     color = VoxelColorData{};
@@ -843,6 +861,7 @@ private:
                 const uint32_t remove_staleness = this->staleness_counter_ - this->max_staleness_;
                 auto range = sycl::nd_range<1>(global_size, work_group_size);
                 const auto voxel_num_ptr = this->remove_voxel_counter_->data();
+                const auto tombstone_num_ptr = this->remove_tombstone_counter_->data();
 
                 h.parallel_for(range, [=](sycl::nd_item<1> item) {
                     const uint32_t i = item.get_global_id(0);
@@ -850,6 +869,10 @@ private:
 
                     const auto voxel_hash = key_ptr[i];
                     if (voxel_hash == VoxelConstants::invalid_coord) return;
+                    if (voxel_hash == VoxelConstants::deleted_coord) {
+                        atomic_ref_uint32_t(tombstone_num_ptr[0]).fetch_add(1U);
+                        return;
+                    }
 
                     const auto last_update = last_update_ptr[i];
                     if (last_update >= remove_staleness) {
@@ -859,14 +882,16 @@ private:
                     }
                     clear_function(key_ptr[i], core_ptr[i], covariance_ptr[i], color_ptr[i], intensity_ptr[i],
                                    last_update_ptr[i]);
+                    atomic_ref_uint32_t(tombstone_num_ptr[0]).fetch_add(1U);
                 });
             })
             .wait_and_throw();
+        this->tombstone_num_ = static_cast<size_t>(this->remove_tombstone_counter_->at(0));
         this->update_voxel_num_and_flags(static_cast<size_t>(this->remove_voxel_counter_->at(0)));
     }
 
-    void rehash(size_t new_capacity) {
-        if (this->capacity_ >= new_capacity) return;
+    void rehash(size_t new_capacity, bool force_compaction = false) {
+        if (!force_compaction && this->capacity_ >= new_capacity) return;
 
         const auto old_capacity = this->capacity_;
 
@@ -917,7 +942,7 @@ private:
                     if (i >= N) return;
 
                     const uint64_t key = old_key[i];
-                    if (key == VoxelConstants::invalid_coord) return;
+                    if (key == VoxelConstants::invalid_coord || key == VoxelConstants::deleted_coord) return;
 
                     VoxelLocalData data;
                     data.voxel_idx = key;
@@ -951,6 +976,7 @@ private:
                 });
             })
             .wait_and_throw();
+        this->tombstone_num_ = 0;
         this->update_voxel_num_and_flags(static_cast<size_t>(this->rehash_voxel_counter_->at(0)));
     }
 

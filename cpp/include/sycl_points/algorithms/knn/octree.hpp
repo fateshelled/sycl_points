@@ -113,6 +113,21 @@ public:
                                         const TransformMatrix& transT = TransformMatrix::Identity(),
                                         bool sorted = false) const override;
 
+    using KNNBase::nearest_neighbor_search;
+
+    /// @brief Execute a nearest neighbor search with an optional maximum distance bound.
+    /// @param queries Query point cloud.
+    /// @param result Output container that stores neighbor index (`-1` if none within `max_distance`) and squared distance.
+    /// @param depends SYCL events that must complete before search starts.
+    /// @param transT Transform matrix applied to query points.
+    /// @param max_distance Optional maximum search distance (infinity/negative for unbounded search).
+    /// @return SYCL events for the submitted search kernel.
+    sycl_utils::events nearest_neighbor_search_async(
+        const PointCloudShared& queries, KNNResult& result,
+        const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
+        const TransformMatrix& transT = TransformMatrix::Identity(),
+        float max_distance = std::numeric_limits<float>::infinity()) const override;
+
     /// @brief Accessor for the resolution that was requested at build time.
     [[nodiscard]] float resolution() const { return this->resolution_; }
 
@@ -207,7 +222,8 @@ private:
     template <size_t MAX_K, size_t MAX_DEPTH, bool Sorted = false>
     sycl_utils::events knn_search_async_impl(const PointCloudShared& queries, size_t k, KNNResult& result,
                                              const std::vector<sycl::event>& depends,
-                                             const TransformMatrix& transT = TransformMatrix::Identity()) const;
+                                             const TransformMatrix& transT = TransformMatrix::Identity(),
+                                             float max_dist_sq = std::numeric_limits<float>::max()) const;
 };
 
 /// @brief Initialise the octree with the provided execution queue and parameters.
@@ -520,11 +536,26 @@ inline sycl_utils::events Octree::knn_search_async(const PointCloudShared& queri
     throw std::runtime_error("[Octree::knn_search_async] Requested neighbor count exceeds the supported maximum");
 }
 
+inline sycl_utils::events Octree::nearest_neighbor_search_async(const PointCloudShared& queries, KNNResult& result,
+                                                                const std::vector<sycl::event>& depends,
+                                                                const TransformMatrix& transT,
+                                                                float max_distance) const {
+    constexpr size_t MAX_STACK_DEPTH = 32;
+    float max_dist_sq = std::numeric_limits<float>::max();
+    if (max_distance >= 0.0f && std::isfinite(max_distance)) {
+        const float dist_sq = max_distance * max_distance;
+        if (dist_sq < std::numeric_limits<float>::max()) {
+            max_dist_sq = dist_sq;
+        }
+    }
+    return knn_search_async_impl<1, MAX_STACK_DEPTH, false>(queries, 1, result, depends, transT, max_dist_sq);
+}
+
 template <size_t MAX_K, size_t MAX_DEPTH, bool Sorted>
 // Core implementation of the octree kNN search.
 inline sycl_utils::events Octree::knn_search_async_impl(const PointCloudShared& queries, size_t k, KNNResult& result,
                                                         const std::vector<sycl::event>& depends,
-                                                        const TransformMatrix& transT) const {
+                                                        const TransformMatrix& transT, float max_dist_sq) const {
     static_assert(MAX_DEPTH > 0, "MAX_DEPTH must be greater than zero");
     static_assert(MAX_K > 0, "MAX_K must be greater than zero");
 
@@ -617,6 +648,7 @@ inline sycl_utils::events Octree::knn_search_async_impl(const PointCloudShared& 
             if constexpr (MAX_K == 1) {
                 int32_t best_idx = -1;
                 float best_dist_sq = std::numeric_limits<float>::max();
+                float limit_dist_sq = max_dist_sq;
 
                 while (stack_size > 0) {
                     size_t best_pos = 0;
@@ -631,7 +663,7 @@ inline sycl_utils::events Octree::knn_search_async_impl(const PointCloudShared& 
                     const int32_t current_node_idx = stack[best_pos].nodeIdx;
                     stack[best_pos] = stack[--stack_size];
 
-                    if (min_node_dist_sq > best_dist_sq) {
+                    if ((best_idx >= 0) ? (min_node_dist_sq >= limit_dist_sq) : (min_node_dist_sq > limit_dist_sq)) {
                         continue;
                     }
 
@@ -644,13 +676,14 @@ inline sycl_utils::events Octree::knn_search_async_impl(const PointCloudShared& 
                             const int32_t point_id = leaf_ids_ptr[leaf_start + i];
                             const PointType diff = eigen_utils::subtract<4, 1>(query_point, target_point);
                             const float dist_sq = eigen_utils::dot<4>(diff, diff);
-                            if (dist_sq < best_dist_sq) {
+                            if (dist_sq <= limit_dist_sq && (dist_sq < best_dist_sq || best_idx < 0)) {
                                 best_dist_sq = dist_sq;
                                 best_idx = point_id;
+                                limit_dist_sq = dist_sq;
                             }
                         }
                     } else {
-                        const float worst_dist = sycl::sqrt(best_dist_sq);
+                        const float worst_dist = sycl::sqrt(limit_dist_sq);
                         for (size_t child = 0; child < 8; ++child) {
                             const int32_t child_idx = current_node.data.children[child];
                             if (child_idx < 0) {
@@ -669,7 +702,7 @@ inline sycl_utils::events Octree::knn_search_async_impl(const PointCloudShared& 
                                 continue;
                             }
                             const float child_dist_sq = sycl::fma(dx, dx, sycl::fma(dy, dy, dz * dz));
-                            if (child_dist_sq > best_dist_sq) {
+                            if (child_dist_sq > limit_dist_sq) {
                                 continue;
                             }
                             push_node_to_stack(child_idx, child_dist_sq);
