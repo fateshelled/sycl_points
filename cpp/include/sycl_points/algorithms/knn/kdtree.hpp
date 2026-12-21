@@ -462,32 +462,7 @@ public:
     }
 
     using KNNBase::knn_search;
-
-    /// @brief kNN search with explicit sort option
-    /// @param queries query points
-    /// @param k number of nearest neighbors to search
-    /// @param sorted whether to sort neighbors by ascending distance (default: false)
-    /// @return knn search result
-    KNNResult knn_search(const PointCloudShared& queries, const size_t k, bool sorted) const {
-        KNNResult result;
-        this->knn_search_async(queries, k, result, sorted).wait_and_throw();
-        return result;
-    }
-
-    /// @brief kNN search with explicit sort option
-    /// @param queries query points
-    /// @param k number of nearest neighbors to search
-    /// @param depends depends sycl events
-    /// @param transT Transform matrix applied to query points
-    /// @param sorted whether to sort neighbors by ascending distance (default: false)
-    /// @return knn search result
-    KNNResult knn_search(const PointCloudShared& queries, const size_t k,
-                         const std::vector<sycl::event>& depends, const TransformMatrix& transT,
-                         bool sorted) const {
-        KNNResult result;
-        this->knn_search_async(queries, k, result, depends, transT, sorted).wait_and_throw();
-        return result;
-    }
+    using KNNBase::knn_search_async;
 
     /// @brief async kNN search
     /// @tparam MAX_K maximum of k
@@ -515,36 +490,12 @@ public:
     /// @param result Search result
     /// @param depends depends sycl events
     /// @param transT Transform matrix applied to query points
+    /// @param sorted whether to sort neighbors by ascending distance (default: false)
     /// @return knn search event
     sycl_utils::events knn_search_async(const PointCloudShared& queries, const size_t k, KNNResult& result,
                                         const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
-                                        const TransformMatrix& transT = TransformMatrix::Identity()) const override {
-        return this->knn_search_async(queries, k, result, depends, transT, false);
-    }
-
-    /// @brief async kNN search with explicit sort option
-    /// @param queries query points
-    /// @param k number of nearest neighbors to search
-    /// @param result Search result
-    /// @param sorted whether to sort neighbors by ascending distance
-    /// @return knn search event
-    sycl_utils::events knn_search_async(const PointCloudShared& queries, const size_t k, KNNResult& result,
-                                        bool sorted) const {
-        return this->knn_search_async(queries, k, result, std::vector<sycl::event>(), TransformMatrix::Identity(),
-                                      sorted);
-    }
-
-    /// @brief async kNN search with explicit sort option
-    /// @param queries query points
-    /// @param k number of nearest neighbors to search
-    /// @param result Search result
-    /// @param depends depends sycl events
-    /// @param transT Transform matrix applied to query points
-    /// @param sorted whether to sort neighbors by ascending distance
-    /// @return knn search event
-    sycl_utils::events knn_search_async(const PointCloudShared& queries, const size_t k, KNNResult& result,
-                                        const std::vector<sycl::event>& depends, const TransformMatrix& transT,
-                                        bool sorted) const {
+                                        const TransformMatrix& transT = TransformMatrix::Identity(),
+                                        bool sorted = false) const override {
         constexpr size_t MAX_DEPTH = 20;
         if (k == 1) {
             return knn_search_async<1, MAX_DEPTH>(queries.points_ptr(), queries.size(), k, result, depends, transT,

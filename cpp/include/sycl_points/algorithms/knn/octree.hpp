@@ -97,15 +97,21 @@ public:
     static Ptr build(const sycl_utils::DeviceQueue& queue, const PointCloudShared& points, float resolution,
                      size_t max_points_per_node = 32);
 
-    /// @brief Execute a k-nearest neighbor query for the supplied queries.
+    using KNNBase::knn_search;
+    using KNNBase::knn_search_async;
+
+    /// @brief Execute a k-nearest neighbor query for the supplied queries (defaults to unsorted for k > 1).
     /// @param queries Query point cloud.
     /// @param k Number of neighbors to gather.
-    /// @tparam MAX_DEPTH Maximum number of nodes kept on the traversal stack.
-    /// @tparam MAX_K Maximum number of neighbors that can be requested.
-    /// @return Result container that stores neighbor indices and squared distances.
+    /// @param result Output container that stores neighbor indices and squared distances.
+    /// @param depends SYCL events that must complete before search starts.
+    /// @param transT Transform matrix applied to query points.
+    /// @param sorted Whether to sort neighbors by ascending distance (default: false).
+    /// @return SYCL events for the submitted search kernel.
     sycl_utils::events knn_search_async(const PointCloudShared& queries, const size_t k, KNNResult& result,
                                         const std::vector<sycl::event>& depends = std::vector<sycl::event>(),
-                                        const TransformMatrix& transT = TransformMatrix::Identity()) const override;
+                                        const TransformMatrix& transT = TransformMatrix::Identity(),
+                                        bool sorted = false) const override;
 
     /// @brief Accessor for the resolution that was requested at build time.
     [[nodiscard]] float resolution() const { return this->resolution_; }
@@ -173,7 +179,32 @@ private:
     mutable shared_vector<int32_t> device_point_ids_;
     mutable bool device_dirty_;
 
-    template <size_t MAX_K, size_t MAX_DEPTH>
+    static void update_bestK_max(const NodeEntry* bestK, size_t k, size_t& max_pos, float& kth_dist_sq) {
+        size_t mp = 0;
+        float md = bestK[0].dist_sq;
+        for (size_t i = 1; i < k; ++i) {
+            if (bestK[i].dist_sq > md) {
+                md = bestK[i].dist_sq;
+                mp = i;
+            }
+        }
+        max_pos = mp;
+        kth_dist_sq = md;
+    }
+
+    static void sort_bestK(NodeEntry* bestK, size_t count) {
+        for (size_t i = 1; i < count; ++i) {
+            const NodeEntry key = bestK[i];
+            size_t j = i;
+            while (j > 0 && bestK[j - 1].dist_sq > key.dist_sq) {
+                bestK[j] = bestK[j - 1];
+                --j;
+            }
+            bestK[j] = key;
+        }
+    }
+
+    template <size_t MAX_K, size_t MAX_DEPTH, bool Sorted = false>
     sycl_utils::events knn_search_async_impl(const PointCloudShared& queries, size_t k, KNNResult& result,
                                              const std::vector<sycl::event>& depends,
                                              const TransformMatrix& transT = TransformMatrix::Identity()) const;
@@ -449,10 +480,10 @@ inline Octree::Ptr Octree::build(const sycl_utils::DeviceQueue& queue, const Poi
     return tree;
 }
 
-// Dispatch helper that selects an appropriate MAX_K bound at compile time.
+// Dispatch helper that selects an appropriate MAX_K bound and sort option at compile time.
 inline sycl_utils::events Octree::knn_search_async(const PointCloudShared& queries, const size_t k, KNNResult& result,
                                                    const std::vector<sycl::event>& depends,
-                                                   const TransformMatrix& transT) const {
+                                                   const TransformMatrix& transT, bool sorted) const {
     constexpr size_t MAX_STACK_DEPTH = 32;
     if (k == 0) {
         const size_t query_size = queries.points ? queries.points->size() : 0;
@@ -465,25 +496,31 @@ inline sycl_utils::events Octree::knn_search_async(const PointCloudShared& queri
     }
 
     if (k == 1) {
-        return knn_search_async_impl<1, MAX_STACK_DEPTH>(queries, k, result, depends, transT);
+        return knn_search_async_impl<1, MAX_STACK_DEPTH, false>(queries, k, result, depends, transT);
     } else if (k <= 10) {
-        return knn_search_async_impl<10, MAX_STACK_DEPTH>(queries, k, result, depends, transT);
+        return sorted ? knn_search_async_impl<10, MAX_STACK_DEPTH, true>(queries, k, result, depends, transT)
+                      : knn_search_async_impl<10, MAX_STACK_DEPTH, false>(queries, k, result, depends, transT);
     } else if (k <= 20) {
-        return knn_search_async_impl<20, MAX_STACK_DEPTH>(queries, k, result, depends, transT);
+        return sorted ? knn_search_async_impl<20, MAX_STACK_DEPTH, true>(queries, k, result, depends, transT)
+                      : knn_search_async_impl<20, MAX_STACK_DEPTH, false>(queries, k, result, depends, transT);
     } else if (k <= 30) {
-        return knn_search_async_impl<30, MAX_STACK_DEPTH>(queries, k, result, depends, transT);
+        return sorted ? knn_search_async_impl<30, MAX_STACK_DEPTH, true>(queries, k, result, depends, transT)
+                      : knn_search_async_impl<30, MAX_STACK_DEPTH, false>(queries, k, result, depends, transT);
     } else if (k <= 40) {
-        return knn_search_async_impl<40, MAX_STACK_DEPTH>(queries, k, result, depends, transT);
+        return sorted ? knn_search_async_impl<40, MAX_STACK_DEPTH, true>(queries, k, result, depends, transT)
+                      : knn_search_async_impl<40, MAX_STACK_DEPTH, false>(queries, k, result, depends, transT);
     } else if (k <= 50) {
-        return knn_search_async_impl<50, MAX_STACK_DEPTH>(queries, k, result, depends, transT);
+        return sorted ? knn_search_async_impl<50, MAX_STACK_DEPTH, true>(queries, k, result, depends, transT)
+                      : knn_search_async_impl<50, MAX_STACK_DEPTH, false>(queries, k, result, depends, transT);
     } else if (k <= 100) {
-        return knn_search_async_impl<100, MAX_STACK_DEPTH>(queries, k, result, depends, transT);
+        return sorted ? knn_search_async_impl<100, MAX_STACK_DEPTH, true>(queries, k, result, depends, transT)
+                      : knn_search_async_impl<100, MAX_STACK_DEPTH, false>(queries, k, result, depends, transT);
     }
 
     throw std::runtime_error("[Octree::knn_search_async] Requested neighbor count exceeds the supported maximum");
 }
 
-template <size_t MAX_K, size_t MAX_DEPTH>
+template <size_t MAX_K, size_t MAX_DEPTH, bool Sorted>
 // Core implementation of the octree kNN search.
 inline sycl_utils::events Octree::knn_search_async_impl(const PointCloudShared& queries, size_t k, KNNResult& result,
                                                         const std::vector<sycl::event>& depends,
@@ -549,57 +586,12 @@ inline sycl_utils::events Octree::knn_search_async_impl(const PointCloudShared& 
             transform::kernel::transform_point(query_points_ptr[query_idx], query_point, trans_vec);
             const Eigen::Vector3f query_point_vec(query_point.x(), query_point.y(), query_point.z());
 
-            NodeEntry bestK[MAX_K];  // descending order. head data is largest dist_sq
-            std::fill(bestK, bestK + MAX_K, NodeEntry{-1, std::numeric_limits<float>::max()});
+            if (node_count == 0 || root_index < 0) {
+                return;
+            }
 
             NodeEntry stack[MAX_DEPTH];
             size_t stack_size = 0;
-            size_t neighbor_count = 0;
-
-            auto heap_swap = [&](size_t a, size_t b) { std::swap(bestK[a], bestK[b]); };
-
-            auto sift_up = [&](size_t idx) {
-                while (idx > 0) {
-                    const size_t parent = (idx - 1) / 2;
-                    if (bestK[parent].dist_sq >= bestK[idx].dist_sq) {
-                        break;
-                    }
-                    heap_swap(parent, idx);
-                    idx = parent;
-                }
-            };
-
-            auto sift_down = [&](size_t idx, size_t heap_size) {
-                while (true) {
-                    const size_t left = idx * 2 + 1;
-                    if (left >= heap_size) {
-                        break;
-                    }
-                    const size_t right = left + 1;
-                    const size_t largest =
-                        right < heap_size && bestK[right].dist_sq > bestK[left].dist_sq ? right : left;
-
-                    if (bestK[idx].dist_sq >= bestK[largest].dist_sq) {
-                        break;
-                    }
-                    heap_swap(idx, largest);
-                    idx = largest;
-                }
-            };
-
-            auto current_worst_dist_sq = [&]() {
-                return neighbor_count < k ? std::numeric_limits<float>::infinity() : bestK[0].dist_sq;
-            };
-
-            auto push_candidate = [&](float distance_sq, int32_t index) {
-                if (neighbor_count < k) {
-                    bestK[neighbor_count++] = {index, distance_sq};
-                    sift_up(neighbor_count - 1);
-                } else if (distance_sq < bestK[0].dist_sq) {
-                    bestK[0] = {index, distance_sq};  // overwrite worst result
-                    sift_down(0, neighbor_count);
-                }
-            };
 
             auto push_node_to_stack = [&](int32_t node_idx, float distance_sq) {
                 if (stack_size < MAX_DEPTH) {
@@ -619,81 +611,156 @@ inline sycl_utils::events Octree::knn_search_async_impl(const PointCloudShared& 
                 }
             };
 
-            if (node_count == 0 || root_index < 0) {
-                return;
-            }
-
             push_node_to_stack(root_index, distance_to_aabb(nodes_ptr[root_index].bounds.min_bounds,
                                                             nodes_ptr[root_index].bounds.max_bounds, query_point_vec));
 
-            while (stack_size > 0) {
-                size_t best_pos = 0;
-                float best_dist_sq = stack[0].dist_sq;
-                for (size_t i = 1; i < stack_size; ++i) {
-                    if (stack[i].dist_sq < best_dist_sq) {
-                        best_dist_sq = stack[i].dist_sq;
-                        best_pos = i;
+            if constexpr (MAX_K == 1) {
+                int32_t best_idx = -1;
+                float best_dist_sq = std::numeric_limits<float>::max();
+
+                while (stack_size > 0) {
+                    size_t best_pos = 0;
+                    float min_node_dist_sq = stack[0].dist_sq;
+                    for (size_t i = 1; i < stack_size; ++i) {
+                        if (stack[i].dist_sq < min_node_dist_sq) {
+                            min_node_dist_sq = stack[i].dist_sq;
+                            best_pos = i;
+                        }
+                    }
+
+                    const int32_t current_node_idx = stack[best_pos].nodeIdx;
+                    stack[best_pos] = stack[--stack_size];
+
+                    if (min_node_dist_sq > best_dist_sq) {
+                        continue;
+                    }
+
+                    const Node current_node = nodes_ptr[current_node_idx];
+                    if (current_node.is_leaf) {
+                        const uint32_t leaf_start = current_node.data.leaf.start_index;
+                        const uint32_t leaf_count = current_node.data.leaf.point_count;
+                        for (uint32_t i = 0; i < leaf_count; ++i) {
+                            const auto target_point = leaf_points_ptr[leaf_start + i];
+                            const int32_t point_id = leaf_ids_ptr[leaf_start + i];
+                            const PointType diff = eigen_utils::subtract<4, 1>(query_point, target_point);
+                            const float dist_sq = eigen_utils::dot<4>(diff, diff);
+                            if (dist_sq < best_dist_sq) {
+                                best_dist_sq = dist_sq;
+                                best_idx = point_id;
+                            }
+                        }
+                    } else {
+                        const float worst_dist = sycl::sqrt(best_dist_sq);
+                        for (size_t child = 0; child < 8; ++child) {
+                            const int32_t child_idx = current_node.data.children[child];
+                            if (child_idx < 0) {
+                                continue;
+                            }
+                            const auto min_bounds = nodes_ptr[child_idx].bounds.min_bounds;
+                            const auto max_bounds = nodes_ptr[child_idx].bounds.max_bounds;
+
+                            const float dx = sycl::fmax(0.0f, sycl::fmax(min_bounds.x() - query_point_vec.x(),
+                                                                         query_point_vec.x() - max_bounds.x()));
+                            const float dy = sycl::fmax(0.0f, sycl::fmax(min_bounds.y() - query_point_vec.y(),
+                                                                         query_point_vec.y() - max_bounds.y()));
+                            const float dz = sycl::fmax(0.0f, sycl::fmax(min_bounds.z() - query_point_vec.z(),
+                                                                         query_point_vec.z() - max_bounds.z()));
+                            if (dx > worst_dist || dy > worst_dist || dz > worst_dist) {
+                                continue;
+                            }
+                            const float child_dist_sq = sycl::fma(dx, dx, sycl::fma(dy, dy, dz * dz));
+                            if (child_dist_sq > best_dist_sq) {
+                                continue;
+                            }
+                            push_node_to_stack(child_idx, child_dist_sq);
+                        }
                     }
                 }
 
-                const int32_t current_node_idx = stack[best_pos].nodeIdx;
-                stack[best_pos] = stack[--stack_size];
+                indices_ptr[query_idx] = best_idx;
+                distances_ptr[query_idx] = best_dist_sq;
+            } else {
+                NodeEntry bestK[MAX_K];
+                std::fill(bestK, bestK + MAX_K, NodeEntry{-1, std::numeric_limits<float>::max()});
 
-                const auto worst_dist_sq = current_worst_dist_sq();
-                if (best_dist_sq > worst_dist_sq) {
-                    continue;
+                float kth_dist_sq = std::numeric_limits<float>::max();
+                size_t found_num = 0;
+                size_t max_pos = 0;
+
+                while (stack_size > 0) {
+                    size_t best_pos = 0;
+                    float best_dist_sq = stack[0].dist_sq;
+                    for (size_t i = 1; i < stack_size; ++i) {
+                        if (stack[i].dist_sq < best_dist_sq) {
+                            best_dist_sq = stack[i].dist_sq;
+                            best_pos = i;
+                        }
+                    }
+
+                    const int32_t current_node_idx = stack[best_pos].nodeIdx;
+                    stack[best_pos] = stack[--stack_size];
+
+                    if (best_dist_sq > kth_dist_sq) {
+                        continue;
+                    }
+
+                    const Node current_node = nodes_ptr[current_node_idx];
+                    if (current_node.is_leaf) {
+                        const uint32_t leaf_start = current_node.data.leaf.start_index;
+                        const uint32_t leaf_count = current_node.data.leaf.point_count;
+                        for (uint32_t i = 0; i < leaf_count; ++i) {
+                            const auto target_point = leaf_points_ptr[leaf_start + i];
+                            const int32_t point_id = leaf_ids_ptr[leaf_start + i];
+                            const PointType diff = eigen_utils::subtract<4, 1>(query_point, target_point);
+                            const float dist_sq = eigen_utils::dot<4>(diff, diff);
+                            if (dist_sq < kth_dist_sq) {
+                                if (found_num < k) {
+                                    bestK[found_num++] = {point_id, dist_sq};
+                                    if (found_num == k) {
+                                        update_bestK_max(bestK, k, max_pos, kth_dist_sq);
+                                    }
+                                } else {
+                                    bestK[max_pos] = {point_id, dist_sq};
+                                    update_bestK_max(bestK, k, max_pos, kth_dist_sq);
+                                }
+                            }
+                        }
+                    } else {
+                        const float worst_dist = sycl::sqrt(kth_dist_sq);
+                        for (size_t child = 0; child < 8; ++child) {
+                            const int32_t child_idx = current_node.data.children[child];
+                            if (child_idx < 0) {
+                                continue;
+                            }
+                            const auto min_bounds = nodes_ptr[child_idx].bounds.min_bounds;
+                            const auto max_bounds = nodes_ptr[child_idx].bounds.max_bounds;
+
+                            const float dx = sycl::fmax(0.0f, sycl::fmax(min_bounds.x() - query_point_vec.x(),
+                                                                         query_point_vec.x() - max_bounds.x()));
+                            const float dy = sycl::fmax(0.0f, sycl::fmax(min_bounds.y() - query_point_vec.y(),
+                                                                         query_point_vec.y() - max_bounds.y()));
+                            const float dz = sycl::fmax(0.0f, sycl::fmax(min_bounds.z() - query_point_vec.z(),
+                                                                         query_point_vec.z() - max_bounds.z()));
+                            if (dx > worst_dist || dy > worst_dist || dz > worst_dist) {
+                                continue;
+                            }
+                            const float child_dist_sq = sycl::fma(dx, dx, sycl::fma(dy, dy, dz * dz));
+                            if (child_dist_sq > kth_dist_sq) {
+                                continue;
+                            }
+                            push_node_to_stack(child_idx, child_dist_sq);
+                        }
+                    }
                 }
 
-                const Node current_node = nodes_ptr[current_node_idx];
-                if (current_node.is_leaf) {
-                    const uint32_t leaf_start = current_node.data.leaf.start_index;
-                    const uint32_t leaf_count = current_node.data.leaf.point_count;
-                    for (uint32_t i = 0; i < leaf_count; ++i) {
-                        const auto target_point = leaf_points_ptr[leaf_start + i];
-                        const int32_t point_id = leaf_ids_ptr[leaf_start + i];
-                        const PointType diff = eigen_utils::subtract<4, 1>(query_point, target_point);
-                        const float dist_sq = eigen_utils::dot<4>(diff, diff);
-                        push_candidate(dist_sq, point_id);
-                    }
-                } else {
-                    const auto worst_dist = sycl::sqrt(worst_dist_sq);
-                    for (size_t child = 0; child < 8; ++child) {
-                        const int32_t child_idx = current_node.data.children[child];
-                        if (child_idx < 0) {
-                            continue;
-                        }
-                        const auto min_bounds = nodes_ptr[child_idx].bounds.min_bounds;
-                        const auto max_bounds = nodes_ptr[child_idx].bounds.max_bounds;
-
-                        const float dx = sycl::fmax(0.0f, sycl::fmax(min_bounds.x() - query_point_vec.x(),
-                                                                     query_point_vec.x() - max_bounds.x()));
-                        const float dy = sycl::fmax(0.0f, sycl::fmax(min_bounds.y() - query_point_vec.y(),
-                                                                     query_point_vec.y() - max_bounds.y()));
-                        const float dz = sycl::fmax(0.0f, sycl::fmax(min_bounds.z() - query_point_vec.z(),
-                                                                     query_point_vec.z() - max_bounds.z()));
-                        if (dx > worst_dist || dy > worst_dist || dz > worst_dist) {
-                            continue;
-                        }
-                        const float child_dist_sq = sycl::fma(dx, dx, sycl::fma(dy, dy, dz * dz));
-                        if (child_dist_sq > worst_dist_sq) {
-                            continue;
-                        }
-                        push_node_to_stack(child_idx, child_dist_sq);
-                    }
+                if constexpr (Sorted) {
+                    sort_bestK(bestK, found_num);
                 }
-            }
 
-            size_t heap_size = neighbor_count;
-            while (heap_size > 1) {
-                const size_t last = heap_size - 1;
-                heap_swap(0, last);
-                --heap_size;
-                sift_down(0, heap_size);
-            }
-
-            for (size_t i = 0; i < k; ++i) {
-                indices_ptr[query_idx * k + i] = bestK[i].nodeIdx;
-                distances_ptr[query_idx * k + i] = bestK[i].dist_sq;
+                for (size_t i = 0; i < k; ++i) {
+                    indices_ptr[query_idx * k + i] = bestK[i].nodeIdx;
+                    distances_ptr[query_idx * k + i] = bestK[i].dist_sq;
+                }
             }
         });
     };
