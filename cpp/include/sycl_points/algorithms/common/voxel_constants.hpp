@@ -61,6 +61,42 @@ SYCL_EXTERNAL inline uint64_t compute_voxel_bit(const PointType& point, const fl
             << (VoxelConstants::coord_bit_size * CartesianCoordComponent::Z));
 }
 
+/// @brief Expand the lower 21 bits of an integer so each bit is separated by 2 zero bits.
+SYCL_EXTERNAL inline uint64_t expand_bits_21(uint64_t v) {
+    v &= 0x1FFFFFULL;
+    v = (v | (v << 32)) & 0x001F00000000FFFFULL;
+    v = (v | (v << 16)) & 0x001F0000FF0000FFULL;
+    v = (v | (v << 8)) & 0x100F00F00F00F00FULL;
+    v = (v | (v << 4)) & 0x10C30C30C30C30C3ULL;
+    v = (v | (v << 2)) & 0x1249249249249249ULL;
+    return v;
+}
+
+/// @brief Compute a 63-bit 3D Morton code from 21-bit quantized voxel coordinates.
+SYCL_EXTERNAL inline uint64_t morton3D_21bit(uint64_t x, uint64_t y, uint64_t z) {
+    return expand_bits_21(x) | (expand_bits_21(y) << 1) | (expand_bits_21(z) << 2);
+}
+
+/// @brief Compute a 63-bit 3D Morton voxel key for spatial-locality-preserving sorting.
+SYCL_EXTERNAL inline uint64_t compute_voxel_morton_bit(const PointType& point, const float voxel_size_inv) {
+    if (!sycl::isfinite(point.x()) || !sycl::isfinite(point.y()) || !sycl::isfinite(point.z())) {
+        return VoxelConstants::invalid_coord;
+    }
+
+    const auto coord0 = static_cast<int64_t>(std::floor(point.x() * voxel_size_inv)) + VoxelConstants::coord_offset;
+    const auto coord1 = static_cast<int64_t>(std::floor(point.y() * voxel_size_inv)) + VoxelConstants::coord_offset;
+    const auto coord2 = static_cast<int64_t>(std::floor(point.z() * voxel_size_inv)) + VoxelConstants::coord_offset;
+
+    if (coord0 < 0 || VoxelConstants::coord_bit_mask < coord0 ||  //
+        coord1 < 0 || VoxelConstants::coord_bit_mask < coord1 ||  //
+        coord2 < 0 || VoxelConstants::coord_bit_mask < coord2) {
+        return VoxelConstants::invalid_coord;
+    }
+
+    return morton3D_21bit(static_cast<uint64_t>(coord0), static_cast<uint64_t>(coord1),
+                          static_cast<uint64_t>(coord2));
+}
+
 }  // namespace kernel
 }  // namespace filter
 
