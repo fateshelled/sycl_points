@@ -44,9 +44,9 @@ void compareKNNResults(const sycl_points::algorithms::knn::KNNResult& lhs,
 }
 
 std::filesystem::path locateDataFile(const std::string& relative_path) {
-    const std::vector<std::filesystem::path> search_candidates = {std::filesystem::path(relative_path),
-                                                                  std::filesystem::path("..") / relative_path,
-                                                                  std::filesystem::path("../..") / relative_path};
+    const std::vector<std::filesystem::path> search_candidates = {
+        std::filesystem::path(relative_path), std::filesystem::path("cpp") / relative_path,
+        std::filesystem::path("..") / relative_path, std::filesystem::path("../..") / relative_path};
     for (const auto& candidate : search_candidates) {
         if (std::filesystem::exists(candidate)) {
             return std::filesystem::canonical(candidate);
@@ -145,7 +145,7 @@ TEST(OctreeTest, BenchmarkOctreeAgainstKDTree) {
                 auto tree = sycl_points::algorithms::knn::KDTree::build(queue, target_cloud);
                 const auto build_end = Clock::now();
                 const auto search_start = Clock::now();
-                auto result = tree->knn_search(query_cloud, knn_k);
+                auto result = tree->knn_search(query_cloud, knn_k, true);
                 const auto search_end = Clock::now();
 
                 const double build_ms = std::chrono::duration<double, std::milli>(build_end - build_start).count();
@@ -258,7 +258,7 @@ TEST(OctreeTest, BenchmarkOctreeWithDatasetTargets) {
             auto tree = sycl_points::algorithms::knn::KDTree::build(queue, target);
             const auto build_end = Clock::now();
             const auto search_start = Clock::now();
-            auto result = tree->knn_search(query, knn_k);
+            auto result = tree->knn_search(query, knn_k, true);
             const auto search_end = Clock::now();
 
             const double build_ms = std::chrono::duration<double, std::milli>(build_end - build_start).count();
