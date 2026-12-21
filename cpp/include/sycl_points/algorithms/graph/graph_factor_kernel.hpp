@@ -215,7 +215,8 @@ public:
                                       .matrix();
         const auto T_search = eigen_utils::to_sycl_vec(T_search_mat);
 
-        auto knn_event = target_knn.nearest_neighbor_search_async(source, (*this->neighbors_)[0], {}, T_search_mat);
+        auto knn_event = target_knn.nearest_neighbor_search_async(source, (*this->neighbors_)[0], {}, T_search_mat,
+                                                                  this->params_.max_correspondence_distance);
 
         auto events = this->dispatch([&]<registration::RegType reg, robust::RobustLossType loss>() {
             return this->linearize_async<reg, loss>(source, target, T_src, T_tgt, T_search, robust_scale,

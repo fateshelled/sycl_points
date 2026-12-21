@@ -18,7 +18,8 @@ class DummyKNN : public knn::KNNBase {
 public:
     sycl_utils::events knn_search_async(const PointCloudShared&, const size_t, knn::KNNResult&,
                                         const std::vector<sycl::event>& = std::vector<sycl::event>(),
-                                        const TransformMatrix& = TransformMatrix::Identity()) const override {
+                                        const TransformMatrix& = TransformMatrix::Identity(),
+                                        bool = false) const override {
         return sycl_utils::events();
     }
 };
@@ -29,7 +30,8 @@ public:
 
     sycl_utils::events knn_search_async(const PointCloudShared& queries, const size_t k, knn::KNNResult& result,
                                         const std::vector<sycl::event>& = std::vector<sycl::event>(),
-                                        const TransformMatrix& transT = TransformMatrix::Identity()) const override {
+                                        const TransformMatrix& transT = TransformMatrix::Identity(),
+                                        bool = false) const override {
         ++call_count;
         result.allocate(queries.queue, queries.size(), k);
 

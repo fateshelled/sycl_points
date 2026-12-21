@@ -39,11 +39,14 @@ public:
     /// @param mean_k The number of nearest neighbors to use for mean distance calculation.
     /// @param stddev_mul_thresh The standard deviation multiplier threshold. A point is an outlier if its mean distance
     /// is > (global_mean + stddev_mul_thresh * global_stddev).
-    /// @param remove_from_tree If true, removes the outlier nodes from the KD-Tree as well.
+    /// @param remove_from_tree If true, rebuilds the KD-Tree from the filtered point cloud.
     void statistical(PointCloudShared& cloud, knn::KDTree& tree, size_t mean_k, float stddev_mul_thresh,
                      bool remove_from_tree = false) {
         std::lock_guard<std::mutex> lock(*this->statistical_mutex_);
         const size_t N = cloud.size();
+        if (N == 0 || mean_k == 0) {
+            return;
+        }
         if (N < mean_k) {
             std::cerr << "Not enough points in the cloud [ points = " << N << ", mean_k = " << mean_k << " ]"
                       << std::endl;
@@ -146,7 +149,7 @@ public:
         this->filter_by_flags(cloud);
 
         if (remove_from_tree) {
-            tree.remove_nodes_by_flags(this->get_flags(), this->calculate_indices());
+            tree.rebuild(cloud);
         }
     }
 
@@ -157,17 +160,20 @@ public:
     /// @param tree The KD-Tree for nearest neighbor search.
     /// @param min_k The minimum number of neighbors a point must have within the radius to be considered an inlier.
     /// @param radius The radius to search for neighbors.
-    /// @param remove_from_tree If true, removes the outlier nodes from the KD-Tree as well.
+    /// @param remove_from_tree If true, rebuilds the KD-Tree from the filtered point cloud.
     void radius(PointCloudShared& cloud, knn::KDTree& tree, size_t min_k, float radius, bool remove_from_tree = false) {
         std::lock_guard<std::mutex> lock(*this->statistical_mutex_);
         const size_t N = cloud.size();
+        if (N == 0) {
+            return;
+        }
         if (N < min_k) {
             std::cerr << "Not enough points in the cloud [ points = " << N << ", min_k = " << min_k << " ]"
                       << std::endl;
             return;
         }
         // tree include the point itself, so search min_k + 1
-        auto knn_event = tree.knn_search_async(cloud, min_k + 1, *this->neighbors_);
+        auto knn_event = tree.radius_search_async(cloud, min_k + 1, radius, *this->neighbors_);
 
         this->flags_->resize(cloud.size());
 
@@ -179,10 +185,7 @@ public:
 
                 // get pointers
                 const auto neighbors_index_ptr = this->neighbors_->indices->data();
-                const auto neighbors_distances_ptr = this->neighbors_->distances->data();
                 const auto flag_ptr = this->flags_->data();
-
-                const auto threshold = radius;
 
                 // wait for knn search
                 h.depends_on(knn_event.evs);
@@ -191,8 +194,8 @@ public:
                     const size_t index = item.get_global_id(0);
                     if (index >= N) return;
 
-                    const auto max_dist = neighbors_distances_ptr[index * (min_k + 1) + min_k];
-                    flag_ptr[index] = (max_dist > threshold) ? REMOVE_FLAG : INCLUDE_FLAG;
+                    const int32_t last_idx = neighbors_index_ptr[index * (min_k + 1) + min_k];
+                    flag_ptr[index] = (last_idx < 0) ? REMOVE_FLAG : INCLUDE_FLAG;
                 });
             })
             .wait_and_throw();
@@ -201,7 +204,7 @@ public:
         this->filter_by_flags(cloud);
 
         if (remove_from_tree) {
-            tree.remove_nodes_by_flags(this->get_flags(), this->calculate_indices());
+            tree.rebuild(cloud);
         }
     }
 

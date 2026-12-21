@@ -3,8 +3,8 @@
 #include <algorithm>
 #include <limits>
 #include <random>
+#include <vector>
 
-#include "sycl_points/algorithms/common/filter_by_flags.hpp"
 #include "sycl_points/algorithms/feature/covariance.hpp"
 #include "sycl_points/algorithms/knn/bruteforce.hpp"
 #include "sycl_points/algorithms/knn/kdtree.hpp"
@@ -473,59 +473,78 @@ TEST_F(KDTreeTest, PerformanceLargeDataset) {
     compareKNNResults(kdtree_result, bf_result, k);
 }
 
-TEST_F(KDTreeTest, RemoveByFlags) {
+TEST_F(KDTreeTest, Rebuild) {
     const size_t k = 10;
-    const size_t target_size = 1000;
+    const float radius = 5.0f;
 
-    // Generate point cloud
-    sycl_points::PointCloudCPU target_cpu;
-    target_cpu.points->resize(target_size);
-    generateRandomPoints(target_cpu.points, target_size, point_range);
-
-    auto test_target = sycl_points::PointCloudShared(*queue, target_cpu);
-    auto test_kdtree = sycl_points::algorithms::knn::KDTree::build(*queue, test_target);
-
-    // Initial search - all points find themselves
-    auto initial_result = test_kdtree->knn_search(test_target, k);
-    for (size_t i = 0; i < target_size; ++i) {
-        EXPECT_FLOAT_EQ(0.0f, (*initial_result.distances)[i * k]);
-        EXPECT_EQ(static_cast<int32_t>(i), (*initial_result.indices)[i * k]);
-    }
-
-    // Create removal flags - remove every 10th point
-    sycl_points::shared_vector<uint8_t> flags(target_size, sycl_points::algorithms::filter::INCLUDE_FLAG, *queue->ptr);
-    sycl_points::shared_vector<int32_t> indices(target_size, *queue->ptr);
-    std::iota(indices.begin(), indices.end(), 0);
-    int32_t count = 0;
-    for (size_t i = 0; i < target_size; i += 10) {
-        flags[i] = sycl_points::algorithms::filter::REMOVE_FLAG;
-    }
-    for (size_t i = 0; i < target_size; ++i) {
-        indices[i] = (flags[i] == sycl_points::algorithms::filter::INCLUDE_FLAG) ? count++ : -1;
-    }
-
-    // Apply removal flags
-    test_kdtree->remove_nodes_by_flags(flags, indices);
-
-    // Remove points
-    sycl_points::algorithms::filter::FilterByFlags filter_by_flags(*queue);
-    auto removed_target = test_target;
-    filter_by_flags.filter_by_flags(*removed_target.points, flags);
-
-    // Search BruteForce with removed points
-    const auto bf_result =
-        sycl_points::algorithms::knn::knn_search_bruteforce(*queue, removed_target, removed_target, k);
-
-    // Verify that removed points are not in results
-    auto removed_result = test_kdtree->knn_search(removed_target, k);
-    for (size_t i = 0; i < removed_result.query_size; ++i) {
-        for (size_t j = 0; j < k; ++j) {
-            const size_t result_idx = i * k + j;
-            const int32_t point_idx = (*removed_result.indices)[result_idx];
-            ASSERT_FLOAT_EQ(bf_result.distances->at(result_idx), removed_result.distances->at(result_idx))
-                << "Mismatch in distances at query " << i << ", neighbor " << j;
+    auto make_cloud = [&](size_t n) {
+        if (n == 0) {
+            return sycl_points::PointCloudShared(*queue);
         }
+        sycl_points::PointCloudCPU cpu;
+        cpu.points->resize(n);
+        generateRandomPoints(cpu.points, n, point_range);
+        return sycl_points::PointCloudShared(*queue, cpu);
+    };
+
+    const std::vector<size_t> sizes = {1000, 200, 1500};
+    std::vector<sycl_points::PointCloudShared> clouds;
+    clouds.reserve(sizes.size());
+    for (size_t n : sizes) {
+        clouds.push_back(make_cloud(n));
     }
+
+    sycl_points::algorithms::knn::KDTree tree(*queue);
+    const sycl_points::PointCloudShared* prev_cloud = query_cloud.get();
+
+    auto verify_non_empty = [&](const sycl_points::PointCloudShared& current,
+                                const sycl_points::PointCloudShared& cross_query) {
+        // Self kNN (exercises SpatialOrder dispatch)
+        const auto self_res = tree.knn_search(current, k);
+        const auto self_bf = sycl_points::algorithms::knn::knn_search_bruteforce(*queue, current, current, k);
+        compareKNNResults(self_res, self_bf, k);
+
+        // Cross kNN (verifies source_points_addr_ updates when querying with previous target)
+        const auto cross_res = tree.knn_search(cross_query, k);
+        const auto cross_bf = sycl_points::algorithms::knn::knn_search_bruteforce(*queue, cross_query, current, k);
+        compareKNNResults(cross_res, cross_bf, k);
+
+        // Radius search
+        sycl_points::algorithms::knn::KNNResult rad_res;
+        tree.radius_search_async(cross_query, k, radius, rad_res).wait_and_throw();
+        const auto rad_bf = bruteForceRadiusSearch(cross_query, current, k, radius);
+        compareRadiusResults(rad_res, rad_bf, k);
+    };
+
+    for (const auto& cloud : clouds) {
+        tree.rebuild(cloud);
+        verify_non_empty(cloud, *prev_cloud);
+        prev_cloud = &cloud;
+    }
+
+    // Rebuild with 0 points
+    const auto empty_cloud = make_cloud(0);
+    tree.rebuild(empty_cloud);
+
+    const auto empty_knn = tree.knn_search(clouds.back(), k);
+    ASSERT_EQ(empty_knn.query_size, clouds.back().size());
+    ASSERT_EQ(empty_knn.k, k);
+    for (size_t i = 0; i < empty_knn.query_size * k; ++i) {
+        EXPECT_EQ((*empty_knn.indices)[i], -1);
+    }
+
+    sycl_points::algorithms::knn::KNNResult empty_rad;
+    tree.radius_search_async(clouds.back(), k, radius, empty_rad).wait_and_throw();
+    ASSERT_EQ(empty_rad.query_size, clouds.back().size());
+    ASSERT_EQ(empty_rad.k, k);
+    for (size_t i = 0; i < empty_rad.query_size * k; ++i) {
+        EXPECT_EQ((*empty_rad.indices)[i], -1);
+    }
+
+    // Rebuild back to non-empty after 0-point rebuild
+    const auto final_cloud = make_cloud(500);
+    tree.rebuild(final_cloud);
+    verify_non_empty(final_cloud, clouds.back());
 }
 
 TEST_F(KDTreeTest, RadiusSearchMatchesBruteForce) {
@@ -564,5 +583,141 @@ TEST_F(KDTreeTest, RadiusSearchFillsInvalidEntries) {
 
     const auto bruteforce_result = bruteForceRadiusSearch(small_query, small_target, max_k, radius);
     compareRadiusResults(kdtree_result, bruteforce_result, max_k);
+}
+
+TEST_F(KDTreeTest, BuildWithCustomThreadCounts) {
+    const size_t n = 5000;
+    const size_t q_size = 200;
+    const size_t k = 10;
+
+    sycl_points::PointCloudCPU target_cpu;
+    target_cpu.points->resize(n);
+    generateRandomPoints(target_cpu.points, n, point_range);
+
+    sycl_points::PointCloudCPU query_cpu;
+    query_cpu.points->resize(q_size);
+    generateRandomPoints(query_cpu.points, q_size, point_range);
+
+    const sycl_points::PointCloudShared target(*queue, target_cpu);
+    const sycl_points::PointCloudShared query(*queue, query_cpu);
+    const auto bf_result = sycl_points::algorithms::knn::knn_search_bruteforce(*queue, query, target, k);
+
+    sycl_points::algorithms::knn::KDTree reusable_tree(*queue);
+    const std::vector<size_t> thread_counts = {0, 1, 2, 3, 4, 6, 8, 64};
+
+    for (const size_t nt : thread_counts) {
+        auto built_tree = sycl_points::algorithms::knn::KDTree::build(*queue, target, 16, nt);
+        const auto built_res = built_tree->knn_search(query, k);
+        compareKNNResults(built_res, bf_result, k);
+
+        reusable_tree.rebuild(target, 16, nt);
+        const auto rebuilt_res = reusable_tree.knn_search(query, k);
+        compareKNNResults(rebuilt_res, bf_result, k);
+    }
+}
+
+TEST_F(KDTreeTest, SortedOptionMatchesAscendingOrderAndUnsortedSet) {
+    auto verify_sorted_order = [](const sycl_points::algorithms::knn::KNNResult& res, size_t k) {
+        for (size_t i = 0; i < res.query_size; ++i) {
+            bool seen_invalid = false;
+            float prev_dist = -1.0f;
+            for (size_t j = 0; j < k; ++j) {
+                const int32_t idx = (*res.indices)[i * k + j];
+                const float d = (*res.distances)[i * k + j];
+                if (idx < 0) {
+                    seen_invalid = true;
+                    EXPECT_EQ(d, std::numeric_limits<float>::max());
+                } else {
+                    EXPECT_FALSE(seen_invalid) << "Valid entry after invalid slot at query " << i << ", slot " << j;
+                    if (j > 0) {
+                        EXPECT_LE(prev_dist, d) << "Distances not ascending at query " << i << ", slot " << j;
+                    }
+                    prev_dist = d;
+                }
+            }
+        }
+    };
+
+    for (const size_t k : {size_t{10}, size_t{20}}) {
+        const auto bf_cross = sycl_points::algorithms::knn::knn_search_bruteforce(*queue, *query_cloud, *target_cloud, k);
+        const auto res_unsorted = kdtree->knn_search(*query_cloud, k);
+        const auto res_sorted = kdtree->knn_search(*query_cloud, k, true);
+        compareKNNResults(res_unsorted, bf_cross, k);
+        compareKNNResults(res_sorted, bf_cross, k);
+        verify_sorted_order(res_sorted, k);
+
+        // Also test SpatialOrder + Sorted=true path
+        const auto bf_self = sycl_points::algorithms::knn::knn_search_bruteforce(*queue, *target_cloud, *target_cloud, k);
+        const auto self_sorted = kdtree->knn_search(*target_cloud, k, true);
+        compareKNNResults(self_sorted, bf_self, k);
+        verify_sorted_order(self_sorted, k);
+    }
+
+    // Test radius_search_async sorted=false (default) and sorted=true with partial fills
+    const size_t max_k = 10;
+    const float radius = 3.0f;
+    const auto bf_rad = bruteForceRadiusSearch(*query_cloud, *target_cloud, max_k, radius);
+
+    sycl_points::algorithms::knn::KNNResult rad_unsorted;
+    kdtree->radius_search_async(*query_cloud, max_k, radius, rad_unsorted).wait_and_throw();
+    compareRadiusResults(rad_unsorted, bf_rad, max_k);
+    for (size_t i = 0; i < rad_unsorted.query_size; ++i) {
+        bool seen_invalid = false;
+        for (size_t j = 0; j < max_k; ++j) {
+            if ((*rad_unsorted.indices)[i * max_k + j] < 0) {
+                seen_invalid = true;
+            } else {
+                EXPECT_FALSE(seen_invalid) << "Unsorted radius result not packed at query " << i << ", slot " << j;
+            }
+        }
+    }
+
+    sycl_points::algorithms::knn::KNNResult rad_sorted;
+    kdtree->radius_search_async(*query_cloud, max_k, radius, rad_sorted, true).wait_and_throw();
+    compareRadiusResults(rad_sorted, bf_rad, max_k);
+    verify_sorted_order(rad_sorted, max_k);
+}
+
+TEST_F(KDTreeTest, RadiusSearchRejectsNegativeAndNaNRadius) {
+    sycl_points::PointCloudCPU target_cpu;
+    target_cpu.points->push_back(sycl_points::PointType(0.0f, 0.0f, 0.0f, 1.0f));
+    target_cpu.points->push_back(sycl_points::PointType(1.0f, 0.0f, 0.0f, 1.0f));
+    sycl_points::PointCloudShared target_cloud(*queue, target_cpu);
+
+    sycl_points::PointCloudCPU query_cpu;
+    query_cpu.points->push_back(sycl_points::PointType(0.1f, 0.0f, 0.0f, 1.0f));
+    sycl_points::PointCloudShared query_cloud(*queue, query_cpu);
+
+    auto kdtree = sycl_points::algorithms::knn::KDTree::build(*queue, target_cloud);
+
+    sycl_points::algorithms::knn::KNNResult res;
+    EXPECT_THROW(kdtree->radius_search_async(query_cloud, 2, -1.0f, res), std::invalid_argument);
+    EXPECT_THROW(kdtree->radius_search_async(query_cloud, 2, std::numeric_limits<float>::quiet_NaN(), res),
+                 std::invalid_argument);
+}
+
+TEST_F(KDTreeTest, NearestNeighborSearchRespectsMaxDistance) {
+    sycl_points::PointCloudCPU target_cpu;
+    target_cpu.points->push_back(sycl_points::PointType(0.0f, 0.0f, 0.0f, 1.0f));
+    target_cpu.points->push_back(sycl_points::PointType(5.0f, 0.0f, 0.0f, 1.0f));
+    auto target = std::make_shared<sycl_points::PointCloudShared>(*queue, target_cpu);
+
+    sycl_points::PointCloudCPU query_cpu;
+    query_cpu.points->push_back(sycl_points::PointType(0.5f, 0.0f, 0.0f, 1.0f));   // dist = 0.5 -> hit
+    query_cpu.points->push_back(sycl_points::PointType(2.0f, 0.0f, 0.0f, 1.0f));   // dist = 2.0 -> boundary hit
+    query_cpu.points->push_back(sycl_points::PointType(2.5f, 0.0f, 0.0f, 1.0f));   // dist = 2.5 -> miss
+    auto query = std::make_shared<sycl_points::PointCloudShared>(*queue, query_cpu);
+
+    auto kdtree = sycl_points::algorithms::knn::KDTree::build(*queue, *target);
+    sycl_points::algorithms::knn::KNNResult res;
+    kdtree->nearest_neighbor_search(*query, res, {}, sycl_points::TransformMatrix::Identity(), 2.0f);
+
+    ASSERT_EQ(res.indices->size(), 3U);
+    EXPECT_EQ((*res.indices)[0], 0);
+    EXPECT_NEAR((*res.distances)[0], 0.25f, 1e-5f);
+    EXPECT_EQ((*res.indices)[1], 0);
+    EXPECT_NEAR((*res.distances)[1], 4.0f, 1e-5f);
+    EXPECT_EQ((*res.indices)[2], -1);
+    EXPECT_EQ((*res.distances)[2], std::numeric_limits<float>::max());
 }
 

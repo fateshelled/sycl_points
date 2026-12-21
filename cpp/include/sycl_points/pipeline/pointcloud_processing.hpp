@@ -150,7 +150,16 @@ private:
     }
 
     void compute_covariances_impl(PointCloudShared& scan, ProcessingContext& ctx) const {
-        auto events = ctx.tree->knn_search_async(scan, this->covs_params_.neighbor_num, ctx.knn_result);
+        const size_t cov_k = this->covs_params_.neighbor_num;
+        // Sorting is required only when a downstream intensity filter slices a prefix (k_limit < cov_k).
+        const bool need_sorted =
+            scan.has_intensity() &&
+            ((this->scan_params_.intensity_gaussian.enable &&
+              this->scan_params_.intensity_gaussian.neighbor_num < cov_k) ||
+             (this->scan_params_.intensity_local_mean_norm.enable &&
+              this->scan_params_.intensity_local_mean_norm.neighbor_num < cov_k));
+
+        auto events = ctx.tree->knn_search_async(scan, cov_k, ctx.knn_result, need_sorted);
 
         if (this->covs_params_.m_estimation.enable) {
             events += algorithms::covariance::estimate_robust_async(

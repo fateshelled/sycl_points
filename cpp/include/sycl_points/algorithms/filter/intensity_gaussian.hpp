@@ -100,6 +100,7 @@ SYCL_EXTERNAL inline float compute(const PointType* points, const float* intensi
 /// @param k_limit        If > 0, use only the first k_limit neighbors from neighbors (must be <= neighbors.k).
 ///                       Allows reusing a larger KNNResult (e.g. from covariance estimation) while
 ///                       limiting the actual computation to the requested count.
+///                       When k_limit > 0 && k_limit < neighbors.k, `neighbors` must be sorted in ascending distance order.
 inline void smooth_intensity(PointCloudShared& cloud, const knn::KNNResult& neighbors, float sigma_azimuth,
                              float sigma_elevation, float sigma_range = 0.05f, size_t k_limit = 0) {
     const size_t N = cloud.size();
