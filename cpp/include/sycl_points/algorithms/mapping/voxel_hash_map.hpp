@@ -241,8 +241,9 @@ public:
                     return;
                 }
 
+                const size_t mask = capacity - 1;
+                size_t slot = static_cast<size_t>(hash_voxel_key(voxel_hash)) & mask;
                 for (size_t probe = 0; probe < max_probe; ++probe) {
-                    const size_t slot = compute_slot_id(voxel_hash, probe, capacity);
                     const uint64_t stored_key = key_ptr[slot];
                     if (stored_key == voxel_hash) {
                         // Count as overlap only when enough samples were accumulated in the voxel.
@@ -255,6 +256,7 @@ public:
                     if (stored_key == VoxelConstants::invalid_coord) {
                         return;
                     }
+                    slot = (slot + 1) & mask;
                 }
             });
         });
@@ -501,7 +503,7 @@ private:
     float voxel_size_ = 0.0f;
     float voxel_size_inv_ = 0.0f;
     inline static constexpr std::array<size_t, 11> kCapacityCandidates = {
-        30029, 60013, 120011, 240007, 480013, 960017, 1920001, 3840007, 7680017, 15360013, 30720007};  // prime number
+        32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432};  // power of two
     size_t capacity_ = kCapacityCandidates[0];
 
     shared_vector_ptr<uint64_t> key_ptr_ = nullptr;
@@ -596,9 +598,9 @@ private:
         const uint64_t voxel_hash = data.voxel_idx;
         if (voxel_hash == VoxelConstants::invalid_coord) return;
 
+        const size_t mask = capacity - 1;
+        size_t slot_idx = static_cast<size_t>(hash_voxel_key(voxel_hash)) & mask;
         for (size_t j = 0; j < max_probe; ++j) {
-            const size_t slot_idx = compute_slot_id(voxel_hash, j, capacity);
-
             uint64_t expected = VoxelConstants::invalid_coord;
             if (atomic_ref_uint64_t(key_ptr[slot_idx]).compare_exchange_strong(expected, voxel_hash)) {
                 // count up num of voxel
@@ -617,14 +619,17 @@ private:
                 atomic_store_timestamp(current, last_update_ptr[slot_idx]);
                 break;
             }
+            slot_idx = (slot_idx + 1) & mask;
         }
     }
 
-    SYCL_EXTERNAL static uint64_t hash2(uint64_t voxel_hash, size_t capacity) {
-        return (capacity - 2) - (voxel_hash % (capacity - 2));
-    }
-    SYCL_EXTERNAL static size_t compute_slot_id(uint64_t voxel_hash, size_t probe, size_t capacity) {
-        return (voxel_hash + probe * hash2(voxel_hash, capacity)) % capacity;
+    SYCL_EXTERNAL static uint64_t hash_voxel_key(uint64_t key) {
+        key ^= key >> 30;
+        key *= 0xbf58476d1ce4e5b9ULL;
+        key ^= key >> 27;
+        key *= 0x94d049bb133111ebULL;
+        key ^= key >> 31;
+        return key;
     }
 
     void add_point_cloud_impl(const PointCloudShared& cloud, const Eigen::Isometry3f& sensor_pose) {
