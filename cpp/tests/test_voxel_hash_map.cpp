@@ -470,11 +470,11 @@ TEST(VoxelHashMapTest, PreservesDataAfterRehash) {
             {20.5f, 0.5f, 0.5f},
         };
         auto cloud1 = MakePointCloud(queue, batch1_positions);
-        // This call should trigger rehash (threshold 0.0 < 0/30029 is false at first,
+        // This call should trigger rehash (threshold 0.0 < 0/32768 is false at first,
         // but after the first add the voxel count becomes 3, so next add triggers rehash).
         voxel_map.add_point_cloud(cloud1, Eigen::Isometry3f::Identity());
 
-        // Insert a second batch to trigger rehash (voxel_num=3, 3/30029 > 0.0).
+        // Insert a second batch to trigger rehash (voxel_num=3, 3/32768 > 0.0).
         const std::vector<Eigen::Vector3f> batch2_positions = {
             {30.5f, 0.5f, 0.5f},
             {40.5f, 0.5f, 0.5f},

@@ -333,7 +333,7 @@ inline void build_tree_iterative_parallel(KDLeafPoint* pts, KDNode* nodes, uint3
 
     std::exception_ptr worker_exception = nullptr;
     std::mutex exception_mutex;
-    std::vector<std::thread> workers;
+    std::vector<std::jthread> workers;
     workers.reserve(num_tasks - 1);
     size_t fallback_start = num_tasks;
 
@@ -418,6 +418,7 @@ private:
     std::shared_ptr<KDLeafPointVector> points_;
     uintptr_t source_points_addr_ = 0;
     size_t max_depth_ = 0;
+    size_t search_wg_size_ = 1;
 
 public:
     using Ptr = std::shared_ptr<KDTree>;
@@ -428,6 +429,7 @@ public:
     KDTree(const sycl_utils::DeviceQueue& q) : queue(q) {
         nodes_ = std::make_shared<KDNodeVector>(0, *this->queue.ptr);
         points_ = std::make_shared<KDLeafPointVector>(0, *this->queue.ptr);
+        this->search_wg_size_ = this->compute_search_work_group_size();
     }
 
     /// @brief Destructor
@@ -675,7 +677,7 @@ private:
         }
     }
 
-    size_t get_search_work_group_size(size_t gpu_wg_cap = 128) const {
+    size_t compute_search_work_group_size(size_t gpu_wg_cap = 128) const {
         if (this->queue.is_cpu()) {
             return this->queue.get_work_group_size();
         }
@@ -689,6 +691,8 @@ private:
         }
         return std::max<size_t>(1UL, wg_size);
     }
+
+    size_t get_search_work_group_size() const { return this->search_wg_size_; }
 
     /// @brief Rebuild split-layout KDTree directly in USM shared memory
     void rebuild_impl(const PointContainerShared& points, size_t leaf_threshold = 16, size_t num_threads = 0) {

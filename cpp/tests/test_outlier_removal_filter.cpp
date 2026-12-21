@@ -97,5 +97,30 @@ TEST_F(OutlierRemovalFilterTest, StatisticalRemovalRemovesOutliers) {
     }
 }
 
+TEST_F(OutlierRemovalFilterTest, EmptyCloudAndZeroKDoNotThrow) {
+    PointCloudCPU empty_cpu;
+    PointCloudShared empty_cloud(*queue_, empty_cpu);
+    auto empty_tree = algorithms::knn::KDTree::build(*queue_, empty_cloud);
+    algorithms::filter::OutlierRemoval filter(*queue_);
+
+    EXPECT_NO_THROW(filter.radius(empty_cloud, *empty_tree, 3, 0.5f, true));
+    EXPECT_EQ(empty_cloud.size(), 0U);
+
+    EXPECT_NO_THROW(filter.statistical(empty_cloud, *empty_tree, 3, 1.0f, true));
+    EXPECT_EQ(empty_cloud.size(), 0U);
+
+    EXPECT_NO_THROW(filter.statistical(empty_cloud, *empty_tree, 0, 1.0f, false));
+    EXPECT_EQ(empty_cloud.size(), 0U);
+
+    PointCloudCPU small_cpu;
+    small_cpu.points->push_back(PointType(0.0f, 0.0f, 0.0f, 1.0f));
+    small_cpu.points->push_back(PointType(1.0f, 0.0f, 0.0f, 1.0f));
+    PointCloudShared small_cloud(*queue_, small_cpu);
+    auto small_tree = algorithms::knn::KDTree::build(*queue_, small_cloud);
+
+    EXPECT_NO_THROW(filter.statistical(small_cloud, *small_tree, 0, 1.0f, false));
+    EXPECT_EQ(small_cloud.size(), 2U);
+}
+
 }  // namespace
 }  // namespace sycl_points

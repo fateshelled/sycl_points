@@ -253,7 +253,7 @@ public:
                 }
 
                 const size_t mask = capacity - 1;
-                size_t slot = static_cast<size_t>(hash_voxel_key(voxel_hash)) & mask;
+                size_t slot = static_cast<size_t>(kernel::hash_voxel_key(voxel_hash)) & mask;
                 for (size_t probe = 0; probe < max_probe; ++probe) {
                     const uint64_t stored_key = key_ptr[slot];
                     if (stored_key == voxel_hash) {
@@ -613,7 +613,7 @@ private:
         if (voxel_hash == VoxelConstants::invalid_coord || voxel_hash == VoxelConstants::deleted_coord) return;
 
         const size_t mask = capacity - 1;
-        size_t slot_idx = static_cast<size_t>(hash_voxel_key(voxel_hash)) & mask;
+        size_t slot_idx = static_cast<size_t>(kernel::hash_voxel_key(voxel_hash)) & mask;
         for (size_t j = 0; j < max_probe; ++j) {
             // Only claim genuinely empty slots (invalid_coord); skip tombstones (deleted_coord)
             // so we never insert a duplicate of a key that already sits further along the chain.
@@ -637,15 +637,6 @@ private:
             }
             slot_idx = (slot_idx + 1) & mask;
         }
-    }
-
-    SYCL_EXTERNAL static uint64_t hash_voxel_key(uint64_t key) {
-        key ^= key >> 30;
-        key *= 0xbf58476d1ce4e5b9ULL;
-        key ^= key >> 27;
-        key *= 0x94d049bb133111ebULL;
-        key ^= key >> 31;
-        return key;
     }
 
     void add_point_cloud_impl(const PointCloudShared& cloud, const Eigen::Isometry3f& sensor_pose) {

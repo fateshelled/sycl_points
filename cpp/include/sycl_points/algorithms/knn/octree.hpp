@@ -451,6 +451,12 @@ inline void Octree::sync_device_buffers() const {
         this->nodes_.clear();
         this->device_points_.clear();
         this->device_point_ids_.clear();
+        this->host_nodes_.clear();
+        this->host_nodes_.shrink_to_fit();
+        this->host_leaf_points_.clear();
+        this->host_leaf_points_.shrink_to_fit();
+        this->host_subtree_sizes_.clear();
+        this->host_subtree_sizes_.shrink_to_fit();
         this->device_dirty_ = false;
         return;
     }
@@ -480,6 +486,14 @@ inline void Octree::sync_device_buffers() const {
         }
         this->nodes_[idx] = device_node;
     }
+
+    // Octree is immutable after build; release host staging buffers once synced to USM.
+    this->host_nodes_.clear();
+    this->host_nodes_.shrink_to_fit();
+    this->host_leaf_points_.clear();
+    this->host_leaf_points_.shrink_to_fit();
+    this->host_subtree_sizes_.clear();
+    this->host_subtree_sizes_.shrink_to_fit();
 
     this->device_dirty_ = false;
 }

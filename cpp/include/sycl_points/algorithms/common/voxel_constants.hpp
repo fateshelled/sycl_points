@@ -33,32 +33,66 @@ struct PolarCoordComponent {
 namespace filter {
 namespace kernel {
 
+/// @brief Mix a 64-bit voxel key (SplitMix64 finalizer) for open-addressing hash tables.
+SYCL_EXTERNAL inline uint64_t hash_voxel_key(uint64_t key) {
+    key ^= key >> 30;
+    key *= 0xbf58476d1ce4e5b9ULL;
+    key ^= key >> 27;
+    key *= 0x94d049bb133111ebULL;
+    key ^= key >> 31;
+    return key;
+}
+
+/// @brief Quantize a 3D point into 21-bit unsigned voxel coordinates with float-range guard before int64 conversion.
+SYCL_EXTERNAL inline bool quantize_voxel_coords(const PointType& point, const float voxel_size_inv, uint64_t& c0,
+                                                uint64_t& c1, uint64_t& c2) {
+    if (!sycl::isfinite(point.x()) || !sycl::isfinite(point.y()) || !sycl::isfinite(point.z())) {
+        return false;
+    }
+
+    const float fx = sycl::floor(point.x() * voxel_size_inv);
+    const float fy = sycl::floor(point.y() * voxel_size_inv);
+    const float fz = sycl::floor(point.z() * voxel_size_inv);
+
+    // Guard before int64_t conversion to avoid undefined behavior on large finite coordinates (e.g. 1e20f).
+    constexpr float min_coord_f = static_cast<float>(-VoxelConstants::coord_offset);
+    constexpr float max_coord_f = static_cast<float>(VoxelConstants::coord_bit_mask - VoxelConstants::coord_offset);
+    if (fx < min_coord_f || fx > max_coord_f ||  //
+        fy < min_coord_f || fy > max_coord_f ||  //
+        fz < min_coord_f || fz > max_coord_f) {
+        return false;
+    }
+
+    const auto coord0 = static_cast<int64_t>(fx) + VoxelConstants::coord_offset;
+    const auto coord1 = static_cast<int64_t>(fy) + VoxelConstants::coord_offset;
+    const auto coord2 = static_cast<int64_t>(fz) + VoxelConstants::coord_offset;
+
+    if (coord0 < 0 || VoxelConstants::coord_bit_mask < coord0 ||  //
+        coord1 < 0 || VoxelConstants::coord_bit_mask < coord1 ||  //
+        coord2 < 0 || VoxelConstants::coord_bit_mask < coord2) {
+        return false;
+    }
+
+    c0 = static_cast<uint64_t>(coord0);
+    c1 = static_cast<uint64_t>(coord1);
+    c2 = static_cast<uint64_t>(coord2);
+    return true;
+}
+
 SYCL_EXTERNAL inline uint64_t compute_voxel_bit(const PointType& point, const float voxel_size_inv) {
     // Ref: https://github.com/koide3/gtsam_points/blob/master/src/gtsam_points/types/point_cloud_cpu_funcs.cpp
     // function: voxelgrid_sampling
     // MIT License
 
-    if (!sycl::isfinite(point.x()) || !sycl::isfinite(point.y()) || !sycl::isfinite(point.z())) {
-        return VoxelConstants::invalid_coord;
-    }
-
-    const auto coord0 = static_cast<int64_t>(std::floor(point.x() * voxel_size_inv)) + VoxelConstants::coord_offset;
-    const auto coord1 = static_cast<int64_t>(std::floor(point.y() * voxel_size_inv)) + VoxelConstants::coord_offset;
-    const auto coord2 = static_cast<int64_t>(std::floor(point.z() * voxel_size_inv)) + VoxelConstants::coord_offset;
-
-    if (coord0 < 0 || VoxelConstants::coord_bit_mask < coord0 ||  //
-        coord1 < 0 || VoxelConstants::coord_bit_mask < coord1 ||  //
-        coord2 < 0 || VoxelConstants::coord_bit_mask < coord2) {
+    uint64_t c0 = 0, c1 = 0, c2 = 0;
+    if (!quantize_voxel_coords(point, voxel_size_inv, c0, c1, c2)) {
         return VoxelConstants::invalid_coord;
     }
 
     // Compute voxel coord bits (0|1bit, z|21bit, y|21bit, x|21bit)
-    return (static_cast<uint64_t>(coord0 & VoxelConstants::coord_bit_mask)
-            << (VoxelConstants::coord_bit_size * CartesianCoordComponent::X)) |
-           (static_cast<uint64_t>(coord1 & VoxelConstants::coord_bit_mask)
-            << (VoxelConstants::coord_bit_size * CartesianCoordComponent::Y)) |
-           (static_cast<uint64_t>(coord2 & VoxelConstants::coord_bit_mask)
-            << (VoxelConstants::coord_bit_size * CartesianCoordComponent::Z));
+    return ((c0 & VoxelConstants::coord_bit_mask) << (VoxelConstants::coord_bit_size * CartesianCoordComponent::X)) |
+           ((c1 & VoxelConstants::coord_bit_mask) << (VoxelConstants::coord_bit_size * CartesianCoordComponent::Y)) |
+           ((c2 & VoxelConstants::coord_bit_mask) << (VoxelConstants::coord_bit_size * CartesianCoordComponent::Z));
 }
 
 /// @brief Expand the lower 21 bits of an integer so each bit is separated by 2 zero bits.
@@ -79,22 +113,12 @@ SYCL_EXTERNAL inline uint64_t morton3D_21bit(uint64_t x, uint64_t y, uint64_t z)
 
 /// @brief Compute a 63-bit 3D Morton voxel key for spatial-locality-preserving sorting.
 SYCL_EXTERNAL inline uint64_t compute_voxel_morton_bit(const PointType& point, const float voxel_size_inv) {
-    if (!sycl::isfinite(point.x()) || !sycl::isfinite(point.y()) || !sycl::isfinite(point.z())) {
+    uint64_t c0 = 0, c1 = 0, c2 = 0;
+    if (!quantize_voxel_coords(point, voxel_size_inv, c0, c1, c2)) {
         return VoxelConstants::invalid_coord;
     }
 
-    const auto coord0 = static_cast<int64_t>(std::floor(point.x() * voxel_size_inv)) + VoxelConstants::coord_offset;
-    const auto coord1 = static_cast<int64_t>(std::floor(point.y() * voxel_size_inv)) + VoxelConstants::coord_offset;
-    const auto coord2 = static_cast<int64_t>(std::floor(point.z() * voxel_size_inv)) + VoxelConstants::coord_offset;
-
-    if (coord0 < 0 || VoxelConstants::coord_bit_mask < coord0 ||  //
-        coord1 < 0 || VoxelConstants::coord_bit_mask < coord1 ||  //
-        coord2 < 0 || VoxelConstants::coord_bit_mask < coord2) {
-        return VoxelConstants::invalid_coord;
-    }
-
-    return morton3D_21bit(static_cast<uint64_t>(coord0), static_cast<uint64_t>(coord1),
-                          static_cast<uint64_t>(coord2));
+    return morton3D_21bit(c0, c1, c2);
 }
 
 }  // namespace kernel
