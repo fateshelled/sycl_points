@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <numeric>
 #include <vector>
 
 #include "sycl_points/algorithms/imu/imu_preintegration.hpp"
@@ -41,7 +42,9 @@ public:
 
     /// @brief Whether the window spans the configured duration with enough nodes.
     bool ready() const {
-        return this->frames_.size() >= 3 && this->params_.window_duration_sec > 0.0f &&
+        return std::isfinite(this->accel_scale_) && this->accel_scale_ > 0.0 &&
+               std::isfinite(this->params_.window_duration_sec) && this->params_.window_duration_sec > 0.0f &&
+               this->frames_.size() >= 3 &&
                (this->frames_.back().timestamp - this->frames_.front().timestamp) >=
                    static_cast<double>(this->params_.window_duration_sec);
     }
@@ -49,6 +52,11 @@ public:
     /// @brief Push a newly accepted LiDAR frame and its bracketing IMU batch.
     void push_frame(double timestamp, const Eigen::Vector3f& lidar_position, const Eigen::Matrix3f& R_world_lidar,
                     const std::vector<imu::IMUMeasurement>& imu_batch) {
+        if (!std::isfinite(this->accel_scale_) || this->accel_scale_ <= 0.0 ||
+            !std::isfinite(this->params_.window_duration_sec) || this->params_.window_duration_sec <= 0.0f) {
+            this->clear();
+            return;
+        }
         if (!std::isfinite(timestamp) || !lidar_position.allFinite() || !R_world_lidar.allFinite()) {
             this->clear();
             return;
@@ -77,8 +85,8 @@ public:
             return;
         }
 
-        const Eigen::Quaterniond q_prev(prev.R_world_imu);
-        const Eigen::Quaterniond q_curr(node.R_world_imu);
+        const Eigen::Quaterniond q_prev = Eigen::Quaterniond(prev.R_world_imu).normalized();
+        const Eigen::Quaterniond q_curr = Eigen::Quaterniond(node.R_world_imu).normalized();
         const double max_imu_gap = static_cast<double>(this->params_.max_imu_gap_sec);
 
         double covered = prev.timestamp;
@@ -102,7 +110,7 @@ public:
                 break;
             }
 
-            const double t_mid = 0.5 * (lo + hi);
+            const double t_mid = std::midpoint(lo, hi);
             const double alpha = (t_mid - m0.timestamp) / (m1.timestamp - m0.timestamp);
             const Eigen::Vector3d a0 = m0.accel.cast<double>() * this->accel_scale_;
             const Eigen::Vector3d a1 = m1.accel.cast<double>() * this->accel_scale_;
@@ -146,7 +154,7 @@ public:
 
         const WindowNode& first = this->frames_.front();
         const WindowNode& last = this->frames_.back();
-        const double t_target = 0.5 * (first.timestamp + last.timestamp);
+        const double t_target = std::midpoint(first.timestamp, last.timestamp);
 
         size_t mid_idx = 1;
         double best_dist = std::abs(this->frames_[1].timestamp - t_target);
@@ -171,7 +179,7 @@ public:
             const double t0 = this->frames_[i - 1].timestamp;
             const double t1 = this->frames_[i].timestamp;
             const double dt_i = t1 - t0;
-            const double tau_i = 0.5 * (t0 + t1);
+            const double tau_i = std::midpoint(t0, t1);
             const double h_i = (i <= mid_idx) ? (tau_i - first.timestamp) / L : (last.timestamp - tau_i) / R;
             const double w_i = h_i * dt_i / A;
             F_world.noalias() += w_i * this->frames_[i].interval_force_world;

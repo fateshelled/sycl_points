@@ -969,3 +969,174 @@ TEST(LioRegistration, InitialAlignmentAppliesAccelScaleForGUnits) {
     EXPECT_NEAR(ok_scaled.accel_norm, 9.80665f, 1e-3f);
     EXPECT_TRUE(ok_scaled.R_world_imu.isApprox(Eigen::Matrix3f::Identity(), 1e-4f));
 }
+
+TEST(LioRegistration, InitialAlignmentRejectsInvalidAccelScaleAndNonFiniteSamples) {
+    std::deque<imu::IMUMeasurement> buffer;
+    for (int i = 0; i <= 20; ++i) {
+        imu::IMUMeasurement m;
+        m.timestamp = static_cast<double>(i) * 0.05;
+        m.gyro = Eigen::Vector3f::Zero();
+        m.accel = Eigen::Vector3f(0.0f, 0.0f, 9.80665f);
+        buffer.push_back(m);
+    }
+
+    const Eigen::Vector3f gravity_world(0.0f, 0.0f, -9.80665f);
+    imu::InitialAlignmentParams params;
+    params.required_duration_sec = 0.5f;
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    for (const float bad_scale : {0.0f, -1.0f, qnan, inf}) {
+        const auto res =
+            imu::estimate_initial_alignment(buffer, gravity_world, params, imu::IMUBias{}, false, bad_scale);
+        EXPECT_FALSE(res.success);
+        EXPECT_FALSE(res.error_message.empty());
+    }
+
+    buffer.back().accel.x() = qnan;
+    const auto nan_sample_res =
+        imu::estimate_initial_alignment(buffer, gravity_world, params, imu::IMUBias{}, false, 1.0f);
+    EXPECT_FALSE(nan_sample_res.success);
+    EXPECT_FALSE(nan_sample_res.error_message.empty());
+}
+
+TEST(LioRegistration, DynamicGravityEstimatorRejectsInvalidConfigWithoutUnboundedGrowth) {
+    const Eigen::Vector3f gravity_world(0.0f, 0.0f, -9.80665f);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+
+    const auto push_several = [&](const lio::GravityPriorParams& params, float accel_scale) {
+        lio::DynamicGravityEstimator estimator(params, Eigen::Isometry3f::Identity(), gravity_world, accel_scale);
+        for (int k = 0; k < 6; ++k) {
+            const double t = 0.1 * k;
+            std::vector<imu::IMUMeasurement> batch;
+            if (k > 0) {
+                for (int j = 0; j <= 5; ++j) {
+                    imu::IMUMeasurement m;
+                    m.timestamp = 0.1 * (k - 1) + 0.02 * j;
+                    m.accel = -gravity_world;
+                    batch.push_back(m);
+                }
+            }
+            estimator.push_frame(t, Eigen::Vector3f::Zero(), Eigen::Matrix3f::Identity(), batch);
+        }
+        EXPECT_FALSE(estimator.ready());
+        EXPECT_EQ(estimator.size(), 0u);
+        EXPECT_FALSE(estimator.estimate(Eigen::Vector3f::Zero()).valid);
+    };
+
+    for (const float bad_scale : {0.0f, -1.0f, qnan, inf}) {
+        lio::GravityPriorParams params;
+        params.enable = true;
+        params.window_duration_sec = 0.3f;
+        push_several(params, bad_scale);
+    }
+
+    for (const float bad_window : {0.0f, -0.5f, qnan, inf}) {
+        lio::GravityPriorParams params;
+        params.enable = true;
+        params.window_duration_sec = bad_window;
+        push_several(params, 1.0f);
+    }
+}
+
+TEST(LioRegistration, DynamicGravityEstimatorResetsOnInWindowImuGapAndUncoveredInterval) {
+    lio::GravityPriorParams params;
+    params.enable = true;
+    params.window_duration_sec = 1.0f;
+    params.max_frame_gap_sec = 0.5f;
+    params.max_imu_gap_sec = 0.1f;
+
+    const Eigen::Vector3f gravity_world(0.0f, 0.0f, -9.80665f);
+    const auto build_ready_estimator = [&]() {
+        lio::DynamicGravityEstimator estimator(params, Eigen::Isometry3f::Identity(), gravity_world, 1.0f);
+        for (int k = 0; k <= 10; ++k) {
+            const double t = 0.1 * k;
+            std::vector<imu::IMUMeasurement> batch;
+            if (k > 0) {
+                for (int j = 0; j <= 5; ++j) {
+                    imu::IMUMeasurement m;
+                    m.timestamp = 0.1 * (k - 1) + 0.02 * j;
+                    m.accel = -gravity_world;
+                    batch.push_back(m);
+                }
+            }
+            estimator.push_frame(t, Eigen::Vector3f::Zero(), Eigen::Matrix3f::Identity(), batch);
+        }
+        return estimator;
+    };
+
+    // In-window IMU gap (> max_imu_gap_sec = 0.1s) resets window to 1 anchor node.
+    {
+        auto estimator = build_ready_estimator();
+        ASSERT_TRUE(estimator.ready());
+
+        std::vector<imu::IMUMeasurement> gapped_batch;
+        for (const double ts : {1.0, 1.02, 1.18, 1.20}) {
+            imu::IMUMeasurement m;
+            m.timestamp = ts;
+            m.accel = -gravity_world;
+            gapped_batch.push_back(m);
+        }
+        estimator.push_frame(1.2, Eigen::Vector3f::Zero(), Eigen::Matrix3f::Identity(), gapped_batch);
+        EXPECT_FALSE(estimator.ready());
+        EXPECT_EQ(estimator.size(), 1u);
+    }
+
+    // Uncovered tail interval (batch ends before frame timestamp) resets window to 1 anchor node.
+    {
+        auto estimator = build_ready_estimator();
+        ASSERT_TRUE(estimator.ready());
+
+        std::vector<imu::IMUMeasurement> short_batch;
+        for (int j = 0; j <= 4; ++j) {
+            imu::IMUMeasurement m;
+            m.timestamp = 1.0 + 0.02 * j;  // ends at 1.08 < 1.10
+            m.accel = -gravity_world;
+            short_batch.push_back(m);
+        }
+        estimator.push_frame(1.1, Eigen::Vector3f::Zero(), Eigen::Matrix3f::Identity(), short_batch);
+        EXPECT_FALSE(estimator.ready());
+        EXPECT_EQ(estimator.size(), 1u);
+    }
+}
+
+TEST(LioRegistration, DynamicGravityEstimatorAppliesAccelScaleForGUnits) {
+    lio::GravityPriorParams params;
+    params.enable = true;
+    params.window_duration_sec = 2.0f;
+    params.max_frame_gap_sec = 0.5f;
+    params.max_imu_gap_sec = 0.1f;
+
+    const float accel_scale = 9.80665f;
+    const Eigen::Vector3f gravity_world(0.0f, 0.0f, -9.80665f);
+    lio::DynamicGravityEstimator estimator(params, Eigen::Isometry3f::Identity(), gravity_world, accel_scale);
+
+    const Eigen::Matrix3f R_world_lidar = Eigen::AngleAxisf(0.12f, Eigen::Vector3f::UnitX()).toRotationMatrix();
+    const Eigen::Vector3f accel_lin(0.6f, -0.3f, 0.2f);
+    const Eigen::Vector3f accel_bias(0.1f, -0.05f, 0.04f);
+    const Eigen::Vector3f specific_force_mps2 = R_world_lidar.transpose() * (accel_lin - gravity_world) + accel_bias;
+    const Eigen::Vector3f measured_accel_g = specific_force_mps2 / accel_scale;
+
+    for (int k = 0; k <= 20; ++k) {
+        const double t = 0.1 * k;
+        const Eigen::Vector3f p_lidar = 0.5f * static_cast<float>(t * t) * accel_lin;
+        std::vector<imu::IMUMeasurement> batch;
+        if (k > 0) {
+            for (int j = 0; j <= 5; ++j) {
+                imu::IMUMeasurement m;
+                m.timestamp = 0.1 * (k - 1) + 0.02 * j;
+                m.accel = measured_accel_g;
+                batch.push_back(m);
+            }
+        }
+        estimator.push_frame(t, p_lidar, R_world_lidar, batch);
+    }
+
+    ASSERT_TRUE(estimator.ready());
+    const lio::GravityMeasurement meas = estimator.estimate(accel_bias);
+    ASSERT_TRUE(meas.valid);
+
+    const Eigen::Vector3f expected_up_imu = R_world_lidar.transpose() * (-gravity_world);
+    EXPECT_LT((meas.gravity_up_imu - expected_up_imu).norm(), 1e-3f);
+}

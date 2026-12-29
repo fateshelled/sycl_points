@@ -415,6 +415,14 @@ public:
                 // degenerate axes from the raw ICP position Hessian in the world frame
                 // (before directional weighting) so the decision reflects the actual
                 // geometry rather than the already-attenuated factor.
+                // Snapshot the measurement-only Hessian (ICP + IMU) before adding
+                // anti-drift priors (constant-velocity prior and gravity prior).
+                // Both priors shape the optimization step only and are excluded from
+                // posterior covariance P_post to avoid over-confident recursive feedback
+                // through P_post -> P_pred -> H_imu and to avoid single-precision
+                // cancellation from add-then-subtract.
+                const Eigen::Matrix<float, 15, 15> H_measurement = lio.H;
+
                 const Eigen::Matrix3f icp_position_H_world =
                     operating_state.rotation * last_icp.H.block<3, 3>(3, 3) * operating_state.rotation.transpose();
                 const ConstantVelocityPrior cv_prior =
@@ -568,21 +576,7 @@ public:
                     }
                 }
 
-                H_undamped = lio.H;
-                if (cv_prior.active) {
-                    // The constant-velocity prior is a self-referential anti-drift
-                    // regulariser, not independent measurement information: its anchor is
-                    // the previous estimate rather than an observation.  Like the solver
-                    // damping it shapes the step only and is excluded from the posterior
-                    // covariance; leaving it in would make the recursively-carried
-                    // velocity covariance artificially small and feed back through
-                    // P_post -> P_pred -> H_imu, making the IMU prior over-confident
-                    // along exactly the axis it was meant to stabilise.
-                    H_undamped.block<3, 3>(imu::State::kIdxVel, imu::State::kIdxVel) -= cv_prior.information;
-                }
-                if (gravity_prior.active) {
-                    H_undamped.block<3, 3>(imu::State::kIdxRot, imu::State::kIdxRot) -= gravity_prior.H_rot;
-                }
+                H_undamped = H_measurement;
                 has_H_undamped = true;
                 if (step_accepted) {
                     any_step_accepted = true;

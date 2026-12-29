@@ -84,6 +84,9 @@ struct InitialAlignmentResult {
 /// @param current_bias  Bias estimate to subtract from the mean accel before normalising.
 ///                      Pass the user-configured initial bias; accel_bias cannot be
 ///                      separated from gravity by this routine.
+/// @param bypass_stationarity
+///                      Skip variance/norm stationarity checks (e.g. on timeout).
+/// @param accel_scale   Scale factor converting raw accel measurements to [m/s²].
 inline InitialAlignmentResult estimate_initial_alignment(const std::deque<IMUMeasurement>& imu_buffer,
                                                          const Eigen::Vector3f& gravity_world,
                                                          const InitialAlignmentParams& params,
@@ -93,9 +96,17 @@ inline InitialAlignmentResult estimate_initial_alignment(const std::deque<IMUMea
     InitialAlignmentResult res;
 
     const float gravity_norm = gravity_world.norm();
-    if (gravity_norm < 1e-3f) {
+    if (!std::isfinite(gravity_norm) || gravity_norm < 1e-3f) {
         std::ostringstream oss;
         oss << std::fixed << std::setprecision(4) << "gravity vector is (near) zero (|g|=" << gravity_norm << ")";
+        res.error_message = oss.str();
+        return res;
+    }
+
+    if (!std::isfinite(accel_scale) || accel_scale <= 0.0f) {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(4)
+            << "accel_scale must be finite and positive (accel_scale=" << accel_scale << ")";
         res.error_message = oss.str();
         return res;
     }
@@ -143,11 +154,12 @@ inline InitialAlignmentResult estimate_initial_alignment(const std::deque<IMUMea
     }
 
     // Mean.
+    const double accel_scale_d = static_cast<double>(accel_scale);
     Eigen::Vector3d gyro_sum = Eigen::Vector3d::Zero();
     Eigen::Vector3d accel_sum = Eigen::Vector3d::Zero();
     for (const auto* m : window) {
         gyro_sum += m->gyro.cast<double>();
-        accel_sum += (m->accel * accel_scale).cast<double>();
+        accel_sum += m->accel.cast<double>() * accel_scale_d;
     }
     const double n = static_cast<double>(window.size());
     const Eigen::Vector3d gyro_mean = gyro_sum / n;
@@ -158,7 +170,7 @@ inline InitialAlignmentResult estimate_initial_alignment(const std::deque<IMUMea
     Eigen::Vector3d accel_var = Eigen::Vector3d::Zero();
     for (const auto* m : window) {
         const Eigen::Vector3d dg = m->gyro.cast<double>() - gyro_mean;
-        const Eigen::Vector3d da = (m->accel * accel_scale).cast<double>() - accel_mean;
+        const Eigen::Vector3d da = m->accel.cast<double>() * accel_scale_d - accel_mean;
         gyro_var += dg.cwiseProduct(dg);
         accel_var += da.cwiseProduct(da);
     }
@@ -166,6 +178,11 @@ inline InitialAlignmentResult estimate_initial_alignment(const std::deque<IMUMea
     accel_var /= n;
     const Eigen::Vector3f gyro_std = gyro_var.cwiseSqrt().cast<float>();
     const Eigen::Vector3f accel_std = accel_var.cwiseSqrt().cast<float>();
+
+    if (!gyro_mean.allFinite() || !accel_mean.allFinite() || !gyro_std.allFinite() || !accel_std.allFinite()) {
+        res.error_message = "non-finite IMU measurement encountered in alignment window";
+        return res;
+    }
 
     res.gyro_std = gyro_std;
     res.accel_std = accel_std;
@@ -208,7 +225,7 @@ inline InitialAlignmentResult estimate_initial_alignment(const std::deque<IMUMea
     // Bias-corrected specific force points opposite to world gravity.
     const Eigen::Vector3f a_unbiased = res.accel_mean - current_bias.accel_bias;
     const float a_norm = a_unbiased.norm();
-    if (a_norm < 1e-3f) {
+    if (!a_unbiased.allFinite() || !std::isfinite(a_norm) || a_norm < 1e-3f) {
         std::ostringstream oss;
         oss << std::fixed << std::setprecision(4)
             << "bias-corrected accel magnitude is (near) zero (|a - b_a|=" << a_norm << " m/s^2)";
