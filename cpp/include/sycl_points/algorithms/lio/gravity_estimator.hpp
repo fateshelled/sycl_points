@@ -89,6 +89,8 @@ public:
                 !m1.accel.allFinite() || m1.timestamp <= m0.timestamp) {
                 break;
             }
+            if (m1.timestamp <= prev.timestamp) continue;
+            if (m0.timestamp >= timestamp) break;
             if (max_imu_gap > 0.0 && (m1.timestamp - m0.timestamp) > max_imu_gap) {
                 break;
             }
@@ -125,7 +127,7 @@ public:
 
         this->frames_.push_back(node);
         const double window_dur = static_cast<double>(this->params_.window_duration_sec);
-        while (this->frames_.size() > 2 && (timestamp - this->frames_[1].timestamp) >= window_dur) {
+        while (this->frames_.size() > 3 && (timestamp - this->frames_[1].timestamp) >= window_dur) {
             this->frames_.pop_front();
         }
     }

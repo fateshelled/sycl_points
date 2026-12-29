@@ -728,12 +728,6 @@ TEST(LioRegistration, DynamicGravityEstimatorRemovesCentripetalAccelerationDurin
     const float omega = 0.4f;  // [rad/s], centripetal accel ~ 1.28 m/s^2
     const Eigen::Vector3f accel_bias = Eigen::Vector3f::Zero();
 
-    const auto imu_pos_world = [&](double t) -> Eigen::Vector3f {
-        const float theta = omega * static_cast<float>(t);
-        const Eigen::Matrix3f R_wl = Eigen::AngleAxisf(theta, Eigen::Vector3f::UnitZ()).toRotationMatrix();
-        const Eigen::Vector3f p_lidar(radius * std::cos(theta), radius * std::sin(theta), 0.0f);
-        return p_lidar + R_wl * T_i2l.translation();
-    };
     const auto imu_specific_force_body = [&](double t) -> Eigen::Vector3f {
         const float theta = omega * static_cast<float>(t);
         const Eigen::Matrix3f R_wl = Eigen::AngleAxisf(theta, Eigen::Vector3f::UnitZ()).toRotationMatrix();
@@ -759,7 +753,6 @@ TEST(LioRegistration, DynamicGravityEstimatorRemovesCentripetalAccelerationDurin
             }
         }
         estimator.push_frame(t, p_lidar, R_wl, batch);
-        (void)imu_pos_world;
     }
 
     ASSERT_TRUE(estimator.ready());
@@ -905,6 +898,50 @@ TEST(LioRegistration, DynamicGravityEstimatorPropagatesWithDeltaRAndResetsOnGaps
     estimator.push_frame(2.8, Eigen::Vector3f::Zero(), Eigen::Matrix3f::Identity(), gap_batch);
     EXPECT_FALSE(estimator.ready());
     EXPECT_EQ(estimator.size(), 1u);
+}
+
+TEST(LioRegistration, DynamicGravityEstimatorKeepsMinimumThreeNodesAndSkipsOutOfWindowImuGaps) {
+    // window_duration_sec <= dt: pruning must still keep at least 3 nodes so ready() can become true.
+    lio::GravityPriorParams params;
+    params.enable = true;
+    params.window_duration_sec = 0.05f;
+    params.max_frame_gap_sec = 0.5f;
+    params.max_imu_gap_sec = 0.1f;
+
+    const Eigen::Vector3f gravity_world(0.0f, 0.0f, -9.80665f);
+    lio::DynamicGravityEstimator estimator(params, Eigen::Isometry3f::Identity(), gravity_world, 1.0f);
+
+    for (int k = 0; k < 4; ++k) {
+        const double t = 0.1 * k;
+        std::vector<imu::IMUMeasurement> batch;
+        if (k > 0) {
+            // Include out-of-window samples with a large gap (> max_imu_gap_sec) before prev.timestamp.
+            // They must be skipped without resetting the window as long as [prev.timestamp, t] is continuous.
+            imu::IMUMeasurement old0;
+            old0.timestamp = 0.1 * (k - 1) - 0.5;
+            old0.accel = -gravity_world;
+            batch.push_back(old0);
+
+            imu::IMUMeasurement old1;
+            old1.timestamp = 0.1 * (k - 1) - 0.1;
+            old1.accel = -gravity_world;
+            batch.push_back(old1);
+
+            for (int j = 0; j <= 5; ++j) {
+                imu::IMUMeasurement m;
+                m.timestamp = 0.1 * (k - 1) + 0.02 * j;
+                m.accel = -gravity_world;
+                batch.push_back(m);
+            }
+        }
+        estimator.push_frame(t, Eigen::Vector3f::Zero(), Eigen::Matrix3f::Identity(), batch);
+    }
+
+    EXPECT_EQ(estimator.size(), 3u);
+    ASSERT_TRUE(estimator.ready());
+    const lio::GravityMeasurement meas = estimator.estimate(Eigen::Vector3f::Zero());
+    ASSERT_TRUE(meas.valid);
+    EXPECT_LT((meas.gravity_up_imu - (-gravity_world)).norm(), 1e-4f);
 }
 
 TEST(LioRegistration, InitialAlignmentAppliesAccelScaleForGUnits) {

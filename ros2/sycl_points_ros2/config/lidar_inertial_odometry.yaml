@@ -256,7 +256,7 @@ lidar_inertial_odometry_node:
     # and central position differencing so the prior remains active while driving.
     # Constrains only roll/pitch (yaw unconstrained) with adaptive variance and Huber loss,
     # and is excluded from P_post to avoid over-constraining subsequent IMU priors.
-    lio/gravity_prior/enable: false
+    lio/gravity_prior/enable: true
     lio/gravity_prior/verbose: false
     lio/gravity_prior/window_duration_sec: 2.0    # [s] sliding-window duration
     lio/gravity_prior/max_frame_gap_sec: 0.5      # [s] <= 0 disables

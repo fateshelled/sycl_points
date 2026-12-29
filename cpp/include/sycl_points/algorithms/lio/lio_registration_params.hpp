@@ -145,10 +145,10 @@ struct ConstantVelocityPriorParams {
 /// between the predicted world-up direction and the dynamically compensated IMU
 /// gravity estimate, leaving yaw unconstrained.
 struct GravityPriorParams {
-    bool enable = false;
+    bool enable = true;
     bool verbose = false;
     /// Base rotation std-dev [rad] for the gravity direction residual.
-    float sigma_rad = 0.03f;
+    float sigma_rad = 0.02f;
     /// Sliding-window duration [s] for triangular-window dynamic acceleration removal.
     float window_duration_sec = 2.0f;
     /// Maximum allowed interval [s] between consecutive LiDAR frames in the window (<= 0 disables).
@@ -156,7 +156,7 @@ struct GravityPriorParams {
     /// Maximum allowed interval [s] between consecutive IMU samples in the window (<= 0 disables).
     float max_imu_gap_sec = 0.1f;
     /// Maximum deviation between ||g_est|| and ||gravity|| after dynamic compensation [m/s^2] (<= 0 disables).
-    float max_accel_norm_error = 1.0f;
+    float max_accel_norm_error = 0.5f;
     /// Huber threshold [rad] on the unit-vector tilt residual (<= 0 disables Huber weighting).
     float huber_delta_rad = 0.05f;
 };

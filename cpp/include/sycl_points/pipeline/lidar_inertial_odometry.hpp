@@ -286,7 +286,9 @@ public:
 
             this->reset_imu_preintegration();
             this->gravity_estimator_->clear();
-            this->gravity_estimator_->push_frame(timestamp, this->x_.position, this->x_.rotation, {});
+            if (this->params_.lio.registration.gravity_prior.enable) {
+                this->gravity_estimator_->push_frame(timestamp, this->x_.position, this->x_.rotation, {});
+            }
             return ResultType::first_frame;
         }
 
@@ -587,10 +589,13 @@ private:
                 : this->preprocessed_pc_;
         this->registration_source_pc_ = source;
 
-        const auto corrected_preint =
-            this->imu_preintegration_->get_corrected({this->x_.gyro_bias, this->x_.accel_bias});
-        const auto gravity_measurement =
-            this->gravity_estimator_->estimate(this->x_.accel_bias, corrected_preint.Delta_R);
+        algorithms::lio::GravityMeasurement gravity_measurement;
+        if (this->params_.lio.registration.gravity_prior.enable) {
+            const auto corrected_preint =
+                this->imu_preintegration_->get_corrected({this->x_.gyro_bias, this->x_.accel_bias});
+            gravity_measurement =
+                this->gravity_estimator_->estimate(this->x_.accel_bias, corrected_preint.Delta_R);
+        }
 
         // x_.velocity still holds the previous accepted velocity here; the align()
         // result replaces it below.  It is the constant-velocity anchor for the prior.
@@ -610,7 +615,9 @@ private:
         this->x_ = result.state;
         clamp_bias_norm(this->x_.accel_bias, this->params_.lio.bias_estimation.max_accel_bias);
         clamp_bias_norm(this->x_.gyro_bias, this->params_.lio.bias_estimation.max_gyro_bias);
-        this->gravity_estimator_->push_frame(timestamp, this->x_.position, this->x_.rotation, this->imu_batch_);
+        if (this->params_.lio.registration.gravity_prior.enable) {
+            this->gravity_estimator_->push_frame(timestamp, this->x_.position, this->x_.rotation, this->imu_batch_);
+        }
         reset_imu_preintegration();
         return result.registration_result;
     }
