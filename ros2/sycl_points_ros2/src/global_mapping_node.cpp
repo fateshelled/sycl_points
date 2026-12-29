@@ -426,11 +426,11 @@ public:
 
 private:
     void on_mapping_scan(MappingScanMsg::ConstSharedPtr msg) {
-        ++this->received_;
+        ++this->log_.received;
 
         const std::string& frame_id = msg->cloud.header.frame_id;
         if (frame_id != this->parameters_.lidar_frame_id) {
-            ++this->dropped_frame_mismatch_;
+            ++this->log_.dropped_frame_mismatch;
             RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
                                  "Dropping MappingScan: cloud frame '%s' does not match lidar_frame_id '%s'",
                                  frame_id.c_str(), this->parameters_.lidar_frame_id.c_str());
@@ -438,7 +438,7 @@ private:
         }
 
         if (this->parameters_.require_deskewed && !msg->deskewed) {
-            ++this->dropped_deskew_;
+            ++this->log_.dropped_deskew;
             RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
                                  "Dropping MappingScan: deskewed=false while require_deskewed is set");
             return;
@@ -456,7 +456,7 @@ private:
 
         const double scan_stamp = stamp_seconds(msg->lidar_pose.header.stamp);
         if (this->has_last_stamp_ && scan_stamp <= this->last_stamp_) {
-            ++this->dropped_stamp_;
+            ++this->log_.dropped_stamp;
             RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
                                  "Dropping MappingScan: non-monotonic stamp %.9f (last %.9f)", scan_stamp,
                                  this->last_stamp_);
@@ -464,7 +464,7 @@ private:
         }
 
         if (this->has_last_sequence_ && msg->sequence > this->last_sequence_ + 1U) {
-            this->sequence_gaps_ += msg->sequence - this->last_sequence_ - 1U;
+            this->log_.sequence_gaps += msg->sequence - this->last_sequence_ - 1U;
             RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000, "MappingScan sequence gap: %lu -> %lu",
                                  static_cast<unsigned long>(this->last_sequence_),
                                  static_cast<unsigned long>(msg->sequence));
@@ -478,10 +478,10 @@ private:
         if (this->parameters_.queue_capacity > 0 &&
             this->scan_queue_.size() >= static_cast<size_t>(this->parameters_.queue_capacity)) {
             this->scan_queue_.pop_front();
-            ++this->dropped_queue_;
+            ++this->log_.dropped_queue;
             RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
                                  "MappingScan queue is full. Dropping the oldest scan (total dropped: %lu)",
-                                 static_cast<unsigned long>(this->dropped_queue_));
+                                 static_cast<unsigned long>(this->log_.dropped_queue));
         }
         this->scan_queue_.push_back({std::move(msg), this->scan_epoch_.load()});
     }
@@ -558,6 +558,8 @@ private:
                 }
             }
         }
+
+        this->log_loop_closure_progress();
     }
 
     void start_new_session() {
@@ -575,12 +577,14 @@ private:
         }
         this->save_global_map();
         ++this->session_index_;
-        ++this->session_resets_;
+        ++this->log_.session_resets;
 
         auto params = this->parameters_.mapping;
         params.output_directory = this->session_output_directory();
         this->parameters_.mapping.output_directory = params.output_directory;
         this->mapping_ = std::make_unique<pipeline::GlobalMapping>(*this->queue_, params, this->loop_queue_);
+        this->log_.last_logged_loop_queries = 0U;
+        this->log_.last_logged_loop_dropped = 0U;
         RCLCPP_INFO(this->get_logger(), "Started mapping session %zu (output: %s)", this->session_index_,
                     params.output_directory.c_str());
     }
@@ -670,7 +674,7 @@ private:
                 },
                 frame.dt_from_ros2_msg);
             if (!converted || !this->scan_cloud_ || this->scan_cloud_->size() == 0U) {
-                ++this->dropped_empty_cloud_;
+                ++this->log_.dropped_empty_cloud;
                 RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
                                      "Dropping MappingScan: point cloud conversion returned no points");
                 return frame;
@@ -679,7 +683,7 @@ private:
             const double scan_stamp = stamp_seconds(msg.lidar_pose.header.stamp);
             const size_t edges_before = this->mapping_->edges().size();
             this->mapping_->add_scan_in_place(*this->scan_cloud_, T_odom_lidar, msg.sequence, scan_stamp);
-            ++this->processed_;
+            ++this->log_.processed;
             if (this->mapping_->edges().size() > edges_before) {
                 const auto& edges = this->mapping_->edges();
                 for (size_t i = edges_before; i < edges.size(); ++i) {
@@ -701,7 +705,7 @@ private:
                 frame.processing_subtotal += time;
             }
         } catch (const std::exception& e) {
-            ++this->dropped_invalid_pose_;
+            ++this->log_.dropped_invalid_pose;
             RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000, "Dropping MappingScan: %s", e.what());
         }
         return frame;
@@ -846,29 +850,68 @@ private:
         this->tf_broadcaster_->sendTransform(transform);
     }
 
+    void log_loop_closure_progress() {
+        if (!this->parameters_.mapping.loop_closure.enable) {
+            return;
+        }
+        const auto loop_stats = this->mapping_->loop_closure_stats();
+        if (loop_stats.queries_processed == this->log_.last_logged_loop_queries &&
+            loop_stats.queries_dropped == this->log_.last_logged_loop_dropped) {
+            return;
+        }
+        this->log_.last_logged_loop_queries = loop_stats.queries_processed;
+        this->log_.last_logged_loop_dropped = loop_stats.queries_dropped;
+        RCLCPP_INFO(
+            this->get_logger(),
+            "Loop closure progress: enqueued=%lu queries=%lu candidates=%lu bnb=%lu timeout=%lu gicp=%lu "
+            "applied=%lu dropped=%lu last=%.1fms max=%.1fms",
+            static_cast<unsigned long>(loop_stats.submaps_enqueued),
+            static_cast<unsigned long>(loop_stats.queries_processed),
+            static_cast<unsigned long>(loop_stats.candidates_tested),
+            static_cast<unsigned long>(loop_stats.bnb_accepted),
+            static_cast<unsigned long>(loop_stats.bnb_timed_out),
+            static_cast<unsigned long>(loop_stats.gicp_verified),
+            static_cast<unsigned long>(loop_stats.loops_applied),
+            static_cast<unsigned long>(loop_stats.queries_dropped),
+            loop_stats.last_query_ms,
+            loop_stats.max_query_ms);
+    }
+
     void log_diagnostics() const {
         const auto& stats = this->mapping_->submaps();
         const auto storage = this->mapping_->storage_snapshot();
         const auto loop_stats = this->mapping_->loop_closure_stats();
+        const double mean_loop_ms =
+            loop_stats.queries_processed > 0U
+                ? loop_stats.total_query_ms / static_cast<double>(loop_stats.queries_processed)
+                : 0.0;
         RCLCPP_INFO(
             this->get_logger(),
             "Global mapping stopped: received=%lu processed=%lu submaps=%zu edges=%zu graph_revision=%lu "
             "gaps=%lu dropped[queue=%lu frame=%lu stamp=%lu deskew=%lu pose=%lu empty=%lu] resets=%lu "
             "storage[active=%zu/%zu old=%zu/%zu rehash_failures=%lu insertion_failures=%lu] "
-            "loop[applied=%lu queries=%lu candidates=%lu bnb=%lu dropped=%lu]",
-            static_cast<unsigned long>(this->received_), static_cast<unsigned long>(this->processed_), stats.size(),
-            this->mapping_->edges().size(), static_cast<unsigned long>(this->mapping_->graph_revision()),
-            static_cast<unsigned long>(this->sequence_gaps_), static_cast<unsigned long>(this->dropped_queue_),
-            static_cast<unsigned long>(this->dropped_frame_mismatch_), static_cast<unsigned long>(this->dropped_stamp_),
-            static_cast<unsigned long>(this->dropped_deskew_), static_cast<unsigned long>(this->dropped_invalid_pose_),
-            static_cast<unsigned long>(this->dropped_empty_cloud_), static_cast<unsigned long>(this->session_resets_),
+            "loop[applied=%lu queries=%lu candidates=%lu bnb=%lu timeout=%lu gicp=%lu dropped=%lu mean=%.1fms max=%.1fms]",
+            static_cast<unsigned long>(this->log_.received), static_cast<unsigned long>(this->log_.processed),
+            stats.size(), this->mapping_->edges().size(), static_cast<unsigned long>(this->mapping_->graph_revision()),
+            static_cast<unsigned long>(this->log_.sequence_gaps),
+            static_cast<unsigned long>(this->log_.dropped_queue),
+            static_cast<unsigned long>(this->log_.dropped_frame_mismatch),
+            static_cast<unsigned long>(this->log_.dropped_stamp),
+            static_cast<unsigned long>(this->log_.dropped_deskew),
+            static_cast<unsigned long>(this->log_.dropped_invalid_pose),
+            static_cast<unsigned long>(this->log_.dropped_empty_cloud),
+            static_cast<unsigned long>(this->log_.session_resets),
             storage.active_voxels, storage.active_capacity, storage.old_voxels, storage.old_capacity,
             static_cast<unsigned long>(storage.rehash_failures),
             static_cast<unsigned long>(storage.insertion_failures), static_cast<unsigned long>(loop_stats.loops_applied),
             static_cast<unsigned long>(loop_stats.queries_processed),
             static_cast<unsigned long>(loop_stats.candidates_tested),
             static_cast<unsigned long>(loop_stats.bnb_accepted),
-            static_cast<unsigned long>(loop_stats.queries_dropped));
+            static_cast<unsigned long>(loop_stats.bnb_timed_out),
+            static_cast<unsigned long>(loop_stats.gicp_verified),
+            static_cast<unsigned long>(loop_stats.queries_dropped),
+            mean_loop_ms,
+            loop_stats.max_query_ms);
     }
 
     void record_processing_times(const ProcessedScan& frame) {
@@ -897,14 +940,14 @@ private:
     }
 
     void add_delta_time(const std::string& name, const double dt) {
-        auto& stat = this->processing_times_[name];
+        auto& stat = this->log_.processing_times[name];
         stat.peak = std::max(stat.peak, dt);
         stat.sum += dt;
         ++stat.count;
         if (this->parameters_.log_each_scan || stat.sample.size() < 4096) {
             stat.sample.push_back(dt);
         } else {
-            const size_t index = std::uniform_int_distribution<size_t>(0, stat.count - 1)(this->sample_rng_);
+            const size_t index = std::uniform_int_distribution<size_t>(0, stat.count - 1)(this->log_.sample_rng);
             if (index < stat.sample.size()) {
                 stat.sample[index] = dt;
             }
@@ -923,26 +966,26 @@ private:
     }
 
     void log_processing_times() {
-        if (this->processing_times_.empty()) {
+        if (this->log_.processing_times.empty()) {
             return;
         }
 
         RCLCPP_INFO(this->get_logger(), "");
         RCLCPP_INFO(this->get_logger(), "MAX processing time");
-        for (auto& item : this->processing_times_) {
+        for (auto& item : this->log_.processing_times) {
             this->print_processing_times(item.first, item.second.peak);
         }
 
         RCLCPP_INFO(this->get_logger(), "");
         RCLCPP_INFO(this->get_logger(), "MEAN processing time");
-        for (auto& item : this->processing_times_) {
+        for (auto& item : this->log_.processing_times) {
             this->print_processing_times(item.first, item.second.sum / item.second.count);
         }
 
         RCLCPP_INFO(this->get_logger(), "");
         RCLCPP_INFO(this->get_logger(), "MEDIAN processing time (%s)",
                     this->parameters_.log_each_scan ? "all scans" : "sample of up to 4096 per stage");
-        for (auto& item : this->processing_times_) {
+        for (auto& item : this->log_.processing_times) {
             auto& sample = item.second.sample;
             const auto middle = sample.begin() + sample.size() / 2;
             std::nth_element(sample.begin(), middle, sample.end());
@@ -983,25 +1026,31 @@ private:
     std::mutex mapping_mutex_;
     std::deque<QueuedScan> scan_queue_;
 
-    struct StageStatistics {
-        size_t count = 0;
-        double peak = 0;
-        double sum = 0;
-        std::vector<double> sample;
-    };
-    std::minstd_rand sample_rng_{42};
-    std::map<std::string, StageStatistics> processing_times_;
+    struct LogState {
+        struct StageStatistics {
+            size_t count = 0;
+            double peak = 0;
+            double sum = 0;
+            std::vector<double> sample;
+        };
 
-    uint64_t received_ = 0U;
-    uint64_t processed_ = 0U;
-    uint64_t dropped_queue_ = 0U;
-    uint64_t dropped_frame_mismatch_ = 0U;
-    uint64_t dropped_stamp_ = 0U;
-    uint64_t dropped_deskew_ = 0U;
-    uint64_t dropped_invalid_pose_ = 0U;
-    uint64_t dropped_empty_cloud_ = 0U;
-    uint64_t sequence_gaps_ = 0U;
-    uint64_t session_resets_ = 0U;
+        std::minstd_rand sample_rng{42};
+        std::map<std::string, StageStatistics> processing_times;
+
+        uint64_t received = 0U;
+        uint64_t processed = 0U;
+        uint64_t dropped_queue = 0U;
+        uint64_t dropped_frame_mismatch = 0U;
+        uint64_t dropped_stamp = 0U;
+        uint64_t dropped_deskew = 0U;
+        uint64_t dropped_invalid_pose = 0U;
+        uint64_t dropped_empty_cloud = 0U;
+        uint64_t sequence_gaps = 0U;
+        uint64_t session_resets = 0U;
+        uint64_t last_logged_loop_queries = 0U;
+        uint64_t last_logged_loop_dropped = 0U;
+    };
+    LogState log_;
 
     std::atomic<uint64_t> scan_epoch_{0U};
     uint64_t mapping_epoch_ = 0U;
