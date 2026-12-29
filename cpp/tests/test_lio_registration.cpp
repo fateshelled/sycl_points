@@ -3,6 +3,7 @@
 #include <Eigen/Dense>
 #include <limits>
 
+#include "sycl_points/algorithms/imu/imu_initial_alignment.hpp"
 #include "sycl_points/algorithms/lio/lio_registration.hpp"
 #include "sycl_points/pipeline/lidar_inertial_odometry_params.hpp"
 
@@ -663,4 +664,30 @@ TEST(LioRegistration, GravityPriorNoOpWhenDisabledOrInvalid) {
     EXPECT_FALSE(lio::add_gravity_prior(factor, R_tilted, meas, params).active);
     EXPECT_TRUE(factor.H.isZero());
     EXPECT_TRUE(factor.b.isZero());
+}
+
+TEST(LioRegistration, InitialAlignmentAppliesAccelScaleForGUnits) {
+    std::deque<imu::IMUMeasurement> buffer;
+    for (int i = 0; i <= 20; ++i) {
+        imu::IMUMeasurement m;
+        m.timestamp = static_cast<double>(i) * 0.05;
+        m.gyro = Eigen::Vector3f(0.001f, -0.001f, 0.0f);
+        m.accel = Eigen::Vector3f(0.0f, 0.0f, 1.0f);  // 1G
+        buffer.push_back(m);
+    }
+
+    const Eigen::Vector3f gravity_world(0.0f, 0.0f, -9.80665f);
+    imu::InitialAlignmentParams params;
+    params.required_duration_sec = 0.5f;
+    params.max_accel_norm_error = 0.5f;
+
+    const auto fail_unscaled =
+        imu::estimate_initial_alignment(buffer, gravity_world, params, imu::IMUBias{}, false, 1.0f);
+    EXPECT_FALSE(fail_unscaled.success);
+
+    const auto ok_scaled =
+        imu::estimate_initial_alignment(buffer, gravity_world, params, imu::IMUBias{}, false, 9.80665f);
+    EXPECT_TRUE(ok_scaled.success);
+    EXPECT_NEAR(ok_scaled.accel_norm, 9.80665f, 1e-3f);
+    EXPECT_TRUE(ok_scaled.R_world_imu.isApprox(Eigen::Matrix3f::Identity(), 1e-4f));
 }

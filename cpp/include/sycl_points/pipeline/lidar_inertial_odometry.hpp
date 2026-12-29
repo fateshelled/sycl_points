@@ -432,9 +432,10 @@ private:
         if (!be.freeze_on_low_excitation) return {};
         if (this->imu_batch_.size() < 2) return {false, false};
 
+        const float accel_scale = this->params_.imu.preintegration.accel_scale;
         Eigen::Vector3f accel_mean = Eigen::Vector3f::Zero();
         for (const auto& m : this->imu_batch_) {
-            accel_mean += m.accel;
+            accel_mean += m.accel * accel_scale;
         }
         const float n = static_cast<float>(this->imu_batch_.size());
         accel_mean /= n;
@@ -443,7 +444,7 @@ private:
         float accel_dev = 0.0f;
         for (const auto& m : this->imu_batch_) {
             gyro_rate = std::max(gyro_rate, (m.gyro - this->x_.gyro_bias).norm());
-            accel_dev = std::max(accel_dev, (m.accel - accel_mean).norm());
+            accel_dev = std::max(accel_dev, (m.accel * accel_scale - accel_mean).norm());
         }
         return {accel_dev > be.accel_excitation_threshold, gyro_rate > be.gyro_excitation_threshold};
     }
@@ -692,7 +693,7 @@ private:
         // Initial gravity-aligned alignment estimator
         this->alignment_estimator_ = std::make_shared<imu::InitialAlignmentEstimator>(
             this->params_.imu.initial_alignment, this->params_.imu.preintegration.gravity,
-            this->params_.imu.T_imu_to_lidar);
+            this->params_.imu.T_imu_to_lidar, this->params_.imu.preintegration.accel_scale);
 
         // Initialize state biases from params so preprocess() uses the correct bias
         // before the first frame's state initialization runs.

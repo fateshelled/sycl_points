@@ -4,9 +4,11 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <numbers>
+#include <sstream>
 #include <string>
 
 #include "sycl_points/algorithms/imu/imu_preintegration.hpp"
@@ -86,17 +88,22 @@ inline InitialAlignmentResult estimate_initial_alignment(const std::deque<IMUMea
                                                          const Eigen::Vector3f& gravity_world,
                                                          const InitialAlignmentParams& params,
                                                          const IMUBias& current_bias,
-                                                         bool bypass_stationarity = false) {
+                                                         bool bypass_stationarity = false,
+                                                         float accel_scale = 1.0f) {
     InitialAlignmentResult res;
 
     const float gravity_norm = gravity_world.norm();
     if (gravity_norm < 1e-3f) {
-        res.error_message = "gravity vector is (near) zero";
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(4) << "gravity vector is (near) zero (|g|=" << gravity_norm << ")";
+        res.error_message = oss.str();
         return res;
     }
 
     if (imu_buffer.size() < 2) {
-        res.error_message = "IMU buffer has fewer than 2 samples";
+        std::ostringstream oss;
+        oss << "IMU buffer has fewer than 2 samples (samples=" << imu_buffer.size() << ")";
+        res.error_message = oss.str();
         return res;
     }
 
@@ -106,7 +113,11 @@ inline InitialAlignmentResult estimate_initial_alignment(const std::deque<IMUMea
     const double t_end = imu_buffer.back().timestamp;
     const double buffer_span = t_end - imu_buffer.front().timestamp;
     if (buffer_span + 1e-6 < static_cast<double>(params.required_duration_sec)) {
-        res.error_message = "IMU buffer spans less than required_duration_sec";
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(4)
+            << "IMU buffer spans less than required_duration_sec (span=" << buffer_span
+            << "s < required=" << params.required_duration_sec << "s, samples=" << imu_buffer.size() << ")";
+        res.error_message = oss.str();
         return res;
     }
 
@@ -136,7 +147,7 @@ inline InitialAlignmentResult estimate_initial_alignment(const std::deque<IMUMea
     Eigen::Vector3d accel_sum = Eigen::Vector3d::Zero();
     for (const auto* m : window) {
         gyro_sum += m->gyro.cast<double>();
-        accel_sum += m->accel.cast<double>();
+        accel_sum += (m->accel * accel_scale).cast<double>();
     }
     const double n = static_cast<double>(window.size());
     const Eigen::Vector3d gyro_mean = gyro_sum / n;
@@ -147,7 +158,7 @@ inline InitialAlignmentResult estimate_initial_alignment(const std::deque<IMUMea
     Eigen::Vector3d accel_var = Eigen::Vector3d::Zero();
     for (const auto* m : window) {
         const Eigen::Vector3d dg = m->gyro.cast<double>() - gyro_mean;
-        const Eigen::Vector3d da = m->accel.cast<double>() - accel_mean;
+        const Eigen::Vector3d da = (m->accel * accel_scale).cast<double>() - accel_mean;
         gyro_var += dg.cwiseProduct(dg);
         accel_var += da.cwiseProduct(da);
     }
@@ -164,16 +175,32 @@ inline InitialAlignmentResult estimate_initial_alignment(const std::deque<IMUMea
     // Stationarity checks.  Bypassed on timeout so alignment can still proceed.
     if (!bypass_stationarity) {
         if ((gyro_std.array() > params.max_gyro_std).any()) {
-            res.error_message = "gyro_std exceeds threshold (robot not stationary?)";
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(4)
+                << "gyro_std exceeds threshold (max=" << gyro_std.maxCoeff() << ", std=[" << gyro_std.x() << ", "
+                << gyro_std.y() << ", " << gyro_std.z() << "] > max_gyro_std=" << params.max_gyro_std
+                << " rad/s; robot not stationary?)";
+            res.error_message = oss.str();
             return res;
         }
         if ((accel_std.array() > params.max_accel_std).any()) {
-            res.error_message = "accel_std exceeds threshold (robot not stationary?)";
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(4)
+                << "accel_std exceeds threshold (max=" << accel_std.maxCoeff() << ", std=[" << accel_std.x() << ", "
+                << accel_std.y() << ", " << accel_std.z() << "] > max_accel_std=" << params.max_accel_std
+                << " m/s^2; robot not stationary?)";
+            res.error_message = oss.str();
             return res;
         }
         const float accel_norm_error = std::abs(res.accel_norm - gravity_norm);
         if (accel_norm_error > params.max_accel_norm_error) {
-            res.error_message = "|a_mean| - |gravity| exceeds threshold (unmodelled accel bias?)";
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(4)
+                << "|a_mean| - |gravity| exceeds threshold (diff=" << accel_norm_error
+                << " > max_accel_norm_error=" << params.max_accel_norm_error
+                << " m/s^2, |a_mean|=" << res.accel_norm << ", |g|=" << gravity_norm
+                << " m/s^2; unmodelled accel bias?)";
+            res.error_message = oss.str();
             return res;
         }
     }
@@ -182,7 +209,10 @@ inline InitialAlignmentResult estimate_initial_alignment(const std::deque<IMUMea
     const Eigen::Vector3f a_unbiased = res.accel_mean - current_bias.accel_bias;
     const float a_norm = a_unbiased.norm();
     if (a_norm < 1e-3f) {
-        res.error_message = "bias-corrected accel magnitude is (near) zero";
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(4)
+            << "bias-corrected accel magnitude is (near) zero (|a - b_a|=" << a_norm << " m/s^2)";
+        res.error_message = oss.str();
         return res;
     }
 
@@ -259,8 +289,11 @@ public:
     };
 
     InitialAlignmentEstimator(const InitialAlignmentParams& params, const Eigen::Vector3f& gravity_world,
-                              const Eigen::Isometry3f& T_imu_to_lidar)
-        : params_(params), gravity_world_(gravity_world), T_imu_to_lidar_(T_imu_to_lidar) {}
+                              const Eigen::Isometry3f& T_imu_to_lidar, float accel_scale = 1.0f)
+        : params_(params),
+          gravity_world_(gravity_world),
+          T_imu_to_lidar_(T_imu_to_lidar),
+          accel_scale_(accel_scale) {}
 
     bool enabled() const { return this->params_.enable; }
     bool is_done() const { return this->done_; }
@@ -286,11 +319,11 @@ public:
             this->params_.max_wait_sec > 0.0f && elapsed >= static_cast<double>(this->params_.max_wait_sec);
 
         auto result = estimate_initial_alignment(imu_buffer, this->gravity_world_, this->params_, current_bias,
-                                                 /*bypass_stationarity=*/false);
+                                                 /*bypass_stationarity=*/false, this->accel_scale_);
 
         if (!result.success && timeout_reached) {
             result = estimate_initial_alignment(imu_buffer, this->gravity_world_, this->params_, current_bias,
-                                                /*bypass_stationarity=*/true);
+                                                /*bypass_stationarity=*/true, this->accel_scale_);
             if (result.success) {
                 std::cerr << "[InitialAlignment] initial alignment FORCED after " << elapsed
                           << "s (robot was not detected stationary). gyro_bias may be biased; "
@@ -340,6 +373,7 @@ private:
     InitialAlignmentParams params_;
     Eigen::Vector3f gravity_world_;
     Eigen::Isometry3f T_imu_to_lidar_;
+    float accel_scale_ = 1.0f;
     bool done_ = false;
     double alignment_start_timestamp_ = -1.0;
 };
