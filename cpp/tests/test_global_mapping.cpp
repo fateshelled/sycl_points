@@ -143,6 +143,10 @@ TEST(GlobalMappingTest, SavesSubmapPointCloudAndMetadata) {
             T_odom_lidar.translation() = Eigen::Vector3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
             mapping.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
         }
+        // Drive persistence explicitly before flush().
+        while (mapping.process_next_submap_write()) {
+        }
+        EXPECT_FALSE(mapping.has_pending_submap_writes());
         mapping.flush();
 
         EXPECT_TRUE(std::filesystem::exists(output_directory / "submap_000000.pcd"));

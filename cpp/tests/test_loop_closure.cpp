@@ -315,6 +315,14 @@ TEST(LoopClosureTest, AsynchronousGlobalMappingClosesLoopAndOptimizesPoseGraph) 
             mapping.add_scan(scan, odom_poses[i], static_cast<uint64_t>(i), 1.0 + 0.2 * static_cast<double>(i));
         }
 
+        // Drive loop-closure processing externally before flush().
+        while (mapping.process_next_loop_closure()) {
+        }
+        EXPECT_FALSE(mapping.has_pending_loop_work());
+        if (mapping.has_pending_loop_closures()) {
+            mapping.apply_pending_loop_closures(true);
+        }
+
         mapping.flush(true);
 
         ASSERT_GE(mapping.finalized_submap_count(), 4U);

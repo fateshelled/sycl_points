@@ -57,6 +57,8 @@ struct Parameters {
     int publish_period_ms = 1000;
     int tf_publish_period_ms = 100;
     int processing_period_ms = 10;
+    int loop_processing_period_ms = 50;
+    int submap_write_period_ms = 1000;
     int queue_capacity = 50;
     int max_scans_per_cycle = 10;
     bool require_deskewed = false;
@@ -95,6 +97,10 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
         node->declare_parameter<int>("backend/tf_publish_period_ms", params.tf_publish_period_ms);
     params.processing_period_ms =
         node->declare_parameter<int>("backend/processing_period_ms", params.processing_period_ms);
+    params.loop_processing_period_ms =
+        node->declare_parameter<int>("backend/loop/processing_period_ms", params.loop_processing_period_ms);
+    params.submap_write_period_ms =
+        node->declare_parameter<int>("backend/submap/write_period_ms", params.submap_write_period_ms);
     params.queue_capacity = node->declare_parameter<int>("backend/queue_capacity", params.queue_capacity);
     params.max_scans_per_cycle =
         node->declare_parameter<int>("backend/max_scans_per_cycle", params.max_scans_per_cycle);
@@ -351,7 +357,7 @@ public:
         this->parameters_.mapping.async_submap_pcd = true;
         this->parameters_.mapping.output_directory = this->session_output_directory();
         this->mapping_ =
-            std::make_unique<pipeline::GlobalMapping>(*this->queue_, this->parameters_.mapping, this->loop_queue_);
+            std::make_shared<pipeline::GlobalMapping>(*this->queue_, this->parameters_.mapping, this->loop_queue_);
 
         this->map_pub_ = this->create_publisher<CloudMsg>(
             "sycl_map/global_map", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
@@ -369,6 +375,24 @@ public:
         const auto period = std::chrono::milliseconds(std::max(1, this->parameters_.processing_period_ms));
         this->processing_timer_ =
             this->create_wall_timer(period, [this] { this->process_queue(); }, this->processing_group_);
+
+        if (this->parameters_.mapping.loop_closure.enable) {
+            this->loop_closure_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+            const auto loop_period =
+                std::chrono::milliseconds(std::max(1, this->parameters_.loop_processing_period_ms));
+            this->loop_closure_timer_ =
+                this->create_wall_timer(loop_period, [this] { this->process_loop_closure(); },
+                                        this->loop_closure_group_);
+        }
+
+        if (!this->base_output_directory_.empty()) {
+            this->submap_write_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+            const auto write_period =
+                std::chrono::milliseconds(std::max(1, this->parameters_.submap_write_period_ms));
+            this->submap_write_timer_ =
+                this->create_wall_timer(write_period, [this] { this->process_submap_write(); },
+                                        this->submap_write_group_);
+        }
 
         this->tf_publish_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
         const auto tf_publish_period = std::chrono::milliseconds(std::max(1, this->parameters_.tf_publish_period_ms));
@@ -393,8 +417,9 @@ public:
                     this->parameters_.device_type.c_str());
         if (this->parameters_.mapping.loop_closure.enable && this->loop_queue_.has_value()) {
             RCLCPP_INFO(this->get_logger(),
-                        "Loop closure thread enabled: radius=%.1fm min_gap=%zu min_dist=%.1fm "
+                        "Loop closure timer enabled: period=%dms radius=%.1fm min_gap=%zu min_dist=%.1fm "
                         "bnb_res=%.2fm device=%s (%s/%s)",
+                        std::max(1, this->parameters_.loop_processing_period_ms),
                         this->parameters_.mapping.loop_closure.search_radius,
                         this->parameters_.mapping.loop_closure.min_submap_gap,
                         this->parameters_.mapping.loop_closure.min_travel_distance,
@@ -403,7 +428,9 @@ public:
                         this->parameters_.loop_device_vendor.c_str(), this->parameters_.loop_device_type.c_str());
         }
         if (!this->parameters_.mapping.output_directory.empty()) {
-            RCLCPP_INFO(this->get_logger(), "Saving submaps to %s", this->parameters_.mapping.output_directory.c_str());
+            RCLCPP_INFO(this->get_logger(), "Saving submaps to %s (timer period=%dms)",
+                        this->parameters_.mapping.output_directory.c_str(),
+                        std::max(1, this->parameters_.submap_write_period_ms));
             if (this->parameters_.save_global_map) {
                 RCLCPP_INFO(this->get_logger(), "Saving the merged global map to %s/global_map.pcd",
                             this->parameters_.mapping.output_directory.c_str());
@@ -415,11 +442,22 @@ public:
         if (this->processing_timer_) {
             this->processing_timer_->cancel();
         }
+        if (this->loop_closure_timer_) {
+            this->loop_closure_timer_->cancel();
+        }
+        if (this->submap_write_timer_) {
+            this->submap_write_timer_->cancel();
+        }
         if (this->tf_publish_timer_) {
             this->tf_publish_timer_->cancel();
         }
         if (this->map_publish_timer_) {
             this->map_publish_timer_->cancel();
+        }
+        if (!this->parameters_.loop_wait_on_shutdown) {
+            if (auto mapping = this->current_mapping()) {
+                mapping->request_cancel_loop_closure();
+            }
         }
         try {
             // The executor completes in-flight callbacks before destruction; these locks preserve lock order.
@@ -578,6 +616,23 @@ private:
         this->log_loop_closure_progress();
     }
 
+    std::shared_ptr<pipeline::GlobalMapping> current_mapping() const {
+        std::lock_guard<std::mutex> lock(this->mapping_ptr_mutex_);
+        return this->mapping_;
+    }
+
+    void process_loop_closure() {
+        if (auto mapping = this->current_mapping()) {
+            mapping->process_next_loop_closure();
+        }
+    }
+
+    void process_submap_write() {
+        if (auto mapping = this->current_mapping()) {
+            mapping->process_next_submap_write();
+        }
+    }
+
     void start_new_session() {
         {
             std::lock_guard<std::mutex> lock(this->tf_cache_mutex_);
@@ -598,7 +653,11 @@ private:
         auto params = this->parameters_.mapping;
         params.output_directory = this->session_output_directory();
         this->parameters_.mapping.output_directory = params.output_directory;
-        this->mapping_ = std::make_unique<pipeline::GlobalMapping>(*this->queue_, params, this->loop_queue_);
+        auto next_mapping = std::make_shared<pipeline::GlobalMapping>(*this->queue_, params, this->loop_queue_);
+        {
+            std::lock_guard<std::mutex> lock(this->mapping_ptr_mutex_);
+            this->mapping_ = std::move(next_mapping);
+        }
         this->log_.last_logged_loop_queries = 0U;
         this->log_.last_logged_loop_dropped = 0U;
         RCLCPP_INFO(this->get_logger(), "Started mapping session %zu (output: %s)", this->session_index_,
@@ -1045,16 +1104,21 @@ private:
     size_t display_session_ = 0;
     uint64_t display_revision_ = 0;
     size_t display_submaps_ = 0;
-    std::unique_ptr<pipeline::GlobalMapping> mapping_;
+    mutable std::mutex mapping_ptr_mutex_;
+    std::shared_ptr<pipeline::GlobalMapping> mapping_;
 
     rclcpp::Subscription<MappingScanMsg>::SharedPtr subscription_;
     rclcpp::Publisher<CloudMsg>::SharedPtr map_pub_;
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
     rclcpp::CallbackGroup::SharedPtr subscription_group_;
     rclcpp::CallbackGroup::SharedPtr processing_group_;
+    rclcpp::CallbackGroup::SharedPtr loop_closure_group_;
+    rclcpp::CallbackGroup::SharedPtr submap_write_group_;
     rclcpp::CallbackGroup::SharedPtr tf_publish_group_;
     rclcpp::CallbackGroup::SharedPtr map_publish_group_;
     rclcpp::TimerBase::SharedPtr processing_timer_;
+    rclcpp::TimerBase::SharedPtr loop_closure_timer_;
+    rclcpp::TimerBase::SharedPtr submap_write_timer_;
     rclcpp::TimerBase::SharedPtr tf_publish_timer_;
     rclcpp::TimerBase::SharedPtr map_publish_timer_;
 

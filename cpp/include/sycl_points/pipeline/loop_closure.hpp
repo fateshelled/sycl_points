@@ -6,7 +6,6 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <limits>
@@ -15,7 +14,6 @@
 #include <mutex>
 #include <set>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -652,14 +650,12 @@ public:
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
 
-/// @brief Dedicated background worker thread running LoopClosureDetector asynchronously.
+/// @brief Externally driven worker running LoopClosureDetector one queued query at a time.
 class LoopClosureWorker {
 public:
     LoopClosureWorker(const sycl_utils::DeviceQueue& queue, const LoopClosureParams& params = LoopClosureParams(),
                       const LoopVerificationParams& verification = LoopVerificationParams())
-        : queue_(queue), detector_(queue_, params, verification), max_pending_queries_(params.max_pending_queries) {
-        this->worker_ = std::thread([this]() { this->run(); });
-    }
+        : queue_(queue), detector_(queue_, params, verification), max_pending_queries_(params.max_pending_queries) {}
 
     LoopClosureWorker(const LoopClosureWorker&) = delete;
     LoopClosureWorker& operator=(const LoopClosureWorker&) = delete;
@@ -671,20 +667,17 @@ public:
     /// @brief Enqueue a finalized submap snapshot and trigger a loop-closure query for it.
     void enqueue_submap(LoopSubmapSnapshot snapshot) {
         const size_t id = snapshot.id;
-        {
-            std::lock_guard<std::mutex> lock(this->input_mutex_);
-            if (this->stop_after_drain_ || this->cancel_flag_.load(std::memory_order_relaxed)) {
-                return;
-            }
-            this->pending_submaps_.push_back(std::move(snapshot));
-            this->pending_query_ids_.push_back(id);
-            ++this->submaps_enqueued_;
-            if (this->max_pending_queries_ > 0U && this->pending_query_ids_.size() > this->max_pending_queries_) {
-                this->pending_query_ids_.pop_front();
-                ++this->queries_dropped_;
-            }
+        std::lock_guard<std::mutex> lock(this->input_mutex_);
+        if (this->stop_after_drain_ || this->cancel_flag_.load(std::memory_order_relaxed)) {
+            return;
         }
-        this->cv_.notify_one();
+        this->pending_submaps_.push_back(std::move(snapshot));
+        this->pending_query_ids_.push_back(id);
+        ++this->submaps_enqueued_;
+        if (this->max_pending_queries_ > 0U && this->pending_query_ids_.size() > this->max_pending_queries_) {
+            this->pending_query_ids_.pop_front();
+            ++this->queries_dropped_;
+        }
     }
 
     /// @brief Push updated map-frame submap poses after pose-graph optimization.
@@ -692,15 +685,93 @@ public:
         if (poses.empty()) {
             return;
         }
+        std::lock_guard<std::mutex> lock(this->input_mutex_);
+        if (this->stop_after_drain_ || this->cancel_flag_.load(std::memory_order_relaxed)) {
+            return;
+        }
+        this->latest_poses_ = std::move(poses);
+        this->has_pending_poses_ = true;
+    }
+
+    /// @brief Check whether queued submaps, pose updates, or queries are waiting to be processed.
+    bool has_pending_work() const {
+        std::lock_guard<std::mutex> lock(this->input_mutex_);
+        return !this->cancel_flag_.load(std::memory_order_relaxed) &&
+               (!this->pending_submaps_.empty() || this->has_pending_poses_ || !this->pending_query_ids_.empty());
+    }
+
+    /// @brief Request immediate cancellation of any in-flight loop-closure search.
+    void request_cancel() { this->cancel_flag_.store(true, std::memory_order_release); }
+
+    /// @brief Process pending submap snapshots, pose updates, and at most one loop-closure query.
+    /// @return true if any work was processed.
+    bool process_next() {
+        if (this->cancel_flag_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::lock_guard<std::mutex> process_lock(this->process_mutex_);
+
+        std::deque<LoopSubmapSnapshot> local_submaps;
+        bool apply_poses = false;
+        std::vector<std::pair<size_t, Eigen::Isometry3f>> local_poses;
+        bool has_query = false;
+        size_t query_id = 0U;
+
         {
             std::lock_guard<std::mutex> lock(this->input_mutex_);
-            if (this->stop_after_drain_ || this->cancel_flag_.load(std::memory_order_relaxed)) {
-                return;
+            if (this->cancel_flag_.load(std::memory_order_relaxed)) {
+                return false;
             }
-            this->latest_poses_ = std::move(poses);
-            this->has_pending_poses_ = true;
+
+            local_submaps.swap(this->pending_submaps_);
+            if (this->has_pending_poses_) {
+                local_poses.swap(this->latest_poses_);
+                this->has_pending_poses_ = false;
+                apply_poses = true;
+            }
+            if (!this->pending_query_ids_.empty()) {
+                query_id = this->pending_query_ids_.front();
+                this->pending_query_ids_.pop_front();
+                has_query = true;
+            }
+            if (local_submaps.empty() && !apply_poses && !has_query) {
+                return false;
+            }
         }
-        this->cv_.notify_one();
+
+        while (!local_submaps.empty()) {
+            this->detector_.add_submap(std::move(local_submaps.front()));
+            local_submaps.pop_front();
+        }
+        if (apply_poses) {
+            this->detector_.update_poses(local_poses);
+        }
+        if (has_query) {
+            auto detections = this->detector_.detect(query_id, &this->cancel_flag_);
+            const auto& attempts = this->detector_.last_attempts();
+            if (!detections.empty() || !attempts.empty()) {
+                std::lock_guard<std::mutex> out_lock(this->output_mutex_);
+                if (!detections.empty()) {
+                    this->results_.insert(this->results_.end(), std::make_move_iterator(detections.begin()),
+                                          std::make_move_iterator(detections.end()));
+                    this->has_pending_results_.store(true, std::memory_order_release);
+                }
+                if (!attempts.empty()) {
+                    for (const auto& attempt : attempts) {
+                        this->attempts_.push_back(attempt);
+                        while (this->attempts_.size() > kMaxBufferedAttempts) {
+                            this->attempts_.pop_front();
+                        }
+                    }
+                    this->has_pending_attempts_.store(true, std::memory_order_release);
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> stats_lock(this->stats_mutex_);
+            this->detector_stats_ = this->detector_.stats();
+        }
+        return true;
     }
 
     /// @brief Lock-free check indicating whether verified loop edges are ready to apply.
@@ -731,23 +802,26 @@ public:
         return out;
     }
 
-    /// @brief Stop the worker thread, either cancelling remaining work or draining the queue first.
+    /// @brief Finish worker processing, either cancelling remaining work or draining the queue first.
     void finish(const bool cancel = false) {
-        {
-            std::lock_guard<std::mutex> lock(this->input_mutex_);
-            if (cancel) {
-                this->cancel_flag_.store(true, std::memory_order_relaxed);
+        if (cancel) {
+            {
+                std::lock_guard<std::mutex> lock(this->input_mutex_);
+                this->cancel_flag_.store(true, std::memory_order_release);
                 this->pending_query_ids_.clear();
                 this->pending_submaps_.clear();
                 this->has_pending_poses_ = false;
                 this->latest_poses_.clear();
-            } else {
-                this->stop_after_drain_ = true;
             }
+            // Wait for any in-flight process_next() call on another thread to complete.
+            std::lock_guard<std::mutex> process_lock(this->process_mutex_);
+            return;
         }
-        this->cv_.notify_all();
-        if (this->worker_.joinable()) {
-            this->worker_.join();
+        {
+            std::lock_guard<std::mutex> lock(this->input_mutex_);
+            this->stop_after_drain_ = true;
+        }
+        while (this->process_next()) {
         }
     }
 
@@ -767,82 +841,12 @@ public:
     }
 
 private:
-    void run() {
-        for (;;) {
-            std::deque<LoopSubmapSnapshot> local_submaps;
-            bool apply_poses = false;
-            std::vector<std::pair<size_t, Eigen::Isometry3f>> local_poses;
-            bool has_query = false;
-            size_t query_id = 0U;
-
-            {
-                std::unique_lock<std::mutex> lock(this->input_mutex_);
-                this->cv_.wait(lock, [this]() {
-                    return this->cancel_flag_.load(std::memory_order_relaxed) || this->stop_after_drain_ ||
-                           !this->pending_submaps_.empty() || this->has_pending_poses_ ||
-                           !this->pending_query_ids_.empty();
-                });
-
-                if (this->cancel_flag_.load(std::memory_order_relaxed)) {
-                    return;
-                }
-
-                local_submaps.swap(this->pending_submaps_);
-                if (this->has_pending_poses_) {
-                    local_poses.swap(this->latest_poses_);
-                    this->has_pending_poses_ = false;
-                    apply_poses = true;
-                }
-                if (!this->pending_query_ids_.empty()) {
-                    query_id = this->pending_query_ids_.front();
-                    this->pending_query_ids_.pop_front();
-                    has_query = true;
-                } else if (this->stop_after_drain_ && local_submaps.empty() && !apply_poses) {
-                    return;
-                }
-            }
-
-            while (!local_submaps.empty()) {
-                this->detector_.add_submap(std::move(local_submaps.front()));
-                local_submaps.pop_front();
-            }
-            if (apply_poses) {
-                this->detector_.update_poses(local_poses);
-            }
-            if (has_query) {
-                auto detections = this->detector_.detect(query_id, &this->cancel_flag_);
-                const auto& attempts = this->detector_.last_attempts();
-                if (!detections.empty() || !attempts.empty()) {
-                    std::lock_guard<std::mutex> out_lock(this->output_mutex_);
-                    if (!detections.empty()) {
-                        this->results_.insert(this->results_.end(), std::make_move_iterator(detections.begin()),
-                                              std::make_move_iterator(detections.end()));
-                        this->has_pending_results_.store(true, std::memory_order_release);
-                    }
-                    if (!attempts.empty()) {
-                        for (const auto& attempt : attempts) {
-                            this->attempts_.push_back(attempt);
-                            while (this->attempts_.size() > kMaxBufferedAttempts) {
-                                this->attempts_.pop_front();
-                            }
-                        }
-                        this->has_pending_attempts_.store(true, std::memory_order_release);
-                    }
-                }
-            }
-            {
-                std::lock_guard<std::mutex> stats_lock(this->stats_mutex_);
-                this->detector_stats_ = this->detector_.stats();
-            }
-        }
-    }
-
     sycl_utils::DeviceQueue queue_;
     LoopClosureDetector detector_;
     size_t max_pending_queries_ = 4U;
 
+    mutable std::mutex process_mutex_;
     mutable std::mutex input_mutex_;
-    std::condition_variable cv_;
     std::deque<LoopSubmapSnapshot> pending_submaps_;
     std::deque<size_t> pending_query_ids_;
     std::vector<std::pair<size_t, Eigen::Isometry3f>> latest_poses_;
@@ -862,8 +866,6 @@ private:
 
     mutable std::mutex stats_mutex_;
     LoopClosureStats detector_stats_;
-
-    std::thread worker_;
 };
 
 }  // namespace pipeline

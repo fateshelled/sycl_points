@@ -45,12 +45,13 @@ global_mapping:
     backend/registration/max_translation_change: 0.5  # [m] max translation correction from frontend odom relative pose
     backend/registration/max_rotation_change_deg: 2.0 # [deg] max rotation correction from frontend odom relative pose
 
-    # Loop-closure detection (runs in a background thread using Branch-and-Bound + GICP).
-    # The loop thread shares the backend device by default. Branch-and-Bound launches large scoring kernels, so if
-    # backend scan processing latency increases, lower branch_and_bound/score_batch_size or move the loop thread to
+    # Loop-closure detection (driven by a ROS 2 timer using Branch-and-Bound + GICP).
+    # The loop timer shares the backend device by default. Branch-and-Bound launches large scoring kernels, so if
+    # backend scan processing latency increases, lower branch_and_bound/score_batch_size or move the loop timer to
     # another device (e.g. backend/loop/sycl/device_type: cpu). Using a different SYCL context disables zero-copy
-    # sharing of submap registration clouds, so the loop thread then keeps its own copy.
+    # sharing of submap registration clouds, so the loop detector then keeps its own copy.
     backend/loop/enable: true
+    backend/loop/processing_period_ms: 50      # [ms] loop-closure timer period
     backend/loop/wait_on_shutdown: true        # finish queued loop queries before the final optimization on shutdown
     backend/loop/sycl/device_type: ""          # gpu, cpu (empty: inherit backend/sycl/device_type)
     backend/loop/sycl/device_vendor: ""        # default, intel, nvidia, amd, omp (empty: inherit backend)
@@ -103,3 +104,4 @@ global_mapping:
 
     # Persistence output path.
     backend/output_directory: ""  # base dir for per-session submap PCD/JSON and global_map.pcd (empty: disable saving)
+    backend/submap/write_period_ms: 1000  # [ms] submap PCD/JSON persistence timer period

@@ -434,6 +434,29 @@ public:
         return this->loop_worker_ && this->loop_worker_->has_pending_results();
     }
 
+    /// @brief Check whether loop-closure submaps, pose updates, or queries are waiting to be processed.
+    bool has_pending_loop_work() const {
+        return this->loop_worker_ && this->loop_worker_->has_pending_work();
+    }
+
+    /// @brief Process pending loop-closure inputs and at most one queued loop query.
+    bool process_next_loop_closure() {
+        return this->loop_worker_ && this->loop_worker_->process_next();
+    }
+
+    /// @brief Request immediate cancellation of any in-flight loop-closure search.
+    void request_cancel_loop_closure() {
+        if (this->loop_worker_) {
+            this->loop_worker_->request_cancel();
+        }
+    }
+
+    /// @brief Check whether queued submap persistence jobs are waiting to be written.
+    bool has_pending_submap_writes() const { return this->submap_writer_.has_pending(); }
+
+    /// @brief Process at most one queued submap persistence job.
+    bool process_next_submap_write() { return this->submap_writer_.process_next(); }
+
     /// @brief Lock-free check indicating whether per-candidate loop-closure attempts are ready to drain.
     bool has_pending_loop_attempts() const {
         return this->loop_worker_ && this->loop_worker_->has_pending_attempts();
