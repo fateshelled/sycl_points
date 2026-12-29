@@ -73,8 +73,8 @@ global_mapping:
     backend/loop/branch_and_bound/search_rpy/roll: 0.17453293  # [rad] +/- roll half-width (~10 deg)
     backend/loop/branch_and_bound/search_rpy/pitch: 0.17453293 # [rad] +/- pitch half-width (~10 deg)
     backend/loop/branch_and_bound/search_rpy/yaw: 0.17453293   # [rad] +/- yaw half-width (~10 deg)
-    backend/loop/branch_and_bound/enable_timeout: false         # enforce per-candidate BnB timeout
-    backend/loop/branch_and_bound/timeout_ms: 20000            # [ms] per-candidate BnB timeout
+    backend/loop/branch_and_bound/enable_timeout: true         # enforce per-candidate BnB timeout
+    backend/loop/branch_and_bound/timeout_ms: 10000            # [ms] per-candidate BnB timeout
     backend/loop/branch_and_bound/optimality_gap_ratio: 0.2    # stop early when remaining upper bound <= best * (1 + gap) (0 = exact)
     backend/loop/branch_and_bound/accept_best_on_timeout: true # return best leaf above threshold to GICP even on timeout
 
