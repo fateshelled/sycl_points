@@ -139,6 +139,26 @@ struct ConstantVelocityPriorParams {
     float observable_velocity_sigma = 0.0f;
 };
 
+/// @brief Roll/pitch gravity-direction prior from low-acceleration IMU windows.
+///
+/// Constrains only the rotation block (roll/pitch) using the unit-vector residual
+/// between the predicted world-up direction and the bias-corrected accelerometer
+/// mean, leaving yaw unconstrained.
+struct GravityPriorParams {
+    bool enable = false;
+    bool verbose = false;
+    /// Rotation std-dev [rad] for the gravity direction residual.
+    float sigma_rad = 0.05f;
+    /// Maximum deviation between ||a_mean_unbiased|| and ||gravity|| [m/s^2] (<= 0 disables).
+    float max_accel_norm_error = 0.3f;
+    /// Maximum per-axis accelerometer std-dev [m/s^2] in the window (<= 0 disables).
+    float max_accel_std = 0.2f;
+    /// Maximum bias-corrected gyro rate [rad/s] in the window (<= 0 disables).
+    float max_gyro_rate = 0.1f;
+    /// Maximum estimated linear acceleration ||v_pred - v_prev|| / dt [m/s^2] (<= 0 disables).
+    float max_linear_accel = 0.2f;
+};
+
 /// @brief Parameters for the tightly-coupled ICP/IMU optimization loop.
 struct LIORegistrationParams {
     /// Maximum number of solver iterations summed across all robust levels.
@@ -151,6 +171,7 @@ struct LIORegistrationParams {
     float icp_information_scale = 1.0f;
     DirectionalIcpWeightingParams directional_icp_weighting;
     ConstantVelocityPriorParams constant_velocity_prior;
+    GravityPriorParams gravity_prior;
 };
 
 }  // namespace lio

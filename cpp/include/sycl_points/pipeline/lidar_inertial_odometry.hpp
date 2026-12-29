@@ -564,6 +564,40 @@ private:
         return ResultType::imu_only;
     }
 
+    /// @brief Build a window-aggregated gravity observation for the current frame.
+    algorithms::lio::GravityMeasurement build_gravity_measurement(const imu::State& predicted_state) const {
+        algorithms::lio::GravityMeasurement meas;
+        if (this->imu_batch_.empty()) return meas;
+
+        const float accel_scale = this->params_.imu.preintegration.accel_scale;
+        Eigen::Vector3d accel_sum = Eigen::Vector3d::Zero();
+        float max_gyro_rate = 0.0f;
+        for (const auto& m : this->imu_batch_) {
+            const Eigen::Vector3f a_scaled = m.accel * accel_scale;
+            accel_sum += a_scaled.cast<double>();
+            max_gyro_rate = std::max(max_gyro_rate, (m.gyro - this->x_.gyro_bias).norm());
+        }
+        const double n = static_cast<double>(this->imu_batch_.size());
+        const Eigen::Vector3d accel_mean = accel_sum / n;
+
+        Eigen::Vector3d accel_var = Eigen::Vector3d::Zero();
+        for (const auto& m : this->imu_batch_) {
+            const Eigen::Vector3d da = (m.accel * accel_scale).cast<double>() - accel_mean;
+            accel_var += da.cwiseProduct(da);
+        }
+        accel_var /= n;
+
+        meas.valid = true;
+        meas.accel_mean_unbiased = accel_mean.cast<float>() - this->x_.accel_bias;
+        meas.accel_std = accel_var.cwiseSqrt().cast<float>();
+        meas.max_gyro_rate = max_gyro_rate;
+        meas.linear_accel_norm =
+            this->dt_ > 0.0f ? (predicted_state.velocity - this->x_.velocity).norm() / this->dt_ : 0.0f;
+        meas.gravity_world = this->params_.imu.preintegration.gravity;
+        meas.R_lidar_imu = this->params_.imu.T_imu_to_lidar.rotation();
+        return meas;
+    }
+
     /// @brief Prepare one frame and delegate optimization to algorithms::lio.
     algorithms::registration::RegistrationResult register_frame() {
         const imu::State predicted_state = predict_state();
@@ -580,12 +614,14 @@ private:
                 : this->preprocessed_pc_;
         this->registration_source_pc_ = source;
 
+        const auto gravity_measurement = this->build_gravity_measurement(predicted_state);
+
         // x_.velocity still holds the previous accepted velocity here; the align()
         // result replaces it below.  It is the constant-velocity anchor for the prior.
         auto result = this->lio_registration_->align(
             *source, this->submap_->get_submap_point_cloud(), this->submap_->get_submap_kdtree(), predicted_state,
             predicted_covariance, this->P_post_, this->imu_bias_observable(), this->dt_, this->odom_.matrix(),
-            this->x_.velocity);
+            this->x_.velocity, gravity_measurement);
 
         if (!result.valid()) {
             const char* status = result.status == algorithms::lio::LIORegistrationStatus::invalid_imu

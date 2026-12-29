@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <numbers>
 
 #include "sycl_points/algorithms/imu/imu_factor.hpp"
 #include "sycl_points/algorithms/lio/lio_linearized_result.hpp"
 #include "sycl_points/algorithms/lio/lio_registration_params.hpp"
 #include "sycl_points/algorithms/registration/linearized_result.hpp"
+#include "sycl_points/utils/eigen_utils.hpp"
 
 namespace sycl_points {
 namespace algorithms {
@@ -291,6 +293,122 @@ inline void log_imu_effective_information(const Eigen::Matrix<float, 15, 15>& H_
               "translation");
     log_block(H_imu.block<3, 3>(imu::State::kIdxRot, imu::State::kIdxRot), b_imu.segment<3>(imu::State::kIdxRot),
               "rotation");
+}
+
+/// @brief Window-aggregated IMU observation for the gravity-direction prior.
+struct GravityMeasurement {
+    bool valid = false;
+    Eigen::Vector3f accel_mean_unbiased = Eigen::Vector3f::Zero();
+    Eigen::Vector3f accel_std = Eigen::Vector3f::Zero();
+    float max_gyro_rate = 0.0f;
+    float linear_accel_norm = 0.0f;
+    Eigen::Vector3f gravity_world = Eigen::Vector3f(0.0f, 0.0f, -9.80665f);
+    Eigen::Matrix3f R_lidar_imu = Eigen::Matrix3f::Identity();
+
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+};
+
+/// @brief Linearized gravity-direction prior for cost evaluation and H_undamped removal.
+struct GravityPrior {
+    bool active = false;
+    Eigen::Vector3f world_up = Eigen::Vector3f::UnitZ();
+    Eigen::Vector3f body_up_meas = Eigen::Vector3f::UnitZ();
+    Eigen::Matrix3f R_lidar_imu = Eigen::Matrix3f::Identity();
+    float information = 0.0f;
+    Eigen::Matrix3f H_rot = Eigen::Matrix3f::Zero();
+
+    /// @brief Scalar prior cost 0.5 * info * ||u_pred(R) - body_up_meas||^2.
+    float cost(const imu::State& state) const {
+        if (!active) return 0.0f;
+        const Eigen::Vector3f u_pred = R_lidar_imu.transpose() * (state.rotation.transpose() * world_up);
+        const Eigen::Vector3f r = u_pred - body_up_meas;
+        return 0.5f * information * r.squaredNorm();
+    }
+
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+};
+
+/// @brief Add a roll/pitch gravity-direction prior to the LIO 15x15 normal equation.
+inline GravityPrior add_gravity_prior(LIOLinearizedResult& lio, const Eigen::Matrix3f& operating_rotation,
+                                      const GravityMeasurement& meas, const GravityPriorParams& params,
+                                      bool log_once = false) {
+    GravityPrior prior;
+    if (!params.enable || !meas.valid || !(params.sigma_rad > 0.0f) || !std::isfinite(params.sigma_rad)) {
+        return prior;
+    }
+    if (!operating_rotation.allFinite() || !meas.accel_mean_unbiased.allFinite() || !meas.accel_std.allFinite() ||
+        !meas.gravity_world.allFinite() || !meas.R_lidar_imu.allFinite() || !std::isfinite(meas.max_gyro_rate) ||
+        !std::isfinite(meas.linear_accel_norm)) {
+        return prior;
+    }
+
+    const float gravity_norm = meas.gravity_world.norm();
+    const float accel_norm = meas.accel_mean_unbiased.norm();
+    if (gravity_norm < 1e-3f || accel_norm < 1e-3f) return prior;
+
+    const float accel_norm_error = std::abs(accel_norm - gravity_norm);
+    const float max_accel_std = meas.accel_std.maxCoeff();
+    if (params.max_accel_norm_error > 0.0f && accel_norm_error > params.max_accel_norm_error) {
+        if (params.verbose && log_once) {
+            std::cout << "[GravityPrior] gated out (accel_norm_error=" << accel_norm_error << " > "
+                      << params.max_accel_norm_error << ")" << std::endl;
+        }
+        return prior;
+    }
+    if (params.max_accel_std > 0.0f && max_accel_std > params.max_accel_std) {
+        if (params.verbose && log_once) {
+            std::cout << "[GravityPrior] gated out (accel_std=" << max_accel_std << " > " << params.max_accel_std
+                      << ")" << std::endl;
+        }
+        return prior;
+    }
+    if (params.max_gyro_rate > 0.0f && meas.max_gyro_rate > params.max_gyro_rate) {
+        if (params.verbose && log_once) {
+            std::cout << "[GravityPrior] gated out (gyro_rate=" << meas.max_gyro_rate << " > " << params.max_gyro_rate
+                      << ")" << std::endl;
+        }
+        return prior;
+    }
+    if (params.max_linear_accel > 0.0f && meas.linear_accel_norm > params.max_linear_accel) {
+        if (params.verbose && log_once) {
+            std::cout << "[GravityPrior] gated out (linear_accel=" << meas.linear_accel_norm << " > "
+                      << params.max_linear_accel << ")" << std::endl;
+        }
+        return prior;
+    }
+
+    const Eigen::Vector3f world_up = (-meas.gravity_world) / gravity_norm;
+    const Eigen::Vector3f body_up_meas = meas.accel_mean_unbiased / accel_norm;
+    const Eigen::Vector3f u_lidar = operating_rotation.transpose() * world_up;
+    const Eigen::Vector3f u_pred = meas.R_lidar_imu.transpose() * u_lidar;
+    const Eigen::Vector3f r = u_pred - body_up_meas;
+
+    // Right-perturbation Jacobian: u_lidar(R * Exp(dphi)) ≈ u_lidar + skew(u_lidar) * dphi
+    const Eigen::Matrix3f J_rot = meas.R_lidar_imu.transpose() * eigen_utils::lie::skew(u_lidar);
+    const float info = 1.0f / (params.sigma_rad * params.sigma_rad);
+    Eigen::Matrix3f H_rot = info * (J_rot.transpose() * J_rot);
+    H_rot = 0.5f * (H_rot + H_rot.transpose());
+    const Eigen::Vector3f b_rot = info * (J_rot.transpose() * r);
+
+    if (!H_rot.allFinite() || !b_rot.allFinite()) return prior;
+
+    lio.H.block<3, 3>(imu::State::kIdxRot, imu::State::kIdxRot) += H_rot;
+    lio.b.segment<3>(imu::State::kIdxRot) += b_rot;
+    lio.H = 0.5f * (lio.H + lio.H.transpose());
+
+    if (params.verbose && log_once) {
+        const float tilt_deg =
+            std::acos(std::clamp(u_pred.dot(body_up_meas), -1.0f, 1.0f)) * 180.0f / std::numbers::pi_v<float>;
+        std::cout << "[GravityPrior] active: tilt_residual=" << tilt_deg << " deg, info=" << info << std::endl;
+    }
+
+    prior.active = true;
+    prior.world_up = world_up;
+    prior.body_up_meas = body_up_meas;
+    prior.R_lidar_imu = meas.R_lidar_imu;
+    prior.information = info;
+    prior.H_rot = H_rot;
+    return prior;
 }
 
 }  // namespace lio

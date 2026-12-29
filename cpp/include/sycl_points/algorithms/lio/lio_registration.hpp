@@ -283,7 +283,8 @@ public:
                                 const Eigen::Matrix<float, 15, 15>& predicted_covariance,
                                 const Eigen::Matrix<float, 15, 15>& previous_posterior_covariance,
                                 const BiasUpdateMask& update_bias, float dt, const TransformMatrix& previous_pose,
-                                const Eigen::Vector3f& previous_velocity) {
+                                const Eigen::Vector3f& previous_velocity,
+                                const GravityMeasurement& gravity_measurement = GravityMeasurement{}) {
         Eigen::Matrix<float, 15, 15> imu_information = Eigen::Matrix<float, 15, 15>::Zero();
         Eigen::Matrix<float, 15, 15> H_imu = Eigen::Matrix<float, 15, 15>::Zero();
         Eigen::Matrix<float, 15, 1> b_imu = Eigen::Matrix<float, 15, 1>::Zero();
@@ -419,6 +420,9 @@ public:
                 const ConstantVelocityPrior cv_prior =
                     add_constant_velocity_prior(lio, icp_position_H_world, operating_state.velocity, previous_velocity,
                                                 last_icp.inlier, this->params_.constant_velocity_prior);
+                const GravityPrior gravity_prior = add_gravity_prior(
+                    lio, operating_state.rotation, gravity_measurement, this->params_.gravity_prior,
+                    /*log_once=*/(actual_iterations == 1));
 
                 if (!lio.H.allFinite() || !lio.b.allFinite()) {
                     numeric_failure = true;
@@ -448,7 +452,8 @@ public:
                         }
                         if (this->factor_params_.verbose) {
                             const float current_cost = icp_weight * last_icp.error + imu_cost(operating_state) +
-                                                       cv_prior.cost(operating_state);
+                                                       cv_prior.cost(operating_state) +
+                                                       gravity_prior.cost(operating_state);
                             std::cout << "iter [" << actual_iterations - 1 << "] ";
                             std::cout << "error: " << current_cost << ", ";
                             std::cout << "inlier: " << last_icp.inlier << ", ";
@@ -457,8 +462,9 @@ public:
                         }
                         break;
                     case registration::OptimizationMethod::LEVENBERG_MARQUARDT: {
-                        const float current_cost =
-                            icp_cost(operating_state) + imu_cost(operating_state) + cv_prior.cost(operating_state);
+                        const float current_cost = icp_cost(operating_state) + imu_cost(operating_state) +
+                                                   cv_prior.cost(operating_state) +
+                                                   gravity_prior.cost(operating_state);
                         if (!std::isfinite(current_cost)) {
                             numeric_failure = true;
                             stop = true;
@@ -473,8 +479,9 @@ public:
                                 const imu::State trial_state = retract(operating_state, trial_delta);
                                 const auto [trial_icp_error, trial_inlier] = this->registration_->compute_error_frozen(
                                     source, target, state_to_pose(trial_state).matrix(), options);
-                                const float trial_cost =
-                                    icp_weight * trial_icp_error + imu_cost(trial_state) + cv_prior.cost(trial_state);
+                                const float trial_cost = icp_weight * trial_icp_error + imu_cost(trial_state) +
+                                                         cv_prior.cost(trial_state) +
+                                                         gravity_prior.cost(trial_state);
                                 if (this->factor_params_.verbose) {
                                     std::cout << "iter [" << actual_iterations - 1 << "] ";
                                     std::cout << "inner: " << inner << ", ";
@@ -505,8 +512,9 @@ public:
                         break;
                     }
                     case registration::OptimizationMethod::POWELL_DOGLEG: {
-                        const float current_cost =
-                            icp_cost(operating_state) + imu_cost(operating_state) + cv_prior.cost(operating_state);
+                        const float current_cost = icp_cost(operating_state) + imu_cost(operating_state) +
+                                                   cv_prior.cost(operating_state) +
+                                                   gravity_prior.cost(operating_state);
                         trust_region_radius = clamp_radius(trust_region_radius);
                         Eigen::Matrix<float, 15, 15> dogleg_H = lio.H;
                         Eigen::Matrix<float, 15, 1> dogleg_b = lio.b;
@@ -529,8 +537,8 @@ public:
                         const imu::State trial_state = retract(operating_state, trial_delta);
                         const auto [trial_icp_error, trial_inlier] = this->registration_->compute_error_frozen(
                             source, target, state_to_pose(trial_state).matrix(), options);
-                        const float trial_cost =
-                            icp_weight * trial_icp_error + imu_cost(trial_state) + cv_prior.cost(trial_state);
+                        const float trial_cost = icp_weight * trial_icp_error + imu_cost(trial_state) +
+                                                 cv_prior.cost(trial_state) + gravity_prior.cost(trial_state);
                         const float rho = (current_cost - trial_cost) / predicted_reduction;
                         if (!std::isfinite(trial_cost) || !std::isfinite(rho)) {
                             numeric_failure = true;
@@ -571,6 +579,9 @@ public:
                     // P_post -> P_pred -> H_imu, making the IMU prior over-confident
                     // along exactly the axis it was meant to stabilise.
                     H_undamped.block<3, 3>(imu::State::kIdxVel, imu::State::kIdxVel) -= cv_prior.information;
+                }
+                if (gravity_prior.active) {
+                    H_undamped.block<3, 3>(imu::State::kIdxRot, imu::State::kIdxRot) -= gravity_prior.H_rot;
                 }
                 has_H_undamped = true;
                 if (step_accepted) {
