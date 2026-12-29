@@ -231,7 +231,9 @@ public:
                     for (size_t i = 0; i < count; ++i) {
                         auto& candidate = stock[indices[begin + i]];
                         candidate.score = this->score_counts_[i];
-                        if (candidate.score >= best_score) {
+                        const bool passes_gate =
+                            have_leaf ? (candidate.score > best_score) : (candidate.score >= best_score);
+                        if (passes_gate) {
                             queue.push(candidate);
                             level_profile.queued += 1;
                             profile.queued_candidates += 1;
@@ -293,6 +295,8 @@ public:
 
         const auto search_begin = Clock::now();
         const double flush_before_search = profile.flush_total_ms;
+        const size_t max_dive_flushes = static_cast<size_t>(std::max(1, this->params_.max_level)) * 4U;
+        size_t dive_flushes = 0U;
         while (!cancelled && !result.timed_out && (!queue.empty() || !stock.empty())) {
             if (cancel_requested()) {
                 cancelled = true;
@@ -308,9 +312,15 @@ public:
             }
             auto candidate = queue.top();
             queue.pop();
-            if (candidate.score < best_score) {
-                profile.pruned_candidates += 1;
+            const bool dominated = have_leaf ? (candidate.score <= best_score) : (candidate.score < best_score);
+            if (dominated) {
+                profile.pruned_candidates += queue.size() + 1;
                 profile.levels[static_cast<size_t>(candidate.level)].pruned += 1;
+                queue = std::priority_queue<detail::DiscreteTransformation>();
+                if (stock.empty()) {
+                    break;
+                }
+                flush();
                 continue;
             }
             if (candidate.is_leaf()) {
@@ -336,7 +346,12 @@ public:
                 level_profile.branched += 1;
                 profile.branch_calls += 1;
             }
-            if (stock.size() >= this->params_.score_batch_size || (queue.empty() && !stock.empty())) {
+            const bool should_dive_flush = !have_leaf && dive_flushes < max_dive_flushes;
+            if (stock.size() >= this->params_.score_batch_size ||
+                ((should_dive_flush || queue.empty()) && !stock.empty())) {
+                if (should_dive_flush && stock.size() < this->params_.score_batch_size && !queue.empty()) {
+                    ++dive_flushes;
+                }
                 flush();
             }
         }

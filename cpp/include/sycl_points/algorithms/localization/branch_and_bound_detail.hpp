@@ -79,7 +79,12 @@ struct DiscreteTransformation {
     int x = 0, y = 0, z = 0;
     int roll = 0, pitch = 0, yaw = 0;
 
-    bool operator<(const DiscreteTransformation& other) const { return this->score < other.score; }
+    bool operator<(const DiscreteTransformation& other) const {
+        if (this->score != other.score) {
+            return this->score < other.score;
+        }
+        return this->level > other.level;
+    }
     bool is_leaf() const { return this->level == 0; }
 
     TransformMatrix create_matrix(float res, const Eigen::Vector3f& rpy_res, const Eigen::Vector3f& min_rpy) const {
