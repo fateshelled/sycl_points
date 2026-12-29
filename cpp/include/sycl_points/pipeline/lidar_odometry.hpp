@@ -480,7 +480,7 @@ private:
         if (this->params_.imu.enable) {
             this->alignment_estimator_ = std::make_shared<imu::InitialAlignmentEstimator>(
                 this->params_.imu.initial_alignment, this->params_.imu.preintegration.gravity,
-                this->params_.imu.T_imu_to_lidar);
+                this->params_.imu.T_imu_to_lidar, this->params_.imu.preintegration.accel_scale);
         }
     }
 

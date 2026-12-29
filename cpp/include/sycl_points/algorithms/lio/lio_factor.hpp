@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <numbers>
 
 #include "sycl_points/algorithms/imu/imu_factor.hpp"
 #include "sycl_points/algorithms/lio/lio_linearized_result.hpp"
 #include "sycl_points/algorithms/lio/lio_registration_params.hpp"
 #include "sycl_points/algorithms/registration/linearized_result.hpp"
+#include "sycl_points/utils/eigen_utils.hpp"
 
 namespace sycl_points {
 namespace algorithms {
@@ -291,6 +293,114 @@ inline void log_imu_effective_information(const Eigen::Matrix<float, 15, 15>& H_
               "translation");
     log_block(H_imu.block<3, 3>(imu::State::kIdxRot, imu::State::kIdxRot), b_imu.segment<3>(imu::State::kIdxRot),
               "rotation");
+}
+
+/// @brief Dynamically compensated IMU gravity-up observation for the current frame.
+struct GravityMeasurement {
+    bool valid = false;
+    Eigen::Vector3f gravity_up_imu = Eigen::Vector3f::Zero();
+    Eigen::Vector3f gravity_world = Eigen::Vector3f(0.0f, 0.0f, -9.80665f);
+    Eigen::Matrix3f R_lidar_imu = Eigen::Matrix3f::Identity();
+
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+};
+
+/// @brief Linearized gravity-direction prior for cost evaluation and H_undamped removal.
+struct GravityPrior {
+    bool active = false;
+    Eigen::Vector3f world_up = Eigen::Vector3f::UnitZ();
+    Eigen::Vector3f body_up_meas = Eigen::Vector3f::UnitZ();
+    Eigen::Matrix3f R_lidar_imu = Eigen::Matrix3f::Identity();
+    float base_information = 0.0f;
+    float huber_delta = 0.0f;
+    Eigen::Matrix3f H_rot = Eigen::Matrix3f::Zero();
+
+    /// @brief Scalar prior cost with optional Huber loss on ||u_pred(R) - body_up_meas||.
+    float cost(const imu::State& state) const {
+        if (!active) return 0.0f;
+        const Eigen::Vector3f u_pred = R_lidar_imu.transpose() * (state.rotation.transpose() * world_up);
+        const Eigen::Vector3f r = u_pred - body_up_meas;
+        if (huber_delta > 0.0f) {
+            const float e = r.norm();
+            if (e > huber_delta) {
+                return base_information * huber_delta * (e - 0.5f * huber_delta);
+            }
+        }
+        return 0.5f * base_information * r.squaredNorm();
+    }
+
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+};
+
+/// @brief Add a roll/pitch gravity-direction prior to the LIO 15x15 normal equation.
+inline GravityPrior add_gravity_prior(LIOLinearizedResult& lio, const Eigen::Matrix3f& operating_rotation,
+                                      const GravityMeasurement& meas, const GravityPriorParams& params,
+                                      bool log_once = false) {
+    GravityPrior prior;
+    if (!params.enable || !meas.valid || !(params.sigma_rad > 0.0f) || !std::isfinite(params.sigma_rad)) {
+        return prior;
+    }
+    if (!operating_rotation.allFinite() || !meas.gravity_up_imu.allFinite() || !meas.gravity_world.allFinite() ||
+        !meas.R_lidar_imu.allFinite()) {
+        return prior;
+    }
+
+    const float gravity_norm = meas.gravity_world.norm();
+    const float accel_norm = meas.gravity_up_imu.norm();
+    if (gravity_norm < 1e-3f || accel_norm < 1e-3f) return prior;
+
+    const float accel_norm_error = std::abs(accel_norm - gravity_norm);
+    if (params.max_accel_norm_error > 0.0f && accel_norm_error > params.max_accel_norm_error) {
+        if (params.verbose && log_once) {
+            std::cout << "[GravityPrior] gated out (accel_norm_error=" << accel_norm_error << " > "
+                      << params.max_accel_norm_error << ")" << std::endl;
+        }
+        return prior;
+    }
+
+    const Eigen::Vector3f world_up = (-meas.gravity_world) / gravity_norm;
+    const Eigen::Vector3f body_up_meas = meas.gravity_up_imu / accel_norm;
+    const Eigen::Vector3f u_lidar = operating_rotation.transpose() * world_up;
+    const Eigen::Vector3f u_pred = meas.R_lidar_imu.transpose() * u_lidar;
+    const Eigen::Vector3f r = u_pred - body_up_meas;
+
+    // Adaptive variance inflation from residual gravity norm mismatch + Huber robust weight.
+    const float sigma_norm = accel_norm_error / gravity_norm;
+    const float sigma_eff_sq = params.sigma_rad * params.sigma_rad + sigma_norm * sigma_norm;
+    const float base_info = 1.0f / sigma_eff_sq;
+    const float r_norm = r.norm();
+    const float huber_delta = params.huber_delta_rad > 0.0f ? params.huber_delta_rad : 0.0f;
+    const float huber_weight = (huber_delta > 0.0f && r_norm > huber_delta) ? (huber_delta / r_norm) : 1.0f;
+    const float effective_info = base_info * huber_weight;
+
+    // Right-perturbation Jacobian: u_lidar(R * Exp(dphi)) ≈ u_lidar + skew(u_lidar) * dphi
+    const Eigen::Matrix3f J_rot = meas.R_lidar_imu.transpose() * eigen_utils::lie::skew(u_lidar);
+    Eigen::Matrix3f H_rot = effective_info * (J_rot.transpose() * J_rot);
+    H_rot = 0.5f * (H_rot + H_rot.transpose());
+    const Eigen::Vector3f b_rot = effective_info * (J_rot.transpose() * r);
+
+    if (!H_rot.allFinite() || !b_rot.allFinite()) return prior;
+
+    lio.H.block<3, 3>(imu::State::kIdxRot, imu::State::kIdxRot) += H_rot;
+    lio.b.segment<3>(imu::State::kIdxRot) += b_rot;
+    lio.H = 0.5f * (lio.H + lio.H.transpose());
+
+    if (params.verbose && log_once) {
+        const float tilt_deg =
+            2.0f * std::asin(std::clamp(0.5f * r_norm, 0.0f, 1.0f)) * 180.0f / std::numbers::pi_v<float>;
+        std::cout << "[GravityPrior] active: tilt_residual=" << tilt_deg << " deg, norm_err=" << accel_norm_error
+                  << " m/s^2, sigma_eff=" << std::sqrt(sigma_eff_sq) << " rad, huber_w=" << huber_weight
+                  << ", info=" << effective_info << std::endl;
+    }
+
+    prior.active = true;
+    prior.world_up = world_up;
+    prior.body_up_meas = body_up_meas;
+    prior.R_lidar_imu = meas.R_lidar_imu;
+    prior.base_information = base_info;
+    prior.huber_delta = huber_delta;
+    prior.H_rot = H_rot;
+    return prior;
 }
 
 }  // namespace lio

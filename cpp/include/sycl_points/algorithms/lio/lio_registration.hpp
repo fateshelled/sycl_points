@@ -283,7 +283,8 @@ public:
                                 const Eigen::Matrix<float, 15, 15>& predicted_covariance,
                                 const Eigen::Matrix<float, 15, 15>& previous_posterior_covariance,
                                 const BiasUpdateMask& update_bias, float dt, const TransformMatrix& previous_pose,
-                                const Eigen::Vector3f& previous_velocity) {
+                                const Eigen::Vector3f& previous_velocity,
+                                const GravityMeasurement& gravity_measurement = GravityMeasurement{}) {
         Eigen::Matrix<float, 15, 15> imu_information = Eigen::Matrix<float, 15, 15>::Zero();
         Eigen::Matrix<float, 15, 15> H_imu = Eigen::Matrix<float, 15, 15>::Zero();
         Eigen::Matrix<float, 15, 1> b_imu = Eigen::Matrix<float, 15, 1>::Zero();
@@ -414,11 +415,22 @@ public:
                 // degenerate axes from the raw ICP position Hessian in the world frame
                 // (before directional weighting) so the decision reflects the actual
                 // geometry rather than the already-attenuated factor.
+                // Snapshot the measurement-only Hessian (ICP + IMU) before adding
+                // anti-drift priors (constant-velocity prior and gravity prior).
+                // Both priors shape the optimization step only and are excluded from
+                // posterior covariance P_post to avoid over-confident recursive feedback
+                // through P_post -> P_pred -> H_imu and to avoid single-precision
+                // cancellation from add-then-subtract.
+                const Eigen::Matrix<float, 15, 15> H_measurement = lio.H;
+
                 const Eigen::Matrix3f icp_position_H_world =
                     operating_state.rotation * last_icp.H.block<3, 3>(3, 3) * operating_state.rotation.transpose();
                 const ConstantVelocityPrior cv_prior =
                     add_constant_velocity_prior(lio, icp_position_H_world, operating_state.velocity, previous_velocity,
                                                 last_icp.inlier, this->params_.constant_velocity_prior);
+                const GravityPrior gravity_prior = add_gravity_prior(
+                    lio, operating_state.rotation, gravity_measurement, this->params_.gravity_prior,
+                    /*log_once=*/(actual_iterations == 1));
 
                 if (!lio.H.allFinite() || !lio.b.allFinite()) {
                     numeric_failure = true;
@@ -448,7 +460,8 @@ public:
                         }
                         if (this->factor_params_.verbose) {
                             const float current_cost = icp_weight * last_icp.error + imu_cost(operating_state) +
-                                                       cv_prior.cost(operating_state);
+                                                       cv_prior.cost(operating_state) +
+                                                       gravity_prior.cost(operating_state);
                             std::cout << "iter [" << actual_iterations - 1 << "] ";
                             std::cout << "error: " << current_cost << ", ";
                             std::cout << "inlier: " << last_icp.inlier << ", ";
@@ -457,8 +470,9 @@ public:
                         }
                         break;
                     case registration::OptimizationMethod::LEVENBERG_MARQUARDT: {
-                        const float current_cost =
-                            icp_cost(operating_state) + imu_cost(operating_state) + cv_prior.cost(operating_state);
+                        const float current_cost = icp_cost(operating_state) + imu_cost(operating_state) +
+                                                   cv_prior.cost(operating_state) +
+                                                   gravity_prior.cost(operating_state);
                         if (!std::isfinite(current_cost)) {
                             numeric_failure = true;
                             stop = true;
@@ -473,8 +487,9 @@ public:
                                 const imu::State trial_state = retract(operating_state, trial_delta);
                                 const auto [trial_icp_error, trial_inlier] = this->registration_->compute_error_frozen(
                                     source, target, state_to_pose(trial_state).matrix(), options);
-                                const float trial_cost =
-                                    icp_weight * trial_icp_error + imu_cost(trial_state) + cv_prior.cost(trial_state);
+                                const float trial_cost = icp_weight * trial_icp_error + imu_cost(trial_state) +
+                                                         cv_prior.cost(trial_state) +
+                                                         gravity_prior.cost(trial_state);
                                 if (this->factor_params_.verbose) {
                                     std::cout << "iter [" << actual_iterations - 1 << "] ";
                                     std::cout << "inner: " << inner << ", ";
@@ -505,8 +520,9 @@ public:
                         break;
                     }
                     case registration::OptimizationMethod::POWELL_DOGLEG: {
-                        const float current_cost =
-                            icp_cost(operating_state) + imu_cost(operating_state) + cv_prior.cost(operating_state);
+                        const float current_cost = icp_cost(operating_state) + imu_cost(operating_state) +
+                                                   cv_prior.cost(operating_state) +
+                                                   gravity_prior.cost(operating_state);
                         trust_region_radius = clamp_radius(trust_region_radius);
                         Eigen::Matrix<float, 15, 15> dogleg_H = lio.H;
                         Eigen::Matrix<float, 15, 1> dogleg_b = lio.b;
@@ -529,8 +545,8 @@ public:
                         const imu::State trial_state = retract(operating_state, trial_delta);
                         const auto [trial_icp_error, trial_inlier] = this->registration_->compute_error_frozen(
                             source, target, state_to_pose(trial_state).matrix(), options);
-                        const float trial_cost =
-                            icp_weight * trial_icp_error + imu_cost(trial_state) + cv_prior.cost(trial_state);
+                        const float trial_cost = icp_weight * trial_icp_error + imu_cost(trial_state) +
+                                                 cv_prior.cost(trial_state) + gravity_prior.cost(trial_state);
                         const float rho = (current_cost - trial_cost) / predicted_reduction;
                         if (!std::isfinite(trial_cost) || !std::isfinite(rho)) {
                             numeric_failure = true;
@@ -560,18 +576,7 @@ public:
                     }
                 }
 
-                H_undamped = lio.H;
-                if (cv_prior.active) {
-                    // The constant-velocity prior is a self-referential anti-drift
-                    // regulariser, not independent measurement information: its anchor is
-                    // the previous estimate rather than an observation.  Like the solver
-                    // damping it shapes the step only and is excluded from the posterior
-                    // covariance; leaving it in would make the recursively-carried
-                    // velocity covariance artificially small and feed back through
-                    // P_post -> P_pred -> H_imu, making the IMU prior over-confident
-                    // along exactly the axis it was meant to stabilise.
-                    H_undamped.block<3, 3>(imu::State::kIdxVel, imu::State::kIdxVel) -= cv_prior.information;
-                }
+                H_undamped = H_measurement;
                 has_H_undamped = true;
                 if (step_accepted) {
                     any_step_accepted = true;
