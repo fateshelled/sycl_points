@@ -307,6 +307,8 @@ private:
     size_t work_group_size;
     size_t work_group_size_for_parallel_reduction;
     size_t max_sub_group_size;
+    bool host_unified_memory_ = false;
+    bool zero_copy_host_io_ = false;
 
     static void async_exception_handler(sycl::exception_list el) {
         for (auto& e : el) {
@@ -330,6 +332,8 @@ private:
         this->work_group_size = sycl_utils::get_work_group_size(device);
         this->work_group_size_for_parallel_reduction = sycl_utils::get_work_group_size_for_parallel_reduction(device);
         this->max_sub_group_size = sycl_utils::get_max_sub_group_size(device);
+        this->host_unified_memory_ = sycl_utils::has_host_unified_memory(device);
+        this->zero_copy_host_io_ = sycl_utils::supports_zero_copy_host_io(device);
     }
 
 public:
@@ -370,6 +374,10 @@ public:
     bool is_amd() const { return sycl_utils::is_amd(*this->ptr); }
     /// @brief device support double precision or not
     bool is_supported_double() const { return this->ptr->get_device().has(sycl::aspect::fp64); }
+    /// @brief Return true if host and device share unified physical memory.
+    bool has_host_unified_memory() const { return this->host_unified_memory_; }
+    /// @brief Return true if USM host allocations support zero-copy kernel I/O on this device.
+    bool supports_zero_copy_host_io() const { return this->zero_copy_host_io_; }
 
     /// @brief get work group size
     /// @return work group size

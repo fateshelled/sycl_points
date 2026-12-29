@@ -99,6 +99,10 @@ inline std::string get_device_info(const sycl::device& device) {
 
         oss << "\tAtomic 64bit support: " << (device.has(sycl::aspect::atomic64) ? "true" : "false") << "\n";
 
+        oss << "\tHost Unified Memory: "
+            << ((device.is_cpu() || device.get_info<sycl::info::device::host_unified_memory>()) ? "true" : "false")
+            << "\n";
+
         oss << "\tUSM host allocations: " << (device.has(sycl::aspect::usm_host_allocations) ? "true" : "false")
             << "\n";
         oss << "\tUSM device allocations: " << (device.has(sycl::aspect::usm_device_allocations) ? "true" : "false")
@@ -169,6 +173,27 @@ inline bool is_amd(const sycl::queue& queue) {
 
 inline bool enable_shared_allocations(const sycl::device& device) {
     return device.has(sycl::aspect::usm_shared_allocations);
+}
+
+/// @brief Return true if host and device share unified physical memory (e.g., CPU or Intel iGPU).
+inline bool has_host_unified_memory(const sycl::device& device) {
+    if (device.is_cpu()) {
+        return true;
+    }
+    try {
+        return device.get_info<sycl::info::device::host_unified_memory>();
+    } catch (...) {
+        return false;
+    }
+}
+inline bool has_host_unified_memory(const sycl::queue& queue) { return has_host_unified_memory(queue.get_device()); }
+
+/// @brief Return true if USM host allocations can be accessed directly by kernels without explicit device copies.
+inline bool supports_zero_copy_host_io(const sycl::device& device) {
+    return has_host_unified_memory(device) && device.has(sycl::aspect::usm_host_allocations);
+}
+inline bool supports_zero_copy_host_io(const sycl::queue& queue) {
+    return supports_zero_copy_host_io(queue.get_device());
 }
 
 namespace device_selector {
