@@ -39,7 +39,9 @@ inline algorithms::localization::BranchAndBoundParams make_default_loop_bnb_para
     params.branch_factor = 2;
     params.score_threshold_ratio = 0.4f;
     params.enable_timeout = true;
-    params.timeout = std::chrono::milliseconds(2000);
+    params.timeout = std::chrono::milliseconds(5000);
+    params.optimality_gap_ratio = 0.05f;
+    params.accept_best_on_timeout = true;
     params.score_batch_size = 10000U;
     params.auto_translation_range = false;
     return params;
@@ -125,6 +127,9 @@ inline void validate_loop_closure_params(const LoopClosureParams& params, const 
     if (params.bnb.enable_timeout && params.bnb.timeout.count() < 0) {
         throw std::invalid_argument("LoopClosureParams::bnb.timeout must be non-negative");
     }
+    if (!std::isfinite(params.bnb.optimality_gap_ratio) || params.bnb.optimality_gap_ratio < 0.0f) {
+        throw std::invalid_argument("LoopClosureParams::bnb.optimality_gap_ratio must be finite and non-negative");
+    }
     if (!std::isfinite(verification.inlier_ratio_threshold) || verification.inlier_ratio_threshold < 0.0f ||
         verification.inlier_ratio_threshold > 1.0f) {
         throw std::invalid_argument("LoopVerificationParams::inlier_ratio_threshold must be in [0, 1]");
@@ -173,6 +178,52 @@ struct LoopClosureDetection {
 
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
+
+/// @brief Diagnostic outcome for a single submap-to-submap loop candidate evaluation.
+struct LoopClosureAttempt {
+    enum class Status {
+        BNB_TIMED_OUT,
+        BNB_REJECTED,
+        GICP_REJECTED,
+        INFORMATION_REJECTED,
+        ACCEPTED,
+        EXCEPTION,
+    };
+
+    size_t from = 0U;
+    size_t to = 0U;
+    float candidate_distance = 0.0f;
+    float bnb_score_ratio = 0.0f;
+    uint32_t bnb_inlier = 0U;
+    bool bnb_converged = false;
+    bool bnb_timed_out = false;
+    double bnb_elapsed_ms = 0.0;
+    bool gicp_ran = false;
+    bool gicp_converged = false;
+    float gicp_inlier_ratio = 0.0f;
+    float gicp_translation_change = 0.0f;
+    float gicp_rotation_change_deg = 0.0f;
+    double gicp_elapsed_ms = 0.0;
+    Status status = Status::BNB_REJECTED;
+};
+
+inline const char* to_string(const LoopClosureAttempt::Status status) {
+    switch (status) {
+        case LoopClosureAttempt::Status::BNB_TIMED_OUT:
+            return "bnb_timeout";
+        case LoopClosureAttempt::Status::BNB_REJECTED:
+            return "bnb_rejected";
+        case LoopClosureAttempt::Status::GICP_REJECTED:
+            return "gicp_rejected";
+        case LoopClosureAttempt::Status::INFORMATION_REJECTED:
+            return "info_rejected";
+        case LoopClosureAttempt::Status::ACCEPTED:
+            return "accepted";
+        case LoopClosureAttempt::Status::EXCEPTION:
+            return "exception";
+    }
+    return "unknown";
+}
 
 /// @brief Diagnostic counters for asynchronous loop detection.
 struct LoopClosureStats {
@@ -268,6 +319,7 @@ public:
         using Clock = std::chrono::steady_clock;
         const auto query_begin = Clock::now();
         ++this->stats_.queries_processed;
+        this->last_attempts_.clear();
 
         std::vector<LoopClosureDetection> detections;
         auto finish_query = [&]() -> std::vector<LoopClosureDetection> {
@@ -353,6 +405,11 @@ public:
             const StoredSubmap& from = cand_it->second;
             ++this->stats_.candidates_tested;
 
+            LoopClosureAttempt attempt;
+            attempt.from = from.id;
+            attempt.to = query.id;
+            attempt.candidate_distance = candidate.distance;
+
             try {
                 const Eigen::Isometry3f T_to_from_init = query.T_map_S.inverse() * from.T_map_S;
                 const Eigen::Matrix3f R_0 = T_to_from_init.linear();
@@ -371,10 +428,18 @@ public:
                 if (is_cancelled(cancel)) {
                     break;
                 }
+                attempt.bnb_score_ratio = bnb_res.score_ratio;
+                attempt.bnb_inlier = bnb_res.inlier;
+                attempt.bnb_converged = bnb_res.converged;
+                attempt.bnb_timed_out = bnb_res.timed_out;
+                attempt.bnb_elapsed_ms = bnb_res.elapsed_ms;
                 if (bnb_res.timed_out) {
                     ++this->stats_.bnb_timed_out;
                 }
                 if (!bnb_res.converged) {
+                    attempt.status = bnb_res.timed_out ? LoopClosureAttempt::Status::BNB_TIMED_OUT
+                                                       : LoopClosureAttempt::Status::BNB_REJECTED;
+                    this->last_attempts_.push_back(attempt);
                     continue;
                 }
                 ++this->stats_.bnb_accepted;
@@ -404,9 +469,18 @@ public:
                 constexpr float kRadToDeg = 57.29577951308232f;
                 const float rotation_change_deg = Eigen::AngleAxisf(delta.rotation()).angle() * kRadToDeg;
 
+                attempt.gicp_ran = true;
+                attempt.gicp_converged = reg_res.converged;
+                attempt.gicp_inlier_ratio = inlier_ratio;
+                attempt.gicp_translation_change = translation_change;
+                attempt.gicp_rotation_change_deg = rotation_change_deg;
+                attempt.gicp_elapsed_ms = gicp_elapsed_ms;
+
                 if (!reg_res.converged || inlier_ratio < this->verification_.inlier_ratio_threshold ||
                     translation_change > this->verification_.max_translation_change ||
                     rotation_change_deg > this->verification_.max_rotation_change_deg) {
+                    attempt.status = LoopClosureAttempt::Status::GICP_REJECTED;
+                    this->last_attempts_.push_back(attempt);
                     continue;
                 }
 
@@ -425,6 +499,8 @@ public:
                 const auto s_sq = algorithms::graph::PoseGraphSolver::reduced_chi2_scale(
                     static_cast<double>(final_lin.error), final_lin.inlier);
                 if (!s_sq.has_value()) {
+                    attempt.status = LoopClosureAttempt::Status::INFORMATION_REJECTED;
+                    this->last_attempts_.push_back(attempt);
                     continue;
                 }
                 const double calibrated_scale =
@@ -432,6 +508,8 @@ public:
                 const auto info = algorithms::graph::PoseGraphSolver::information_from_gicp_hessian(
                     final_lin.H, edge_Z, calibrated_scale);
                 if (!info.has_value()) {
+                    attempt.status = LoopClosureAttempt::Status::INFORMATION_REJECTED;
+                    this->last_attempts_.push_back(attempt);
                     continue;
                 }
 
@@ -449,10 +527,14 @@ public:
                 det.bnb_elapsed_ms = bnb_res.elapsed_ms;
                 det.gicp_elapsed_ms = gicp_elapsed_ms;
 
+                attempt.status = LoopClosureAttempt::Status::ACCEPTED;
+                this->last_attempts_.push_back(attempt);
                 this->verified_pairs_.insert({det.from, det.to});
                 ++this->stats_.gicp_verified;
                 detections.push_back(det);
             } catch (const std::exception&) {
+                attempt.status = LoopClosureAttempt::Status::EXCEPTION;
+                this->last_attempts_.push_back(attempt);
                 continue;
             }
         }
@@ -461,6 +543,7 @@ public:
     }
 
     const LoopClosureStats& stats() const { return this->stats_; }
+    const std::vector<LoopClosureAttempt>& last_attempts() const { return this->last_attempts_; }
     size_t submap_count() const { return this->submaps_.size(); }
 
 private:
@@ -563,6 +646,7 @@ private:
     bool has_last_odom_translation_ = false;
     float cumulative_travel_distance_ = 0.0f;
     LoopClosureStats stats_;
+    std::vector<LoopClosureAttempt> last_attempts_;
 
 public:
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
@@ -628,6 +712,22 @@ public:
         std::vector<LoopClosureDetection> out;
         out.swap(this->results_);
         this->has_pending_results_.store(false, std::memory_order_release);
+        return out;
+    }
+
+    /// @brief Lock-free check indicating whether candidate evaluation logs are ready to drain.
+    bool has_pending_attempts() const { return this->has_pending_attempts_.load(std::memory_order_acquire); }
+
+    /// @brief Drain diagnostic records for evaluated loop-closure candidates.
+    std::vector<LoopClosureAttempt> drain_attempts() {
+        std::lock_guard<std::mutex> lock(this->output_mutex_);
+        std::vector<LoopClosureAttempt> out;
+        out.reserve(this->attempts_.size());
+        for (auto& attempt : this->attempts_) {
+            out.push_back(std::move(attempt));
+        }
+        this->attempts_.clear();
+        this->has_pending_attempts_.store(false, std::memory_order_release);
         return out;
     }
 
@@ -711,11 +811,23 @@ private:
             }
             if (has_query) {
                 auto detections = this->detector_.detect(query_id, &this->cancel_flag_);
-                if (!detections.empty()) {
+                const auto& attempts = this->detector_.last_attempts();
+                if (!detections.empty() || !attempts.empty()) {
                     std::lock_guard<std::mutex> out_lock(this->output_mutex_);
-                    this->results_.insert(this->results_.end(), std::make_move_iterator(detections.begin()),
-                                          std::make_move_iterator(detections.end()));
-                    this->has_pending_results_.store(true, std::memory_order_release);
+                    if (!detections.empty()) {
+                        this->results_.insert(this->results_.end(), std::make_move_iterator(detections.begin()),
+                                              std::make_move_iterator(detections.end()));
+                        this->has_pending_results_.store(true, std::memory_order_release);
+                    }
+                    if (!attempts.empty()) {
+                        for (const auto& attempt : attempts) {
+                            this->attempts_.push_back(attempt);
+                            while (this->attempts_.size() > kMaxBufferedAttempts) {
+                                this->attempts_.pop_front();
+                            }
+                        }
+                        this->has_pending_attempts_.store(true, std::memory_order_release);
+                    }
                 }
             }
             {
@@ -742,8 +854,11 @@ private:
     std::atomic<bool> cancel_flag_{false};
 
     mutable std::mutex output_mutex_;
+    static constexpr size_t kMaxBufferedAttempts = 256U;
     std::vector<LoopClosureDetection> results_;
+    std::deque<LoopClosureAttempt> attempts_;
     std::atomic<bool> has_pending_results_{false};
+    std::atomic<bool> has_pending_attempts_{false};
 
     mutable std::mutex stats_mutex_;
     LoopClosureStats detector_stats_;

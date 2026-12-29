@@ -169,6 +169,14 @@ TEST(LoopClosureTest, DetectsLoopWithLargeDriftUsingBranchAndBoundAndGICP) {
         EXPECT_TRUE(det.information.isApprox(det.information.transpose(), 1e-8));
         const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> eig(det.information);
         EXPECT_GT(eig.eigenvalues().minCoeff(), 0.0);
+
+        const auto& attempts = detector.last_attempts();
+        ASSERT_EQ(attempts.size(), 1U);
+        EXPECT_EQ(attempts.front().from, 0U);
+        EXPECT_EQ(attempts.front().to, 5U);
+        EXPECT_EQ(attempts.front().status, sycl_points::pipeline::LoopClosureAttempt::Status::ACCEPTED);
+        EXPECT_TRUE(attempts.front().gicp_ran);
+        EXPECT_GT(attempts.front().bnb_score_ratio, 0.0f);
     } catch (const sycl::exception& e) {
         FAIL() << "SYCL exception caught: " << e.what();
     }
@@ -246,6 +254,9 @@ TEST(LoopClosureTest, RejectsMismatchedGeometry) {
         }
 
         EXPECT_TRUE(detector.detect(2U).empty());
+        const auto& attempts = detector.last_attempts();
+        ASSERT_GE(attempts.size(), 1U);
+        EXPECT_NE(attempts.front().status, sycl_points::pipeline::LoopClosureAttempt::Status::ACCEPTED);
     } catch (const sycl::exception& e) {
         FAIL() << "SYCL exception caught: " << e.what();
     }
@@ -311,6 +322,10 @@ TEST(LoopClosureTest, AsynchronousGlobalMappingClosesLoopAndOptimizesPoseGraph) 
         EXPECT_GE(loop_stats.queries_processed, 1U);
         EXPECT_GE(loop_stats.loops_applied, 1U);
         EXPECT_GE(mapping.graph_revision(), 1U);
+        EXPECT_TRUE(mapping.has_pending_loop_attempts());
+        const auto attempts = mapping.drain_loop_attempts();
+        ASSERT_GE(attempts.size(), 1U);
+        EXPECT_FALSE(mapping.has_pending_loop_attempts());
 
         bool found_loop_edge = false;
         for (const auto& edge : mapping.edges()) {
@@ -410,6 +425,17 @@ TEST(LoopClosureTest, RejectsInvalidLoopClosureParams) {
             p.loop_closure.bnb.score_threshold_ratio = 1.5f;
             EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, p), std::invalid_argument);
         }
+        {
+            auto p = base_params();
+            p.loop_closure.bnb.optimality_gap_ratio = -0.05f;
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, p), std::invalid_argument);
+        }
+
+        const auto default_bnb = sycl_points::pipeline::make_default_loop_bnb_params();
+        EXPECT_TRUE(default_bnb.enable_timeout);
+        EXPECT_EQ(default_bnb.timeout, std::chrono::milliseconds(5000));
+        EXPECT_FLOAT_EQ(default_bnb.optimality_gap_ratio, 0.05f);
+        EXPECT_TRUE(default_bnb.accept_best_on_timeout);
     } catch (const sycl::exception& e) {
         FAIL() << "SYCL exception caught: " << e.what();
     }

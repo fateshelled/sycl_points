@@ -15,7 +15,7 @@ global_mapping:
     backend/publish_period_ms: 1000    # [ms] global map publish timer period
     backend/tf_publish_period_ms: 100  # [ms] map -> odom TF broadcast timer period
     backend/processing_period_ms: 10   # [ms] scan queue processing timer period
-    backend/log_each_scan: true        # log per-stage processing times for every scan
+    backend/log_each_scan: false        # log per-stage processing times for every scan
     backend/queue_capacity: 50         # max queued incoming scans (drops oldest when full; <= 0 unlimited)
     backend/max_scans_per_cycle: 10    # max scans processed per timer tick (<= 0 drains entire queue)
     backend/require_deskewed: false    # drop incoming scans whose deskewed flag is false
@@ -31,8 +31,8 @@ global_mapping:
     backend/submap/initial_capacity: 240007      # initial hash table capacity per working submap
     backend/submap/free_space_updates: true       # raycast free-space updates to clear dynamic objects
     backend/submap/free_space_existing_only: true # only decrement already-hit voxels (skips empty cell insertion)
-    backend/submap/restart_load_capacity: 80000 # stored voxel count (occupied + free) triggering the next submap
-    backend/submap/overlap_frames: 10            # scans inserted into both old and new submaps to ensure overlap for adjacent GICP
+    backend/submap/restart_load_capacity: 120000  # stored voxel count (occupied + free) triggering the next submap
+    backend/submap/overlap_frames: 10             # scans inserted into both old and new submaps to ensure overlap for adjacent GICP
 
     # Per-point covariance estimation on incoming scans (used by submap GICP).
     backend/covariance/neighbor_num: 10  # k-NN count for covariance estimation (>= 4)
@@ -57,23 +57,25 @@ global_mapping:
     backend/loop/min_submap_gap: 5             # min submap index gap between loop endpoints (>= 2)
     backend/loop/min_travel_distance: 20.0     # [m] min cumulative travel distance before closing a loop
     backend/loop/search_radius: 20.0           # [m] search radius in map frame around query submap
-    backend/loop/max_candidates_per_submap: 3  # max past submaps evaluated per finalized submap
+    backend/loop/max_candidates_per_submap: 1  # max past submaps evaluated per finalized submap
     backend/loop/max_loops_per_submap: 1       # max accepted loop edges per finalized submap
-    backend/loop/max_pending_queries: 4        # max queued query submaps (0 = unlimited)
-    backend/loop/branch_and_bound/voxel_size: 0.8             # [m] downsampling voxel size for BnB (<= 0 skips)
+    backend/loop/max_pending_queries: 16       # max queued query submaps (0 = unlimited)
+    backend/loop/branch_and_bound/voxel_size: 0.0             # [m] downsampling voxel size for BnB (<= 0 skips)
     backend/loop/branch_and_bound/min_resolution: 0.8         # [m] finest BnB grid resolution
-    backend/loop/branch_and_bound/max_level: 4                # BnB pyramid depth (top res = min_res * factor^max_level)
+    backend/loop/branch_and_bound/max_level: 3                # BnB pyramid depth (top res = min_res * factor^max_level)
     backend/loop/branch_and_bound/branch_factor: 2            # BnB spatial branching factor per axis
-    backend/loop/branch_and_bound/score_threshold_ratio: 0.2  # min BnB occupied-hit ratio [0, 1]
+    backend/loop/branch_and_bound/score_threshold_ratio: 0.7  # min BnB occupied-hit ratio [0, 1]
     backend/loop/branch_and_bound/score_batch_size: 4000      # candidate transforms scored per SYCL kernel launch
     backend/loop/branch_and_bound/search_translation/x: 10.0  # [m] +/- x half-width around initial guess
     backend/loop/branch_and_bound/search_translation/y: 10.0  # [m] +/- y half-width around initial guess
-    backend/loop/branch_and_bound/search_translation/z: 10.0   # [m] +/- z half-width around initial guess
-    backend/loop/branch_and_bound/search_rpy/roll: 0.17453293   # [rad] +/- roll half-width (~10 deg)
-    backend/loop/branch_and_bound/search_rpy/pitch: 0.17453293  # [rad] +/- pitch half-width (~10 deg)
-    backend/loop/branch_and_bound/search_rpy/yaw: 0.17453293    # [rad] +/- yaw half-width (~10 deg)
-    backend/loop/branch_and_bound/enable_timeout: false        # enforce per-candidate BnB timeout
+    backend/loop/branch_and_bound/search_translation/z: 20.0  # [m] +/- z half-width around initial guess
+    backend/loop/branch_and_bound/search_rpy/roll: 0.17453293  # [rad] +/- roll half-width (~10 deg)
+    backend/loop/branch_and_bound/search_rpy/pitch: 0.17453293 # [rad] +/- pitch half-width (~10 deg)
+    backend/loop/branch_and_bound/search_rpy/yaw: 0.17453293   # [rad] +/- yaw half-width (~10 deg)
+    backend/loop/branch_and_bound/enable_timeout: false         # enforce per-candidate BnB timeout
     backend/loop/branch_and_bound/timeout_ms: 20000            # [ms] per-candidate BnB timeout
+    backend/loop/branch_and_bound/optimality_gap_ratio: 0.2    # stop early when remaining upper bound <= best * (1 + gap) (0 = exact)
+    backend/loop/branch_and_bound/accept_best_on_timeout: true # return best leaf above threshold to GICP even on timeout
 
     # Pairwise GICP verification gates for non-adjacent (loop-closure) submap pairs.
     # Looser than adjacent registration to tolerate accumulated drift; rejected loop edges are discarded.

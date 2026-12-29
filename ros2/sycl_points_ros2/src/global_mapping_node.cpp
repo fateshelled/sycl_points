@@ -173,6 +173,11 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
     const int64_t bnb_timeout_ms = node->declare_parameter<int64_t>(
         "backend/loop/branch_and_bound/timeout_ms",
         static_cast<int64_t>(params.mapping.loop_closure.bnb.timeout.count()));
+    params.mapping.loop_closure.bnb.optimality_gap_ratio = static_cast<float>(node->declare_parameter<double>(
+        "backend/loop/branch_and_bound/optimality_gap_ratio", params.mapping.loop_closure.bnb.optimality_gap_ratio));
+    params.mapping.loop_closure.bnb.accept_best_on_timeout = node->declare_parameter<bool>(
+        "backend/loop/branch_and_bound/accept_best_on_timeout",
+        params.mapping.loop_closure.bnb.accept_best_on_timeout);
 
     if (loop_min_submap_gap < 2) {
         throw std::invalid_argument("backend/loop/min_submap_gap must be at least 2");
@@ -197,6 +202,10 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
     }
     if (bnb_timeout_ms < 0) {
         throw std::invalid_argument("backend/loop/branch_and_bound/timeout_ms must not be negative");
+    }
+    if (!std::isfinite(params.mapping.loop_closure.bnb.optimality_gap_ratio) ||
+        params.mapping.loop_closure.bnb.optimality_gap_ratio < 0.0f) {
+        throw std::invalid_argument("backend/loop/branch_and_bound/optimality_gap_ratio must be finite and non-negative");
     }
     params.mapping.loop_closure.min_submap_gap = static_cast<size_t>(loop_min_submap_gap);
     params.mapping.loop_closure.max_candidates_per_submap = static_cast<size_t>(loop_max_candidates);
@@ -550,13 +559,18 @@ private:
                 }
                 this->update_map_to_odom_cache();
                 this->log_optimization_warning();
+                const auto apply_it = current_times.find("5b. apply loop closure");
+                const auto opt_it = current_times.find("6. optimize graph");
+                const double apply_ms = apply_it != current_times.end() ? apply_it->second * 1e-3 : 0.0;
+                const double opt_ms = opt_it != current_times.end() ? opt_it->second * 1e-3 : 0.0;
                 for (const auto& det : applied) {
                     RCLCPP_INFO(this->get_logger(),
                                 "Applied loop closure %zu -> %zu (bnb_score=%.3f inlier=%.3f dt=%.2fm dr=%.2fdeg "
-                                "graph_rev=%lu)",
+                                "graph_rev=%lu bnb=%.1fms gicp=%.1fms apply=%.2fms opt=%.2fms)",
                                 det.from, det.to, det.bnb_score_ratio, det.inlier_ratio, det.translation_change,
                                 det.rotation_change_deg,
-                                static_cast<unsigned long>(this->mapping_->graph_revision()));
+                                static_cast<unsigned long>(this->mapping_->graph_revision()),
+                                det.bnb_elapsed_ms, det.gicp_elapsed_ms, apply_ms, opt_ms);
                 }
             }
         }
@@ -855,6 +869,28 @@ private:
     void log_loop_closure_progress() {
         if (!this->parameters_.mapping.loop_closure.enable) {
             return;
+        }
+        if (this->mapping_->has_pending_loop_attempts()) {
+            const auto attempts = this->mapping_->drain_loop_attempts();
+            for (const auto& attempt : attempts) {
+                if (attempt.gicp_ran) {
+                    RCLCPP_INFO(this->get_logger(),
+                                "Loop candidate %zu -> %zu [%s] dist=%.1fm bnb(score=%.3f inlier=%u timeout=%d %.1fms) "
+                                "gicp(conv=%d inlier=%.3f dt=%.2fm dr=%.2fdeg %.1fms)",
+                                attempt.from, attempt.to, pipeline::to_string(attempt.status),
+                                attempt.candidate_distance, attempt.bnb_score_ratio, attempt.bnb_inlier,
+                                static_cast<int>(attempt.bnb_timed_out), attempt.bnb_elapsed_ms,
+                                static_cast<int>(attempt.gicp_converged), attempt.gicp_inlier_ratio,
+                                attempt.gicp_translation_change, attempt.gicp_rotation_change_deg,
+                                attempt.gicp_elapsed_ms);
+                } else {
+                    RCLCPP_INFO(this->get_logger(),
+                                "Loop candidate %zu -> %zu [%s] dist=%.1fm bnb(score=%.3f inlier=%u timeout=%d %.1fms)",
+                                attempt.from, attempt.to, pipeline::to_string(attempt.status),
+                                attempt.candidate_distance, attempt.bnb_score_ratio, attempt.bnb_inlier,
+                                static_cast<int>(attempt.bnb_timed_out), attempt.bnb_elapsed_ms);
+                }
+            }
         }
         const auto loop_stats = this->mapping_->loop_closure_stats();
         if (loop_stats.queries_processed == this->log_.last_logged_loop_queries &&

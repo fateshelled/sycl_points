@@ -434,6 +434,19 @@ public:
         return this->loop_worker_ && this->loop_worker_->has_pending_results();
     }
 
+    /// @brief Lock-free check indicating whether per-candidate loop-closure attempts are ready to drain.
+    bool has_pending_loop_attempts() const {
+        return this->loop_worker_ && this->loop_worker_->has_pending_attempts();
+    }
+
+    /// @brief Drain diagnostic records of evaluated loop-closure candidates from the background worker.
+    std::vector<LoopClosureAttempt> drain_loop_attempts() {
+        if (!this->loop_worker_) {
+            return {};
+        }
+        return this->loop_worker_->drain_attempts();
+    }
+
     /// @brief Drain verified loop-closure detections from the background worker, add them as
     ///        `LoopGICP` edges, and optionally optimize the pose graph.
     std::vector<LoopClosureDetection> apply_pending_loop_closures(const bool optimize_now = true) {

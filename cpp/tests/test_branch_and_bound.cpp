@@ -383,6 +383,11 @@ TEST_F(LocalizationTest, ValidatesInputs) {
     invalid(p);
     p.score_threshold_ratio = 1.1f;
     invalid(p);
+    p.score_threshold_ratio = 0.0f;
+    p.optimality_gap_ratio = -0.1f;
+    invalid(p);
+    p.optimality_gap_ratio = std::numeric_limits<float>::quiet_NaN();
+    invalid(p);
 }
 
 TEST_F(LocalizationTest, SetTargetWithPrebuiltVoxelOccupancyMapAndRange) {
@@ -446,5 +451,76 @@ TEST_F(LocalizationTest, StopsEarlyWhenCancelled) {
     EXPECT_FALSE(result.converged);
     EXPECT_FALSE(result.timed_out);
     EXPECT_EQ(result.evaluated_candidates, 0U);
+}
+
+TEST_F(LocalizationTest, OptimalityGapRatioConvergesWithNoMoreCandidates) {
+    const auto points = make_scene(180);
+    const auto truth = (Eigen::Translation3f(2.0f, -1.5f, 0.0f) *
+                        Eigen::AngleAxisf(0.3f, Eigen::Vector3f::UnitZ()))
+                           .matrix();
+    std::vector<PointType> target_points;
+    target_points.reserve(points.size());
+    for (const auto& pt : points) {
+        target_points.push_back(truth * pt);
+    }
+    auto source = make_cloud(this->queue, points);
+    auto target = make_cloud(this->queue, target_points);
+
+    auto p_exact = small_params();
+    p_exact.max_level = 2;
+    p_exact.min_translation = Eigen::Vector3f(0.0f, -4.0f, -1.0f);
+    p_exact.max_translation = Eigen::Vector3f(4.0f, 0.0f, 1.0f);
+    p_exact.max_rpy = Eigen::Vector3f(0.0f, 0.0f, 0.8f);
+    p_exact.score_threshold_ratio = 0.4f;
+    p_exact.optimality_gap_ratio = 0.0f;
+
+    auto p_gap = p_exact;
+    p_gap.optimality_gap_ratio = 0.1f;
+
+    BranchAndBoundLocalizer exact_loc(this->queue, p_exact);
+    exact_loc.set_target(target);
+    const auto res_exact = exact_loc.localize(source);
+
+    BranchAndBoundLocalizer gap_loc(this->queue, p_gap);
+    gap_loc.set_target(target);
+    const auto res_gap = gap_loc.localize(source);
+
+    ASSERT_TRUE(res_exact.converged);
+    ASSERT_TRUE(res_gap.converged);
+    EXPECT_LE(res_gap.evaluated_candidates, res_exact.evaluated_candidates);
+    EXPECT_LE((res_gap.T.translation() - truth.block<3, 1>(0, 3)).norm(), 2.0f * p_gap.min_resolution);
+}
+
+TEST_F(LocalizationTest, AcceptBestOnTimeoutReturnsLeafIfFound) {
+    const auto points = make_scene(180);
+    std::vector<PointType> target_points = points;
+    auto source = make_cloud(this->queue, points);
+    auto target = make_cloud(this->queue, target_points);
+
+    auto p = small_params();
+    p.min_resolution = 0.8f;
+    p.max_level = 3;
+    p.min_translation = Eigen::Vector3f::Constant(-12.0f);
+    p.max_translation = Eigen::Vector3f::Constant(12.0f);
+    p.min_rpy = Eigen::Vector3f(-0.1f, -0.1f, -0.3f);
+    p.max_rpy = Eigen::Vector3f(0.1f, 0.1f, 0.3f);
+    p.score_threshold_ratio = 0.3f;
+    p.score_batch_size = 16;
+    p.enable_timeout = true;
+    p.timeout = std::chrono::milliseconds(100);
+    p.accept_best_on_timeout = true;
+
+    BranchAndBoundLocalizer localizer(this->queue, p);
+    localizer.set_target(target);
+
+    const auto result = localizer.localize(source);
+    if (result.timed_out && result.profile.leaf_candidates > 0U && result.inlier > 0U) {
+        EXPECT_TRUE(result.converged);
+        EXPECT_TRUE(result.T.matrix().allFinite());
+    } else if (!result.timed_out) {
+        EXPECT_TRUE(result.converged);
+    } else {
+        EXPECT_FALSE(result.converged);
+    }
 }
 }  // namespace

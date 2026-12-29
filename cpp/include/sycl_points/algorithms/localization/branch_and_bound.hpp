@@ -30,7 +30,8 @@ public:
             !(p.min_translation.array() <= p.max_translation.array()).all() || !p.min_rpy.allFinite() ||
             !p.max_rpy.allFinite() || !(p.min_rpy.array() <= p.max_rpy.array()).all() ||
             !std::isfinite(p.score_threshold_ratio) || p.score_threshold_ratio < 0 || p.score_threshold_ratio > 1 ||
-            p.score_batch_size == 0 || (p.enable_timeout && p.timeout.count() < 0)) {
+            !std::isfinite(p.optimality_gap_ratio) || p.optimality_gap_ratio < 0.0f || p.score_batch_size == 0 ||
+            (p.enable_timeout && p.timeout.count() < 0)) {
             throw std::invalid_argument("[BranchAndBoundLocalizer] invalid parameters");
         }
         this->resolutions_ = detail::level_resolutions(this->params_);
@@ -160,6 +161,17 @@ public:
         uint32_t best_score = threshold;
         detail::DiscreteTransformation best;
         bool have_leaf = false;
+        const auto is_dominated = [&](uint32_t score) {
+            if (!have_leaf) {
+                return score < best_score;
+            }
+            if (this->params_.optimality_gap_ratio > 0.0f && best_score > threshold) {
+                const double cutoff =
+                    static_cast<double>(best_score) * (1.0 + static_cast<double>(this->params_.optimality_gap_ratio));
+                return static_cast<double>(score) <= cutoff;
+            }
+            return score <= best_score;
+        };
         std::priority_queue<detail::DiscreteTransformation> queue;
         std::vector<detail::DiscreteTransformation> stock;
         stock.reserve(std::min(initial_count, this->params_.score_batch_size));
@@ -231,8 +243,7 @@ public:
                     for (size_t i = 0; i < count; ++i) {
                         auto& candidate = stock[indices[begin + i]];
                         candidate.score = this->score_counts_[i];
-                        const bool passes_gate =
-                            have_leaf ? (candidate.score > best_score) : (candidate.score >= best_score);
+                        const bool passes_gate = !is_dominated(candidate.score);
                         if (passes_gate) {
                             queue.push(candidate);
                             level_profile.queued += 1;
@@ -312,7 +323,7 @@ public:
             }
             auto candidate = queue.top();
             queue.pop();
-            const bool dominated = have_leaf ? (candidate.score <= best_score) : (candidate.score < best_score);
+            const bool dominated = is_dominated(candidate.score);
             if (dominated) {
                 profile.pruned_candidates += queue.size() + 1;
                 profile.levels[static_cast<size_t>(candidate.level)].pruned += 1;
@@ -366,7 +377,8 @@ public:
             result.inlier = best_score;
             result.score_ratio = static_cast<float>(best_score) / static_cast<float>(scan.size());
         }
-        result.converged = have_leaf && best_score > threshold && !result.timed_out && !cancelled;
+        const bool usable_leaf = have_leaf && best_score > threshold;
+        result.converged = usable_leaf && !cancelled && (!result.timed_out || this->params_.accept_best_on_timeout);
         if (result.converged) {
             result.T.matrix() =
                 best.create_matrix(this->params_.min_resolution, angular[0].rpy_res, angular[0].min_rpy);
