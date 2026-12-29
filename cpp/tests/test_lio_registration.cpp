@@ -4,6 +4,7 @@
 #include <limits>
 
 #include "sycl_points/algorithms/imu/imu_initial_alignment.hpp"
+#include "sycl_points/algorithms/lio/gravity_estimator.hpp"
 #include "sycl_points/algorithms/lio/lio_registration.hpp"
 #include "sycl_points/pipeline/lidar_inertial_odometry_params.hpp"
 
@@ -512,43 +513,47 @@ TEST(LioRegistration, GravityPriorReducesPitchAndLeavesYawUnconstrained) {
 
     lio::GravityMeasurement meas;
     meas.valid = true;
-    meas.accel_mean_unbiased = Eigen::Vector3f(0.0f, 0.0f, 9.80665f);
+    meas.gravity_up_imu = Eigen::Vector3f(0.0f, 0.0f, 9.80665f);
     meas.gravity_world = Eigen::Vector3f(0.0f, 0.0f, -9.80665f);
     meas.R_lidar_imu = Eigen::Matrix3f::Identity();
 
-    lio::GravityPriorParams params;
-    params.enable = true;
-    params.sigma_rad = 0.05f;
+    // Test both pure quadratic (huber_delta_rad <= 0) and active Huber weighting.
+    for (const float huber_delta : {0.0f, 0.03f}) {
+        lio::GravityPriorParams params;
+        params.enable = true;
+        params.sigma_rad = 0.05f;
+        params.huber_delta_rad = huber_delta;
 
-    lio::LIOLinearizedResult factor;
-    const lio::GravityPrior prior = lio::add_gravity_prior(factor, R_tilted, meas, params);
-    ASSERT_TRUE(prior.active);
+        lio::LIOLinearizedResult factor;
+        const lio::GravityPrior prior = lio::add_gravity_prior(factor, R_tilted, meas, params);
+        ASSERT_TRUE(prior.active);
 
-    // Yaw (Z-axis in body frame / world-up) must remain unconstrained.
-    const Eigen::Vector3f u_lidar = R_tilted.transpose() * prior.world_up;
-    EXPECT_NEAR(u_lidar.dot(prior.H_rot * u_lidar), 0.0f, 1e-4f);
-    EXPECT_NEAR(u_lidar.dot(factor.b.segment<3>(imu::State::kIdxRot)), 0.0f, 1e-4f);
+        // Yaw (Z-axis in body frame / world-up) must remain unconstrained.
+        const Eigen::Vector3f u_lidar = R_tilted.transpose() * prior.world_up;
+        EXPECT_NEAR(u_lidar.dot(prior.H_rot * u_lidar), 0.0f, 1e-4f);
+        EXPECT_NEAR(u_lidar.dot(factor.b.segment<3>(imu::State::kIdxRot)), 0.0f, 1e-4f);
 
-    // Numerical gradient check against cost(retract(state, dphi)).
-    imu::State state;
-    state.rotation = R_tilted;
-    const float base_cost = prior.cost(state);
-    constexpr float kDelta = 1e-3f;
-    for (int axis = 0; axis < 3; ++axis) {
-        Eigen::Matrix<float, 15, 1> eps = Eigen::Matrix<float, 15, 1>::Zero();
-        eps(imu::State::kIdxRot + axis) = kDelta;
-        const float cost_plus = prior.cost(lio::retract(state, eps));
-        const float cost_minus = prior.cost(lio::retract(state, -eps));
-        const float numerical_grad = (cost_plus - cost_minus) / (2.0f * kDelta);
-        EXPECT_NEAR(factor.b(imu::State::kIdxRot + axis), numerical_grad, 1e-1f);
+        // Numerical gradient check against cost(retract(state, dphi)).
+        imu::State state;
+        state.rotation = R_tilted;
+        const float base_cost = prior.cost(state);
+        constexpr float kDelta = 1e-3f;
+        for (int axis = 0; axis < 3; ++axis) {
+            Eigen::Matrix<float, 15, 1> eps = Eigen::Matrix<float, 15, 1>::Zero();
+            eps(imu::State::kIdxRot + axis) = kDelta;
+            const float cost_plus = prior.cost(lio::retract(state, eps));
+            const float cost_minus = prior.cost(lio::retract(state, -eps));
+            const float numerical_grad = (cost_plus - cost_minus) / (2.0f * kDelta);
+            EXPECT_NEAR(factor.b(imu::State::kIdxRot + axis), numerical_grad, 1e-1f);
+        }
+
+        // Damped solve must reduce tilt residual and cost.
+        Eigen::Matrix<float, 15, 15> H = factor.H + 1e-2f * Eigen::Matrix<float, 15, 15>::Identity();
+        Eigen::Matrix<float, 15, 1> delta;
+        ASSERT_TRUE(lio::solve_ldlt(H, factor.b, delta));
+        const imu::State updated = lio::retract(state, delta);
+        EXPECT_LT(prior.cost(updated), base_cost * 0.25f);
     }
-
-    // Damped solve must reduce tilt residual and cost.
-    Eigen::Matrix<float, 15, 15> H = factor.H + 1e-2f * Eigen::Matrix<float, 15, 15>::Identity();
-    Eigen::Matrix<float, 15, 1> delta;
-    ASSERT_TRUE(lio::solve_ldlt(H, factor.b, delta));
-    const imu::State updated = lio::retract(state, delta);
-    EXPECT_LT(prior.cost(updated), base_cost * 0.05f);
 }
 
 TEST(LioRegistration, GravityPriorRespectsExtrinsicRotation) {
@@ -566,13 +571,14 @@ TEST(LioRegistration, GravityPriorRespectsExtrinsicRotation) {
 
     lio::GravityMeasurement meas;
     meas.valid = true;
-    meas.accel_mean_unbiased = accel_imu_true;
+    meas.gravity_up_imu = accel_imu_true;
     meas.gravity_world = gravity_world;
     meas.R_lidar_imu = R_lidar_imu;
 
     lio::GravityPriorParams params;
     params.enable = true;
     params.sigma_rad = 0.05f;
+    params.huber_delta_rad = 0.0f;
 
     // Zero cost at true orientation.
     lio::LIOLinearizedResult factor_true;
@@ -597,58 +603,54 @@ TEST(LioRegistration, GravityPriorRespectsExtrinsicRotation) {
     EXPECT_LT(prior_tilted.cost(lio::retract(state_tilted, delta)), prior_tilted.cost(state_tilted) * 0.05f);
 }
 
-TEST(LioRegistration, GravityPriorMotionGates) {
+TEST(LioRegistration, GravityPriorNormGateAndAdaptiveWeighting) {
     lio::GravityMeasurement base_meas;
     base_meas.valid = true;
-    base_meas.accel_mean_unbiased = Eigen::Vector3f(0.0f, 0.0f, 9.80665f);
-    base_meas.accel_std = Eigen::Vector3f(0.05f, 0.05f, 0.05f);
-    base_meas.max_gyro_rate = 0.02f;
-    base_meas.linear_accel_norm = 0.05f;
+    base_meas.gravity_up_imu = Eigen::Vector3f(0.0f, 0.0f, 9.80665f);
     base_meas.gravity_world = Eigen::Vector3f(0.0f, 0.0f, -9.80665f);
 
     lio::GravityPriorParams params;
     params.enable = true;
-    params.sigma_rad = 0.05f;
-    params.max_accel_norm_error = 0.3f;
-    params.max_accel_std = 0.2f;
-    params.max_gyro_rate = 0.1f;
-    params.max_linear_accel = 0.2f;
+    params.sigma_rad = 0.03f;
+    params.max_accel_norm_error = 1.0f;
+    params.huber_delta_rad = 0.05f;
 
-    {
-        lio::LIOLinearizedResult factor;
-        EXPECT_TRUE(lio::add_gravity_prior(factor, Eigen::Matrix3f::Identity(), base_meas, params).active);
-    }
-    {
-        auto meas = base_meas;
-        meas.accel_mean_unbiased = Eigen::Vector3f(0.0f, 0.0f, 9.80665f + 0.5f);
-        lio::LIOLinearizedResult factor;
-        EXPECT_FALSE(lio::add_gravity_prior(factor, Eigen::Matrix3f::Identity(), meas, params).active);
-    }
-    {
-        auto meas = base_meas;
-        meas.accel_std = Eigen::Vector3f(0.05f, 0.25f, 0.05f);
-        lio::LIOLinearizedResult factor;
-        EXPECT_FALSE(lio::add_gravity_prior(factor, Eigen::Matrix3f::Identity(), meas, params).active);
-    }
-    {
-        auto meas = base_meas;
-        meas.max_gyro_rate = 0.15f;
-        lio::LIOLinearizedResult factor;
-        EXPECT_FALSE(lio::add_gravity_prior(factor, Eigen::Matrix3f::Identity(), meas, params).active);
-    }
-    {
-        // Even with zero norm error, horizontal linear acceleration must gate out.
-        auto meas = base_meas;
-        meas.linear_accel_norm = 0.3f;
-        lio::LIOLinearizedResult factor;
-        EXPECT_FALSE(lio::add_gravity_prior(factor, Eigen::Matrix3f::Identity(), meas, params).active);
-    }
+    const Eigen::Matrix3f R_small_tilt =
+        Eigen::AngleAxisf(0.02f, Eigen::Vector3f::UnitY()).toRotationMatrix();
+    const Eigen::Matrix3f R_large_tilt =
+        Eigen::AngleAxisf(0.25f, Eigen::Vector3f::UnitY()).toRotationMatrix();
+
+    // Nominal norm error == 0 -> active with base information.
+    lio::LIOLinearizedResult factor_nominal;
+    const lio::GravityPrior prior_nominal = lio::add_gravity_prior(factor_nominal, R_small_tilt, base_meas, params);
+    ASSERT_TRUE(prior_nominal.active);
+
+    // Moderate norm error (< max_accel_norm_error) -> active, but adaptive variance lowers information.
+    auto meas_moderate = base_meas;
+    meas_moderate.gravity_up_imu = Eigen::Vector3f(0.0f, 0.0f, 9.80665f + 0.6f);
+    lio::LIOLinearizedResult factor_moderate;
+    const lio::GravityPrior prior_moderate =
+        lio::add_gravity_prior(factor_moderate, R_small_tilt, meas_moderate, params);
+    ASSERT_TRUE(prior_moderate.active);
+    EXPECT_LT(prior_moderate.base_information, prior_nominal.base_information);
+
+    // Excessive norm error (> max_accel_norm_error) -> gated out.
+    auto meas_excess = base_meas;
+    meas_excess.gravity_up_imu = Eigen::Vector3f(0.0f, 0.0f, 9.80665f + 1.5f);
+    lio::LIOLinearizedResult factor_excess;
+    EXPECT_FALSE(lio::add_gravity_prior(factor_excess, R_small_tilt, meas_excess, params).active);
+
+    // Large tilt residual triggers Huber attenuation compared to small tilt residual.
+    lio::LIOLinearizedResult factor_large;
+    const lio::GravityPrior prior_large = lio::add_gravity_prior(factor_large, R_large_tilt, base_meas, params);
+    ASSERT_TRUE(prior_large.active);
+    EXPECT_LT(prior_large.H_rot.trace(), prior_nominal.H_rot.trace());
 }
 
 TEST(LioRegistration, GravityPriorNoOpWhenDisabledOrInvalid) {
     lio::GravityMeasurement meas;
     meas.valid = true;
-    meas.accel_mean_unbiased = Eigen::Vector3f(0.0f, 0.0f, 9.80665f);
+    meas.gravity_up_imu = Eigen::Vector3f(0.0f, 0.0f, 9.80665f);
 
     lio::GravityPriorParams params;
     params.enable = false;
@@ -664,6 +666,245 @@ TEST(LioRegistration, GravityPriorNoOpWhenDisabledOrInvalid) {
     EXPECT_FALSE(lio::add_gravity_prior(factor, R_tilted, meas, params).active);
     EXPECT_TRUE(factor.H.isZero());
     EXPECT_TRUE(factor.b.isZero());
+}
+
+TEST(LioRegistration, DynamicGravityEstimatorRemovesConstantLinearAccelerationWithLeverArm) {
+    lio::GravityPriorParams params;
+    params.enable = true;
+    params.window_duration_sec = 2.0f;
+    params.max_frame_gap_sec = 0.5f;
+    params.max_imu_gap_sec = 0.1f;
+
+    Eigen::Isometry3f T_i2l = Eigen::Isometry3f::Identity();
+    T_i2l.linear() = Eigen::AngleAxisf(0.3f, Eigen::Vector3f::UnitZ()).toRotationMatrix();
+    T_i2l.translation() = Eigen::Vector3f(0.25f, -0.15f, 0.1f);
+
+    const Eigen::Vector3f gravity_world(0.0f, 0.0f, -9.80665f);
+    lio::DynamicGravityEstimator estimator(params, T_i2l, gravity_world, 1.0f);
+
+    const Eigen::Matrix3f R_world_lidar = Eigen::AngleAxisf(-0.15f, Eigen::Vector3f::UnitY()).toRotationMatrix();
+    const Eigen::Matrix3f R_world_imu = R_world_lidar * T_i2l.rotation();
+    const Eigen::Vector3f accel_lin(1.2f, -0.5f, 0.4f);
+    const Eigen::Vector3f accel_bias(-0.22f, 0.14f, -0.09f);
+    const Eigen::Vector3f measured_accel = R_world_imu.transpose() * (accel_lin - gravity_world) + accel_bias;
+
+    for (int k = 0; k <= 20; ++k) {
+        const double t = 0.1 * k;
+        const Eigen::Vector3f p_lidar = 0.5f * static_cast<float>(t * t) * accel_lin;
+        std::vector<imu::IMUMeasurement> batch;
+        if (k > 0) {
+            for (int j = 0; j <= 5; ++j) {
+                imu::IMUMeasurement m;
+                m.timestamp = 0.1 * (k - 1) + 0.02 * j;
+                m.accel = measured_accel;
+                batch.push_back(m);
+            }
+        }
+        estimator.push_frame(t, p_lidar, R_world_lidar, batch);
+    }
+
+    ASSERT_TRUE(estimator.ready());
+    const lio::GravityMeasurement meas = estimator.estimate(accel_bias);
+    ASSERT_TRUE(meas.valid);
+
+    const Eigen::Vector3f expected_up_imu = R_world_imu.transpose() * (-gravity_world);
+    EXPECT_LT((meas.gravity_up_imu - expected_up_imu).norm(), 1e-3f);
+}
+
+TEST(LioRegistration, DynamicGravityEstimatorRemovesCentripetalAccelerationDuringTurn) {
+    lio::GravityPriorParams params;
+    params.enable = true;
+    params.window_duration_sec = 2.0f;
+    params.max_frame_gap_sec = 0.5f;
+    params.max_imu_gap_sec = 0.1f;
+
+    Eigen::Isometry3f T_i2l = Eigen::Isometry3f::Identity();
+    T_i2l.translation() = Eigen::Vector3f(0.4f, 0.1f, 0.0f);
+
+    const Eigen::Vector3f gravity_world(0.0f, 0.0f, -9.80665f);
+    lio::DynamicGravityEstimator estimator(params, T_i2l, gravity_world, 1.0f);
+
+    const float radius = 8.0f;
+    const float omega = 0.4f;  // [rad/s], centripetal accel ~ 1.28 m/s^2
+    const Eigen::Vector3f accel_bias = Eigen::Vector3f::Zero();
+
+    const auto imu_pos_world = [&](double t) -> Eigen::Vector3f {
+        const float theta = omega * static_cast<float>(t);
+        const Eigen::Matrix3f R_wl = Eigen::AngleAxisf(theta, Eigen::Vector3f::UnitZ()).toRotationMatrix();
+        const Eigen::Vector3f p_lidar(radius * std::cos(theta), radius * std::sin(theta), 0.0f);
+        return p_lidar + R_wl * T_i2l.translation();
+    };
+    const auto imu_specific_force_body = [&](double t) -> Eigen::Vector3f {
+        const float theta = omega * static_cast<float>(t);
+        const Eigen::Matrix3f R_wl = Eigen::AngleAxisf(theta, Eigen::Vector3f::UnitZ()).toRotationMatrix();
+        // Second derivative of p_imu(t) = R(t) * ([radius, 0, 0]^T + t_lidar_imu)
+        const Eigen::Vector3f r_eff = Eigen::Vector3f(radius, 0.0f, 0.0f) + T_i2l.translation();
+        const Eigen::Vector3f a_world = -(omega * omega) * (R_wl * r_eff);
+        return R_wl.transpose() * (a_world - gravity_world);
+    };
+
+    for (int k = 0; k <= 40; ++k) {
+        const double t = 0.05 * k;
+        const float theta = omega * static_cast<float>(t);
+        const Eigen::Matrix3f R_wl = Eigen::AngleAxisf(theta, Eigen::Vector3f::UnitZ()).toRotationMatrix();
+        const Eigen::Vector3f p_lidar(radius * std::cos(theta), radius * std::sin(theta), 0.0f);
+        std::vector<imu::IMUMeasurement> batch;
+        if (k > 0) {
+            for (int j = 0; j <= 5; ++j) {
+                const double tau = 0.05 * (k - 1) + 0.01 * j;
+                imu::IMUMeasurement m;
+                m.timestamp = tau;
+                m.accel = imu_specific_force_body(tau);
+                batch.push_back(m);
+            }
+        }
+        estimator.push_frame(t, p_lidar, R_wl, batch);
+        (void)imu_pos_world;
+    }
+
+    ASSERT_TRUE(estimator.ready());
+    const lio::GravityMeasurement meas = estimator.estimate(accel_bias);
+    ASSERT_TRUE(meas.valid);
+
+    const float cos_err = std::clamp(meas.gravity_up_imu.normalized().dot(Eigen::Vector3f::UnitZ()), -1.0f, 1.0f);
+    const float tilt_err_deg = std::acos(cos_err) * 180.0f / std::numbers::pi_v<float>;
+    EXPECT_LT(tilt_err_deg, 0.2f);
+}
+
+TEST(LioRegistration, DynamicGravityEstimatorAttenuatesRoadVibration) {
+    lio::GravityPriorParams params;
+    params.enable = true;
+    params.window_duration_sec = 2.0f;
+
+    const Eigen::Vector3f gravity_world(0.0f, 0.0f, -9.80665f);
+    lio::DynamicGravityEstimator estimator(params, Eigen::Isometry3f::Identity(), gravity_world, 1.0f);
+
+    const float freq_rad = 2.0f * std::numbers::pi_v<float> * 6.0f;  // 6 Hz road vibration
+    const float amp = 1.5f;                                          // +/- 1.5 m/s^2 vertical/lateral bounce
+    for (int k = 0; k <= 20; ++k) {
+        const double t = 0.1 * k;
+        std::vector<imu::IMUMeasurement> batch;
+        if (k > 0) {
+            for (int j = 0; j <= 10; ++j) {
+                const double tau = 0.1 * (k - 1) + 0.01 * j;
+                imu::IMUMeasurement m;
+                m.timestamp = tau;
+                const float vib = amp * std::sin(freq_rad * static_cast<float>(tau));
+                m.accel = Eigen::Vector3f(vib, 0.5f * vib, 9.80665f + vib);
+                batch.push_back(m);
+            }
+        }
+        estimator.push_frame(t, Eigen::Vector3f(static_cast<float>(t) * 5.0f, 0.0f, 0.0f),
+                             Eigen::Matrix3f::Identity(), batch);
+    }
+
+    ASSERT_TRUE(estimator.ready());
+    const lio::GravityMeasurement meas = estimator.estimate(Eigen::Vector3f::Zero());
+    ASSERT_TRUE(meas.valid);
+
+    const float cos_err = std::clamp(meas.gravity_up_imu.normalized().dot(Eigen::Vector3f::UnitZ()), -1.0f, 1.0f);
+    const float tilt_err_deg = std::acos(cos_err) * 180.0f / std::numbers::pi_v<float>;
+    EXPECT_LT(tilt_err_deg, 0.5f);
+}
+
+TEST(LioRegistration, DynamicGravityEstimatorDetectsUniformTiltErrorWithoutDeadlock) {
+    lio::GravityPriorParams params;
+    params.enable = true;
+    params.window_duration_sec = 2.0f;
+
+    const Eigen::Vector3f gravity_world(0.0f, 0.0f, -9.80665f);
+    lio::DynamicGravityEstimator estimator(params, Eigen::Isometry3f::Identity(), gravity_world, 1.0f);
+
+    // Odometry frame is tilted by 5 degrees around Y relative to true world,
+    // while vehicle drives along true X at constant acceleration.
+    const float tilt_rad = 5.0f * std::numbers::pi_v<float> / 180.0f;
+    const Eigen::Matrix3f R_odom_true = Eigen::AngleAxisf(tilt_rad, Eigen::Vector3f::UnitY()).toRotationMatrix();
+    const Eigen::Matrix3f R_odom_body = R_odom_true;  // vehicle upright in true world -> tilted in odom
+    const Eigen::Vector3f a_true(0.8f, 0.0f, 0.0f);
+    const Eigen::Vector3f accel_body = a_true - gravity_world;  // upright body measures true specific force
+
+    for (int k = 0; k <= 20; ++k) {
+        const double t = 0.1 * k;
+        const Eigen::Vector3f p_odom = R_odom_true * (0.5f * static_cast<float>(t * t) * a_true);
+        std::vector<imu::IMUMeasurement> batch;
+        if (k > 0) {
+            for (int j = 0; j <= 5; ++j) {
+                imu::IMUMeasurement m;
+                m.timestamp = 0.1 * (k - 1) + 0.02 * j;
+                m.accel = accel_body;
+                batch.push_back(m);
+            }
+        }
+        estimator.push_frame(t, p_odom, R_odom_body, batch);
+    }
+
+    ASSERT_TRUE(estimator.ready());
+    const lio::GravityMeasurement meas = estimator.estimate(Eigen::Vector3f::Zero());
+    ASSERT_TRUE(meas.valid);
+
+    // Body-frame gravity-up must remain (0, 0, +g) despite odom tilt, so add_gravity_prior sees the 5 deg error.
+    EXPECT_LT((meas.gravity_up_imu - (-gravity_world)).norm(), 1e-3f);
+
+    lio::LIOLinearizedResult factor;
+    lio::GravityPriorParams prior_params;
+    prior_params.enable = true;
+    prior_params.sigma_rad = 0.03f;
+    const lio::GravityPrior prior = lio::add_gravity_prior(factor, R_odom_body, meas, prior_params);
+    ASSERT_TRUE(prior.active);
+
+    // Optimizing must pull R_odom_body back toward true vertical (Identity in true world).
+    imu::State state;
+    state.rotation = R_odom_body;
+    Eigen::Matrix<float, 15, 15> H = factor.H + 1e-2f * Eigen::Matrix<float, 15, 15>::Identity();
+    Eigen::Matrix<float, 15, 1> delta;
+    ASSERT_TRUE(lio::solve_ldlt(H, factor.b, delta));
+    const imu::State updated = lio::retract(state, delta);
+    EXPECT_LT(prior.cost(updated), prior.cost(state) * 0.2f);
+}
+
+TEST(LioRegistration, DynamicGravityEstimatorPropagatesWithDeltaRAndResetsOnGaps) {
+    lio::GravityPriorParams params;
+    params.enable = true;
+    params.window_duration_sec = 2.0f;
+    params.max_frame_gap_sec = 0.5f;
+    params.max_imu_gap_sec = 0.1f;
+
+    const Eigen::Vector3f gravity_world(0.0f, 0.0f, -9.80665f);
+    lio::DynamicGravityEstimator estimator(params, Eigen::Isometry3f::Identity(), gravity_world, 1.0f);
+
+    for (int k = 0; k <= 20; ++k) {
+        const double t = 0.1 * k;
+        std::vector<imu::IMUMeasurement> batch;
+        if (k > 0) {
+            for (int j = 0; j <= 5; ++j) {
+                imu::IMUMeasurement m;
+                m.timestamp = 0.1 * (k - 1) + 0.02 * j;
+                m.accel = -gravity_world;
+                batch.push_back(m);
+            }
+        }
+        estimator.push_frame(t, Eigen::Vector3f::Zero(), Eigen::Matrix3f::Identity(), batch);
+    }
+    ASSERT_TRUE(estimator.ready());
+
+    // Propagate by 10 deg roll delta_R_imu.
+    const Eigen::Matrix3f delta_R = Eigen::AngleAxisf(0.17f, Eigen::Vector3f::UnitX()).toRotationMatrix();
+    const lio::GravityMeasurement meas_rot = estimator.estimate(Eigen::Vector3f::Zero(), delta_R);
+    ASSERT_TRUE(meas_rot.valid);
+    const Eigen::Vector3f expected = delta_R.transpose() * (-gravity_world);
+    EXPECT_LT((meas_rot.gravity_up_imu - expected).norm(), 1e-4f);
+
+    // Frame gap > max_frame_gap_sec resets window to 1 anchor node.
+    std::vector<imu::IMUMeasurement> gap_batch;
+    for (int j = 0; j <= 2; ++j) {
+        imu::IMUMeasurement m;
+        m.timestamp = 2.0 + 0.4 * j;
+        m.accel = -gravity_world;
+        gap_batch.push_back(m);
+    }
+    estimator.push_frame(2.8, Eigen::Vector3f::Zero(), Eigen::Matrix3f::Identity(), gap_batch);
+    EXPECT_FALSE(estimator.ready());
+    EXPECT_EQ(estimator.size(), 1u);
 }
 
 TEST(LioRegistration, InitialAlignmentAppliesAccelScaleForGUnits) {

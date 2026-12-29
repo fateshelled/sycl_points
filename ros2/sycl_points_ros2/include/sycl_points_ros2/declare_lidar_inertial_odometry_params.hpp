@@ -98,21 +98,23 @@ inline pipeline::lidar_inertial_odometry::Parameters declare_lidar_inertial_odom
         node->declare_parameter<double>("lio/constant_velocity_prior/observable_velocity_sigma",
                                         registration.constant_velocity_prior.observable_velocity_sigma));
 
-    // Roll/pitch gravity-direction prior from low-acceleration IMU windows
+    // Roll/pitch gravity-direction prior from sliding-window dynamic gravity estimation
     registration.gravity_prior.enable =
         node->declare_parameter<bool>("lio/gravity_prior/enable", registration.gravity_prior.enable);
     registration.gravity_prior.verbose =
         node->declare_parameter<bool>("lio/gravity_prior/verbose", registration.gravity_prior.verbose);
     registration.gravity_prior.sigma_rad = static_cast<float>(
         node->declare_parameter<double>("lio/gravity_prior/sigma_rad", registration.gravity_prior.sigma_rad));
+    registration.gravity_prior.window_duration_sec = static_cast<float>(node->declare_parameter<double>(
+        "lio/gravity_prior/window_duration_sec", registration.gravity_prior.window_duration_sec));
+    registration.gravity_prior.max_frame_gap_sec = static_cast<float>(node->declare_parameter<double>(
+        "lio/gravity_prior/max_frame_gap_sec", registration.gravity_prior.max_frame_gap_sec));
+    registration.gravity_prior.max_imu_gap_sec = static_cast<float>(node->declare_parameter<double>(
+        "lio/gravity_prior/max_imu_gap_sec", registration.gravity_prior.max_imu_gap_sec));
     registration.gravity_prior.max_accel_norm_error = static_cast<float>(node->declare_parameter<double>(
         "lio/gravity_prior/max_accel_norm_error", registration.gravity_prior.max_accel_norm_error));
-    registration.gravity_prior.max_accel_std = static_cast<float>(
-        node->declare_parameter<double>("lio/gravity_prior/max_accel_std", registration.gravity_prior.max_accel_std));
-    registration.gravity_prior.max_gyro_rate = static_cast<float>(
-        node->declare_parameter<double>("lio/gravity_prior/max_gyro_rate", registration.gravity_prior.max_gyro_rate));
-    registration.gravity_prior.max_linear_accel = static_cast<float>(node->declare_parameter<double>(
-        "lio/gravity_prior/max_linear_accel", registration.gravity_prior.max_linear_accel));
+    registration.gravity_prior.huber_delta_rad = static_cast<float>(node->declare_parameter<double>(
+        "lio/gravity_prior/huber_delta_rad", registration.gravity_prior.huber_delta_rad));
 
     // Bias-estimation safeguards
     params.lio.bias_estimation.freeze_on_low_excitation = node->declare_parameter<bool>(
