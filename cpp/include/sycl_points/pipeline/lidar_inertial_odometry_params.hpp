@@ -55,7 +55,7 @@ struct Parameters : public odometry::CommonParameters {
             /// are enabled [rad/s].
             float gyro_excitation_threshold = 0.03f;
             /// Window specific-force variation (max ||a| − mean |a||) above which
-            /// the accelerometer is considered excited [m/s²] (raw sensor units).
+            /// the accelerometer is considered excited [m/s²].
             float accel_excitation_threshold = 0.3f;
             /// Hard clamp on the estimated bias L2 norm; ≤0 disables.  Bounds
             /// runaway from unobservable directions or numerical drift.

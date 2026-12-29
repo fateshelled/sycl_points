@@ -12,6 +12,7 @@
 #include "sycl_points/algorithms/imu/imu_factor.hpp"
 #include "sycl_points/algorithms/imu/imu_initial_alignment.hpp"
 #include "sycl_points/algorithms/imu/imu_preintegration.hpp"
+#include "sycl_points/algorithms/lio/gravity_estimator.hpp"
 #include "sycl_points/algorithms/lio/lio_registration.hpp"
 #include "sycl_points/pipeline/lidar_inertial_odometry_params.hpp"
 #include "sycl_points/pipeline/pointcloud_processing.hpp"
@@ -284,6 +285,10 @@ public:
             // x_.gyro_bias may also have been updated by apply_initial_alignment().
 
             this->reset_imu_preintegration();
+            this->gravity_estimator_->clear();
+            if (this->params_.lio.registration.gravity_prior.enable) {
+                this->gravity_estimator_->push_frame(timestamp, this->x_.position, this->x_.rotation, {});
+            }
             return ResultType::first_frame;
         }
 
@@ -300,7 +305,8 @@ public:
         {
             double dt_reg = 0.0;
             try {
-                *this->reg_result_ = time_utils::measure_execution([&]() { return this->register_frame(); }, dt_reg);
+                *this->reg_result_ =
+                    time_utils::measure_execution([&]() { return this->register_frame(timestamp); }, dt_reg);
             } catch (const std::exception& e) {
                 // Discard the failed frame's accumulated preintegration. The
                 // accepted state and reset timestamp remain unchanged, so the
@@ -367,6 +373,7 @@ private:
 
     pointcloud_processing::PCProcessor::Ptr pc_processor_ = nullptr;
     algorithms::lio::LIORegistration::Ptr lio_registration_ = nullptr;
+    std::shared_ptr<algorithms::lio::DynamicGravityEstimator> gravity_estimator_ = nullptr;
 
     algorithms::registration::RegistrationResult::Ptr reg_result_ = nullptr;
 
@@ -432,9 +439,10 @@ private:
         if (!be.freeze_on_low_excitation) return {};
         if (this->imu_batch_.size() < 2) return {false, false};
 
+        const float accel_scale = this->params_.imu.preintegration.accel_scale;
         Eigen::Vector3f accel_mean = Eigen::Vector3f::Zero();
         for (const auto& m : this->imu_batch_) {
-            accel_mean += m.accel;
+            accel_mean += m.accel * accel_scale;
         }
         const float n = static_cast<float>(this->imu_batch_.size());
         accel_mean /= n;
@@ -443,7 +451,7 @@ private:
         float accel_dev = 0.0f;
         for (const auto& m : this->imu_batch_) {
             gyro_rate = std::max(gyro_rate, (m.gyro - this->x_.gyro_bias).norm());
-            accel_dev = std::max(accel_dev, (m.accel - accel_mean).norm());
+            accel_dev = std::max(accel_dev, (m.accel * accel_scale - accel_mean).norm());
         }
         return {accel_dev > be.accel_excitation_threshold, gyro_rate > be.gyro_excitation_threshold};
     }
@@ -559,13 +567,14 @@ private:
         this->last_frame_time_ = timestamp;
         this->last_imu_reset_timestamp_ = timestamp;
         this->reset_imu_preintegration();
+        this->gravity_estimator_->clear();
 
         this->error_message_ = "point cloud size is too small; propagated with IMU only";
         return ResultType::imu_only;
     }
 
     /// @brief Prepare one frame and delegate optimization to algorithms::lio.
-    algorithms::registration::RegistrationResult register_frame() {
+    algorithms::registration::RegistrationResult register_frame(double timestamp) {
         const imu::State predicted_state = predict_state();
         const Eigen::Matrix<float, 15, 15> predicted_covariance = algorithms::lio::transform_covariance_imu_to_lidar(
             this->imu_preintegration_->get_raw().covariance, this->params_.imu.T_imu_to_lidar,
@@ -580,12 +589,20 @@ private:
                 : this->preprocessed_pc_;
         this->registration_source_pc_ = source;
 
+        algorithms::lio::GravityMeasurement gravity_measurement;
+        if (this->params_.lio.registration.gravity_prior.enable) {
+            const auto corrected_preint =
+                this->imu_preintegration_->get_corrected({this->x_.gyro_bias, this->x_.accel_bias});
+            gravity_measurement =
+                this->gravity_estimator_->estimate(this->x_.accel_bias, corrected_preint.Delta_R);
+        }
+
         // x_.velocity still holds the previous accepted velocity here; the align()
         // result replaces it below.  It is the constant-velocity anchor for the prior.
         auto result = this->lio_registration_->align(
             *source, this->submap_->get_submap_point_cloud(), this->submap_->get_submap_kdtree(), predicted_state,
             predicted_covariance, this->P_post_, this->imu_bias_observable(), this->dt_, this->odom_.matrix(),
-            this->x_.velocity);
+            this->x_.velocity, gravity_measurement);
 
         if (!result.valid()) {
             const char* status = result.status == algorithms::lio::LIORegistrationStatus::invalid_imu
@@ -598,6 +615,9 @@ private:
         this->x_ = result.state;
         clamp_bias_norm(this->x_.accel_bias, this->params_.lio.bias_estimation.max_accel_bias);
         clamp_bias_norm(this->x_.gyro_bias, this->params_.lio.bias_estimation.max_gyro_bias);
+        if (this->params_.lio.registration.gravity_prior.enable) {
+            this->gravity_estimator_->push_frame(timestamp, this->x_.position, this->x_.rotation, this->imu_batch_);
+        }
         reset_imu_preintegration();
         return result.registration_result;
     }
@@ -638,6 +658,9 @@ private:
             this->lio_registration_ = std::make_shared<algorithms::lio::LIORegistration>(
                 *this->queue_ptr_, this->params_.registration.factor, this->params_.lio.registration);
             this->reg_result_ = std::make_shared<algorithms::registration::RegistrationResult>();
+            this->gravity_estimator_ = std::make_shared<algorithms::lio::DynamicGravityEstimator>(
+                this->params_.lio.registration.gravity_prior, this->params_.imu.T_imu_to_lidar,
+                this->params_.imu.preintegration.gravity, this->params_.imu.preintegration.accel_scale);
         }
 
         // IMU preintegration.
@@ -656,7 +679,7 @@ private:
         // Initial gravity-aligned alignment estimator
         this->alignment_estimator_ = std::make_shared<imu::InitialAlignmentEstimator>(
             this->params_.imu.initial_alignment, this->params_.imu.preintegration.gravity,
-            this->params_.imu.T_imu_to_lidar);
+            this->params_.imu.T_imu_to_lidar, this->params_.imu.preintegration.accel_scale);
 
         // Initialize state biases from params so preprocess() uses the correct bias
         // before the first frame's state initialization runs.

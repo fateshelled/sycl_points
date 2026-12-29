@@ -251,6 +251,19 @@ lidar_inertial_odometry_node:
     lio/constant_velocity_prior/min_information_per_inlier: 0.5
     lio/constant_velocity_prior/degenerate_velocity_sigma: 0.1
     lio/constant_velocity_prior/observable_velocity_sigma: 0.0
+    # Roll/pitch gravity-direction prior from sliding-window dynamic gravity estimation.
+    # Compensates linear and centripetal acceleration via triangular-window integration
+    # and central position differencing so the prior remains active while driving.
+    # Constrains only roll/pitch (yaw unconstrained) with adaptive variance and Huber loss,
+    # and is excluded from P_post to avoid over-constraining subsequent IMU priors.
+    lio/gravity_prior/enable: true
+    lio/gravity_prior/verbose: false
+    lio/gravity_prior/window_duration_sec: 2.0    # [s] sliding-window duration
+    lio/gravity_prior/max_frame_gap_sec: 0.5      # [s] <= 0 disables
+    lio/gravity_prior/max_imu_gap_sec: 0.1        # [s] <= 0 disables
+    lio/gravity_prior/sigma_rad: 0.02             # [rad] (~1.15 deg) base std-dev
+    lio/gravity_prior/max_accel_norm_error: 0.5   # [m/s^2] after dynamic comp (<= 0 disables)
+    lio/gravity_prior/huber_delta_rad: 0.05       # [rad] Huber threshold (<= 0 disables)
     # Bias-estimation safeguards for the weakly-observable IMU bias states.
     # freeze_on_low_excitation: hold accel/gyro bias fixed when the IMU window shows
     #   little motion (biases are unobservable there and would absorb noise).

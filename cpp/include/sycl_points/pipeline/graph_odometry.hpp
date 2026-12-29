@@ -838,7 +838,7 @@ private:
         this->imu_edge_source_id_ = algorithms::graph::INVALID_NODE_ID;
         this->alignment_estimator_ = std::make_shared<imu::InitialAlignmentEstimator>(
             this->params_.imu.initial_alignment, this->params_.imu.preintegration.gravity,
-            this->params_.imu.T_imu_to_lidar);
+            this->params_.imu.T_imu_to_lidar, this->params_.imu.preintegration.accel_scale);
         this->reg_result_ = std::make_shared<algorithms::registration::RegistrationResult>();
 
     }
