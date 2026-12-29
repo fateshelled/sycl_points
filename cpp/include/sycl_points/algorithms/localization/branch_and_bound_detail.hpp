@@ -119,4 +119,80 @@ struct DiscreteTransformation {
     }
 };
 
+/// @brief O(1) push / amortized O(1) pop flat-pool bucket queue matching DiscreteTransformation::operator<
+///        (score descending, then level ascending).
+class BucketQueue {
+public:
+    struct PoolNode {
+        int x = 0, y = 0, z = 0;
+        int roll = 0, pitch = 0, yaw = 0;
+        int32_t next = -1;
+    };
+
+    void reset(size_t max_score, int max_level) {
+        this->clear();
+        this->max_score_ = max_score;
+        this->num_levels_ = static_cast<size_t>(max_level) + 1U;
+        const size_t total_slots = (max_score + 1U) * this->num_levels_;
+        if (this->head_.size() < total_slots) {
+            this->head_.assign(total_slots, -1);
+        }
+        this->top_slot_ = -1;
+        this->count_ = 0U;
+    }
+
+    void clear() {
+        for (const int32_t slot : this->touched_) {
+            this->head_[static_cast<size_t>(slot)] = -1;
+        }
+        this->touched_.clear();
+        this->pool_.clear();
+        this->top_slot_ = -1;
+        this->count_ = 0U;
+    }
+
+    void push(uint32_t score, int level, int x, int y, int z, int roll, int pitch, int yaw) {
+        const int32_t slot = static_cast<int32_t>(
+            static_cast<size_t>(score) * this->num_levels_ + (this->num_levels_ - 1U - static_cast<size_t>(level)));
+        const int32_t idx = static_cast<int32_t>(this->pool_.size());
+        const int32_t prev = this->head_[static_cast<size_t>(slot)];
+        if (prev == -1) {
+            this->touched_.push_back(slot);
+        }
+        this->pool_.push_back({x, y, z, roll, pitch, yaw, prev});
+        this->head_[static_cast<size_t>(slot)] = idx;
+        if (slot > this->top_slot_) {
+            this->top_slot_ = slot;
+        }
+        ++this->count_;
+    }
+
+    bool empty() const noexcept { return this->count_ == 0U; }
+    size_t size() const noexcept { return this->count_; }
+
+    DiscreteTransformation pop() {
+        while (this->top_slot_ >= 0 && this->head_[static_cast<size_t>(this->top_slot_)] == -1) {
+            --this->top_slot_;
+        }
+        const int32_t slot = this->top_slot_;
+        const int32_t idx = this->head_[static_cast<size_t>(slot)];
+        const PoolNode& n = this->pool_[static_cast<size_t>(idx)];
+        this->head_[static_cast<size_t>(slot)] = n.next;
+        --this->count_;
+
+        const uint32_t score = static_cast<uint32_t>(static_cast<size_t>(slot) / this->num_levels_);
+        const int level = static_cast<int>(this->num_levels_ - 1U - (static_cast<size_t>(slot) % this->num_levels_));
+        return {score, level, n.x, n.y, n.z, n.roll, n.pitch, n.yaw};
+    }
+
+private:
+    std::vector<PoolNode> pool_;
+    std::vector<int32_t> head_;
+    std::vector<int32_t> touched_;
+    size_t max_score_ = 0U;
+    size_t num_levels_ = 1U;
+    int32_t top_slot_ = -1;
+    size_t count_ = 0U;
+};
+
 }  // namespace sycl_points::algorithms::localization::detail

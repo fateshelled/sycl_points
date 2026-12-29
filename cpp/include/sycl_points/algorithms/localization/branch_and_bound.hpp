@@ -15,15 +15,22 @@
 #include "sycl_points/algorithms/localization/branch_and_bound_params.hpp"
 #include "sycl_points/algorithms/localization/branch_and_bound_result.hpp"
 #include "sycl_points/algorithms/localization/voxel_occupancy_map.hpp"
+#include "sycl_points/utils/usm_buffer.hpp"
 
 namespace sycl_points::algorithms::localization {
 
 /// @brief Find a global pose in a voxel occupancy map with a best-first search at multiple resolutions.
 class BranchAndBoundLocalizer {
 public:
+    static constexpr size_t kSmallBatchBlockThreshold = 16U;
+
     /// @brief Construct a localizer with the device queue and validate the parameters.
     BranchAndBoundLocalizer(const sycl_utils::DeviceQueue& queue, const BranchAndBoundParams& params)
-        : queue_(queue), params_(params), score_matrices_(0, *queue.ptr), score_counts_(0, *queue.ptr) {
+        : queue_(queue),
+          params_(params),
+          device_query_points_(queue),
+          score_transforms_(queue),
+          score_counts_(queue) {
         const auto& p = this->params_;
         if (!std::isfinite(p.min_resolution) || p.min_resolution <= 0 || p.max_level < 0 || p.branch_factor < 2 ||
             !p.min_translation.allFinite() || !p.max_translation.allFinite() ||
@@ -121,7 +128,8 @@ public:
         const auto start = Clock::now();
         BranchAndBoundResult result;
         BranchAndBoundProfile& profile = result.profile;
-        profile.levels.resize(static_cast<size_t>(this->params_.max_level) + 1);
+        const size_t num_levels = static_cast<size_t>(this->params_.max_level) + 1;
+        profile.levels.resize(num_levels);
         const auto elapsed_ms = [](Clock::time_point begin, Clock::time_point end) {
             return std::chrono::duration<double, std::milli>(end - begin).count();
         };
@@ -132,12 +140,53 @@ public:
             return cancel != nullptr && cancel->load(std::memory_order_relaxed);
         };
         bool cancelled = cancel_requested();
+
         const TransformMatrix reference_from_scan = scan_to_reference.matrix();
+        const bool is_identity = reference_from_scan.isIdentity(0.0f);
+
+        // Pre-transform query points once and upload to device USM.
+        std::vector<sycl::float4> packed_query(scan.size());
         float max_norm = 0.0f;
-        for (const auto& point : *scan.points) {
-            max_norm = std::max(max_norm, (reference_from_scan * point).head<3>().norm());
+        const auto* scan_ptr = scan.points_ptr();
+        for (size_t i = 0; i < scan.size(); ++i) {
+            const PointType p = is_identity ? scan_ptr[i] : PointType(reference_from_scan * scan_ptr[i]);
+            packed_query[i] = sycl::float4(p.x(), p.y(), p.z(), 1.0f);
+            max_norm = std::max(max_norm, p.head<3>().norm());
         }
+        this->device_query_points_.upload(packed_query.data(), packed_query.size());
+
         const auto angular = detail::angular_info(this->params_, this->resolutions_, max_norm);
+
+        // Precompute sin/cos lookup tables per level for fast affine matrix assembly.
+        struct TrigTable {
+            std::vector<float> sr, cr, sp, cp, sy, cy;
+        };
+        std::vector<TrigTable> trig(num_levels);
+        int max_div[3] = {1, 1, 1};
+        for (int level = this->params_.max_level; level >= 0; --level) {
+            for (int axis = 0; axis < 3; ++axis) {
+                if (level == this->params_.max_level) {
+                    max_div[axis] = angular[level].num_division[axis];
+                } else {
+                    max_div[axis] *= angular[level].num_division[axis];
+                }
+            }
+            auto& tt = trig[static_cast<size_t>(level)];
+            const auto& ang = angular[static_cast<size_t>(level)];
+            const auto fill = [](std::vector<float>& s, std::vector<float>& c, int count, float res, float min_v) {
+                s.resize(static_cast<size_t>(count));
+                c.resize(static_cast<size_t>(count));
+                for (int i = 0; i < count; ++i) {
+                    const float angle = static_cast<float>(i) * res + min_v;
+                    s[static_cast<size_t>(i)] = std::sin(angle);
+                    c[static_cast<size_t>(i)] = std::cos(angle);
+                }
+            };
+            fill(tt.sr, tt.cr, max_div[0], ang.rpy_res.x(), ang.min_rpy.x());
+            fill(tt.sp, tt.cp, max_div[1], ang.rpy_res.y(), ang.min_rpy.y());
+            fill(tt.sy, tt.cy, max_div[2], ang.rpy_res.z(), ang.min_rpy.z());
+        }
+
         const float top_res = this->resolutions_.back();
         int low[3], high[3];
         for (int axis = 0; axis < 3; ++axis) {
@@ -172,13 +221,86 @@ public:
             }
             return score <= best_score;
         };
-        std::priority_queue<detail::DiscreteTransformation> queue;
-        std::vector<detail::DiscreteTransformation> stock;
-        stock.reserve(std::min(initial_count, this->params_.score_batch_size));
-        profile.initial_candidates = initial_count;
-        profile.prepare_ms = elapsed_ms(entry, Clock::now());
 
-        auto flush = [&]() {
+        const bool use_bucket = scan.size() <= 65536U;
+        if (use_bucket) {
+            this->bucket_queue_.reset(scan.size(), this->params_.max_level);
+        }
+        std::priority_queue<detail::DiscreteTransformation> fallback_queue;
+
+        auto q_empty = [&]() { return use_bucket ? this->bucket_queue_.empty() : fallback_queue.empty(); };
+        auto q_size = [&]() { return use_bucket ? this->bucket_queue_.size() : fallback_queue.size(); };
+        auto q_push = [&](uint32_t sc, int lv, int x, int y, int z, int r, int p, int yv) {
+            if (use_bucket) {
+                this->bucket_queue_.push(sc, lv, x, y, z, r, p, yv);
+            } else {
+                fallback_queue.push({sc, lv, x, y, z, r, p, yv});
+            }
+        };
+        auto q_pop = [&]() -> detail::DiscreteTransformation {
+            if (use_bucket) {
+                return this->bucket_queue_.pop();
+            }
+            auto c = fallback_queue.top();
+            fallback_queue.pop();
+            return c;
+        };
+        auto q_clear = [&]() {
+            if (use_bucket) {
+                this->bucket_queue_.clear();
+            } else {
+                fallback_queue = std::priority_queue<detail::DiscreteTransformation>();
+            }
+        };
+
+        struct BlockCandidate {
+            int bx = 0, by = 0, bz = 0;
+            int roll = 0, pitch = 0, yaw = 0;
+            uint8_t valid_mask = 0;
+        };
+
+        const size_t max_blocks_per_batch = std::max<size_t>(1, this->params_.score_batch_size / 8U);
+        std::vector<std::vector<BlockCandidate>> block_stocks(num_levels);
+        for (size_t level = 0; level < num_levels; ++level) {
+            block_stocks[level].reserve(std::min(std::max<size_t>(initial_count / 8U, 64), max_blocks_per_batch));
+        }
+        std::vector<detail::DiscreteTransformation> small_expanded;
+        small_expanded.reserve(kSmallBatchBlockThreshold * 8U);
+
+        auto has_stock = [&]() {
+            for (const auto& s : block_stocks) {
+                if (!s.empty()) return true;
+            }
+            return false;
+        };
+
+        auto fill_affine = [](VoxelOccupancyMap::Affine3x4& a, const TrigTable& tt, int roll, int pitch, int yaw,
+                              int x, int y, int z, float inv, float ox, float oy, float oz) {
+            const float sr = tt.sr[static_cast<size_t>(roll)];
+            const float cr = tt.cr[static_cast<size_t>(roll)];
+            const float sp = tt.sp[static_cast<size_t>(pitch)];
+            const float cp = tt.cp[static_cast<size_t>(pitch)];
+            const float sy = tt.sy[static_cast<size_t>(yaw)];
+            const float cy = tt.cy[static_cast<size_t>(yaw)];
+            a.m[0] = (cy * cp) * inv;
+            a.m[1] = (cy * sp * sr - sy * cr) * inv;
+            a.m[2] = (cy * sp * cr + sy * sr) * inv;
+            a.m[3] = static_cast<float>(x) - ox;
+            a.m[4] = (sy * cp) * inv;
+            a.m[5] = (sy * sp * sr + cy * cr) * inv;
+            a.m[6] = (sy * sp * cr - cy * sr) * inv;
+            a.m[7] = static_cast<float>(y) - oy;
+            a.m[8] = (-sp) * inv;
+            a.m[9] = (cp * sr) * inv;
+            a.m[10] = (cp * cr) * inv;
+            a.m[11] = static_cast<float>(z) - oz;
+        };
+
+        const sycl::float4* dev_query_ptr = this->device_query_points_.data();
+        const size_t query_size = this->device_query_points_.size();
+
+        auto flush_level = [&](int level) {
+            auto& stock = block_stocks[static_cast<size_t>(level)];
             if (stock.empty()) {
                 return;
             }
@@ -187,7 +309,6 @@ public:
                 stock.clear();
                 return;
             }
-            // The deadline also stops the initial enumeration and each score batch.
             if (deadline_reached()) {
                 result.timed_out = true;
                 stock.clear();
@@ -195,94 +316,245 @@ public:
             }
             const auto flush_begin = Clock::now();
             profile.flush_calls += 1;
-            // Stock can contain candidates at different levels.
-            // Group indices by level to score each candidate with the correct radius.
-            std::vector<size_t> indices;
-            for (int level = 0; level <= this->params_.max_level; ++level) {
-                const auto partition_begin = Clock::now();
-                indices.clear();
-                for (size_t i = 0; i < stock.size(); ++i) {
-                    if (stock[i].level == level) {
-                        indices.push_back(i);
-                    }
+            auto& level_profile = profile.levels[static_cast<size_t>(level)];
+            const auto& tt = trig[static_cast<size_t>(level)];
+            const auto grid_info = this->score_map_->level_grid_info(static_cast<size_t>(level));
+            const float inv = this->score_map_->voxel_size_inv(static_cast<size_t>(level));
+            const float ox = grid_info.use_dense ? static_cast<float>(grid_info.min_x) : 0.0f;
+            const float oy = grid_info.use_dense ? static_cast<float>(grid_info.min_y) : 0.0f;
+            const float oz = grid_info.use_dense ? static_cast<float>(grid_info.min_z) : 0.0f;
+
+            for (size_t begin = 0; begin < stock.size(); begin += max_blocks_per_batch) {
+                if (cancel_requested()) {
+                    cancelled = true;
+                    break;
                 }
-                profile.flush_partition_ms += elapsed_ms(partition_begin, Clock::now());
-                auto& level_profile = profile.levels[static_cast<size_t>(level)];
-                for (size_t begin = 0; begin < indices.size(); begin += this->params_.score_batch_size) {
-                    if (cancel_requested()) {
-                        cancelled = true;
-                        break;
-                    }
-                    if (deadline_reached()) {
-                        result.timed_out = true;
-                        break;
-                    }
-                    const size_t count = std::min(this->params_.score_batch_size, indices.size() - begin);
-                    this->score_matrices_.resize(count);
-                    this->score_counts_.resize(count);
+                if (deadline_reached()) {
+                    result.timed_out = true;
+                    break;
+                }
+                const size_t num_blocks = std::min(max_blocks_per_batch, stock.size() - begin);
+
+                if (num_blocks < kSmallBatchBlockThreshold) {
                     const auto matrix_begin = Clock::now();
-                    for (size_t i = 0; i < count; ++i) {
-                        this->score_matrices_[i] =
-                            stock[indices[begin + i]].create_matrix(this->resolutions_[level], angular[level].rpy_res,
-                                                                    angular[level].min_rpy) *
-                            reference_from_scan;
+                    small_expanded.clear();
+                    for (size_t b = 0; b < num_blocks; ++b) {
+                        const auto& blk = stock[begin + b];
+                        uint8_t mask = blk.valid_mask;
+                        while (mask != 0U) {
+                            const int k = __builtin_ctz(static_cast<unsigned>(mask));
+                            mask &= static_cast<uint8_t>(mask - 1U);
+                            small_expanded.push_back({0, level, blk.bx + (k & 1), blk.by + ((k >> 1) & 1),
+                                                      blk.bz + ((k >> 2) & 1), blk.roll, blk.pitch, blk.yaw});
+                        }
                     }
-                    const auto matrix_end = Clock::now();
-                    const double matrix_ms = elapsed_ms(matrix_begin, matrix_end);
+                    const size_t num_cands = small_expanded.size();
+                    this->score_transforms_.resize(num_cands);
+                    this->score_counts_.resize(num_cands);
+                    auto* host_tf = this->score_transforms_.host_ptr();
+                    for (size_t i = 0; i < num_cands; ++i) {
+                        const auto& c = small_expanded[i];
+                        fill_affine(host_tf[i], tt, c.roll, c.pitch, c.yaw, c.x, c.y, c.z, inv, ox, oy, oz);
+                    }
+                    const double matrix_ms = elapsed_ms(matrix_begin, Clock::now());
                     profile.flush_matrix_build_ms += matrix_ms;
                     level_profile.matrix_build_ms += matrix_ms;
+
                     const auto score_begin = Clock::now();
-                    this->score_map_
-                        ->score_async(scan, this->score_matrices_, static_cast<size_t>(level), this->score_counts_)
-                        .wait_and_throw();
-                    const auto score_end = Clock::now();
-                    const double score_ms = elapsed_ms(score_begin, score_end);
+                    auto ev_h2d = this->score_transforms_.sync_to_device_async(num_cands);
+                    auto ev_k = this->score_map_->score_device_async(
+                        dev_query_ptr, query_size, this->score_transforms_.device_ptr(), num_cands,
+                        static_cast<size_t>(level), this->score_counts_.device_ptr(), ev_h2d.evs);
+                    this->score_counts_.sync_to_host_async(num_cands, ev_k.evs).wait_and_throw();
+                    const double score_ms = elapsed_ms(score_begin, Clock::now());
                     profile.flush_score_wait_ms += score_ms;
                     level_profile.score_ms += score_ms;
+
                     const auto queue_begin = Clock::now();
-                    for (size_t i = 0; i < count; ++i) {
-                        auto& candidate = stock[indices[begin + i]];
-                        candidate.score = this->score_counts_[i];
-                        const bool passes_gate = !is_dominated(candidate.score);
-                        if (passes_gate) {
-                            queue.push(candidate);
+                    const uint32_t* host_cnt = this->score_counts_.host_ptr();
+                    for (size_t i = 0; i < num_cands; ++i) {
+                        const auto& c = small_expanded[i];
+                        const uint32_t sc = host_cnt[i];
+                        if (!is_dominated(sc)) {
+                            q_push(sc, level, c.x, c.y, c.z, c.roll, c.pitch, c.yaw);
                             level_profile.queued += 1;
                             profile.queued_candidates += 1;
                         }
                     }
                     profile.flush_queue_ms += elapsed_ms(queue_begin, Clock::now());
-                    profile.max_queue_size = std::max(profile.max_queue_size, queue.size());
-                    level_profile.evaluated += count;
+                    profile.max_queue_size = std::max(profile.max_queue_size, q_size());
+                    level_profile.evaluated += num_cands;
                     profile.score_batches += 1;
-                    result.evaluated_candidates += count;
-                }
-                if (result.timed_out || cancelled) {
-                    break;
+                    result.evaluated_candidates += num_cands;
+                } else {
+                    const auto matrix_begin = Clock::now();
+                    this->score_transforms_.resize(num_blocks);
+                    this->score_counts_.resize(num_blocks * 8U);
+                    auto* host_tf = this->score_transforms_.host_ptr();
+                    for (size_t b = 0; b < num_blocks; ++b) {
+                        const auto& c = stock[begin + b];
+                        fill_affine(host_tf[b], tt, c.roll, c.pitch, c.yaw, c.bx, c.by, c.bz, inv, ox, oy, oz);
+                    }
+                    const double matrix_ms = elapsed_ms(matrix_begin, Clock::now());
+                    profile.flush_matrix_build_ms += matrix_ms;
+                    level_profile.matrix_build_ms += matrix_ms;
+
+                    const auto score_begin = Clock::now();
+                    auto ev_h2d = this->score_transforms_.sync_to_device_async(num_blocks);
+                    auto ev_k = this->score_map_->score_block8_device_async(
+                        dev_query_ptr, query_size, this->score_transforms_.device_ptr(), num_blocks,
+                        static_cast<size_t>(level), this->score_counts_.device_ptr(), ev_h2d.evs);
+                    this->score_counts_.sync_to_host_async(num_blocks * 8U, ev_k.evs).wait_and_throw();
+                    const double score_ms = elapsed_ms(score_begin, Clock::now());
+                    profile.flush_score_wait_ms += score_ms;
+                    level_profile.score_ms += score_ms;
+
+                    const auto queue_begin = Clock::now();
+                    const uint32_t* host_cnt = this->score_counts_.host_ptr();
+                    size_t valid_eval_count = 0;
+                    for (size_t b = 0; b < num_blocks; ++b) {
+                        const auto& blk = stock[begin + b];
+                        const uint32_t* scores = host_cnt + b * 8U;
+                        uint8_t mask = blk.valid_mask;
+                        while (mask != 0U) {
+                            const int k = __builtin_ctz(static_cast<unsigned>(mask));
+                            mask &= static_cast<uint8_t>(mask - 1U);
+                            ++valid_eval_count;
+                            const uint32_t sc = scores[k];
+                            if (!is_dominated(sc)) {
+                                q_push(sc, level, blk.bx + (k & 1), blk.by + ((k >> 1) & 1), blk.bz + ((k >> 2) & 1),
+                                       blk.roll, blk.pitch, blk.yaw);
+                                level_profile.queued += 1;
+                                profile.queued_candidates += 1;
+                            }
+                        }
+                    }
+                    profile.flush_queue_ms += elapsed_ms(queue_begin, Clock::now());
+                    profile.max_queue_size = std::max(profile.max_queue_size, q_size());
+                    level_profile.evaluated += valid_eval_count;
+                    profile.score_batches += 1;
+                    result.evaluated_candidates += valid_eval_count;
                 }
             }
             stock.clear();
             profile.flush_total_ms += elapsed_ms(flush_begin, Clock::now());
         };
 
-        // Score the initial grid in batches. Do not store all candidates at the same time.
+        auto flush_all = [&]() {
+            for (int level = 0; level <= this->params_.max_level && !result.timed_out && !cancelled; ++level) {
+                flush_level(level);
+            }
+        };
+
+        auto branch_candidate = [&](const detail::DiscreteTransformation& candidate) {
+            const auto branch_begin = Clock::now();
+            const int child_level = candidate.level - 1;
+            const float child_res = this->resolutions_[static_cast<size_t>(child_level)];
+            const int factor = this->params_.branch_factor;
+            const auto& divisions = angular[static_cast<size_t>(child_level)].num_division;
+            const size_t rot_children = static_cast<size_t>(divisions.x()) * static_cast<size_t>(divisions.y()) *
+                                        static_cast<size_t>(divisions.z());
+            auto& child_stock = block_stocks[static_cast<size_t>(child_level)];
+
+            for (int bi = 0; bi < factor; bi += 2) {
+                const int bx = detail::checked_int(static_cast<int64_t>(candidate.x) * factor + bi);
+                for (int bj = 0; bj < factor; bj += 2) {
+                    const int by = detail::checked_int(static_cast<int64_t>(candidate.y) * factor + bj);
+                    for (int bk = 0; bk < factor; bk += 2) {
+                        const int bz = detail::checked_int(static_cast<int64_t>(candidate.z) * factor + bk);
+                        uint8_t mask = 0U;
+                        size_t total_in_block = 0U;
+                        size_t valid_in_block = 0U;
+                        for (int dz = 0; dz < 2 && (bk + dz) < factor; ++dz) {
+                            const float lz = child_res * static_cast<float>(bz + dz);
+                            const bool z_ok = lz + child_res > this->min_translation_.z() &&
+                                              lz <= this->max_translation_.z();
+                            for (int dy = 0; dy < 2 && (bj + dy) < factor; ++dy) {
+                                const float ly = child_res * static_cast<float>(by + dy);
+                                const bool y_ok = ly + child_res > this->min_translation_.y() &&
+                                                  ly <= this->max_translation_.y();
+                                for (int dx = 0; dx < 2 && (bi + dx) < factor; ++dx) {
+                                    ++total_in_block;
+                                    if (!z_ok || !y_ok) continue;
+                                    const float lx = child_res * static_cast<float>(bx + dx);
+                                    if (!(lx + child_res > this->min_translation_.x() &&
+                                          lx <= this->max_translation_.x())) {
+                                        continue;
+                                    }
+                                    mask |= static_cast<uint8_t>(1U << (dx + dy * 2 + dz * 4));
+                                    ++valid_in_block;
+                                }
+                            }
+                        }
+                        if (total_in_block > valid_in_block) {
+                            profile.out_of_range_candidates += (total_in_block - valid_in_block) * rot_children;
+                        }
+                        if (mask == 0U) {
+                            continue;
+                        }
+                        for (int r = 0; r < divisions.x(); ++r) {
+                            const int cr =
+                                detail::checked_int(static_cast<int64_t>(candidate.roll) * divisions.x() + r);
+                            for (int p = 0; p < divisions.y(); ++p) {
+                                const int cp =
+                                    detail::checked_int(static_cast<int64_t>(candidate.pitch) * divisions.y() + p);
+                                for (int yv = 0; yv < divisions.z(); ++yv) {
+                                    const int cyaw =
+                                        detail::checked_int(static_cast<int64_t>(candidate.yaw) * divisions.z() + yv);
+                                    child_stock.push_back({bx, by, bz, cr, cp, cyaw, mask});
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            const double branch_ms = elapsed_ms(branch_begin, Clock::now());
+            profile.search_branch_ms += branch_ms;
+            auto& level_profile = profile.levels[static_cast<size_t>(candidate.level)];
+            level_profile.branch_ms += branch_ms;
+            level_profile.branched += 1;
+            profile.branch_calls += 1;
+        };
+
+        profile.initial_candidates = initial_count;
+        profile.prepare_ms = elapsed_ms(entry, Clock::now());
+
+        // Score the initial grid in 2x2x2 translation blocks sharing the same rotation.
         const auto initial_begin = Clock::now();
         const double flush_before_initial = profile.flush_total_ms;
-        for (int64_t x = low[0]; x <= high[0] && !result.timed_out && !cancelled; ++x) {
-            for (int64_t y = low[1]; y <= high[1] && !result.timed_out && !cancelled; ++y) {
-                for (int64_t z = low[2]; z <= high[2] && !result.timed_out && !cancelled; ++z) {
-                    for (int roll = 0; roll < angular.back().num_division.x() && !result.timed_out && !cancelled; ++roll) {
-                        for (int pitch = 0; pitch < angular.back().num_division.y() && !result.timed_out && !cancelled;
-                             ++pitch) {
-                            for (int yaw = 0; yaw < angular.back().num_division.z() && !result.timed_out && !cancelled;
-                                 ++yaw) {
+        const int top_level = this->params_.max_level;
+        auto& top_stock = block_stocks[static_cast<size_t>(top_level)];
+        for (int roll = 0; roll < angular.back().num_division.x() && !result.timed_out && !cancelled; ++roll) {
+            for (int pitch = 0; pitch < angular.back().num_division.y() && !result.timed_out && !cancelled; ++pitch) {
+                for (int yaw = 0; yaw < angular.back().num_division.z() && !result.timed_out && !cancelled; ++yaw) {
+                    for (int64_t x = low[0]; x <= high[0] && !result.timed_out && !cancelled; x += 2) {
+                        for (int64_t y = low[1]; y <= high[1] && !result.timed_out && !cancelled; y += 2) {
+                            for (int64_t z = low[2]; z <= high[2] && !result.timed_out && !cancelled; z += 2) {
                                 if (cancel_requested()) {
                                     cancelled = true;
                                     break;
                                 }
-                                stock.push_back({0, this->params_.max_level, static_cast<int>(x), static_cast<int>(y),
-                                                 static_cast<int>(z), roll, pitch, yaw});
-                                if (stock.size() >= this->params_.score_batch_size) {
-                                    flush();
+                                if (deadline_reached()) {
+                                    result.timed_out = true;
+                                    break;
+                                }
+                                uint8_t mask = 0U;
+                                for (int dz = 0; dz < 2; ++dz) {
+                                    if (z + dz > high[2]) continue;
+                                    for (int dy = 0; dy < 2; ++dy) {
+                                        if (y + dy > high[1]) continue;
+                                        for (int dx = 0; dx < 2; ++dx) {
+                                            if (x + dx > high[0]) continue;
+                                            mask |= static_cast<uint8_t>(1U << (dx + dy * 2 + dz * 4));
+                                        }
+                                    }
+                                }
+                                if (mask != 0U) {
+                                    top_stock.push_back({static_cast<int>(x), static_cast<int>(y), static_cast<int>(z),
+                                                         roll, pitch, yaw, mask});
+                                    if (top_stock.size() >= max_blocks_per_batch) {
+                                        flush_level(top_level);
+                                    }
                                 }
                             }
                         }
@@ -291,9 +563,9 @@ public:
             }
         }
         if (!cancelled) {
-            flush();
+            flush_level(top_level);
         } else {
-            stock.clear();
+            top_stock.clear();
         }
         const auto initial_end = Clock::now();
         profile.initial_flush_ms = profile.flush_total_ms - flush_before_initial;
@@ -306,9 +578,11 @@ public:
 
         const auto search_begin = Clock::now();
         const double flush_before_search = profile.flush_total_ms;
-        const size_t max_dive_flushes = static_cast<size_t>(std::max(1, this->params_.max_level)) * 4U;
-        size_t dive_flushes = 0U;
-        while (!cancelled && !result.timed_out && (!queue.empty() || !stock.empty())) {
+
+        // Initial greedy dive: follow the best path down to level 0 to establish a tight lower bound quickly.
+        const size_t max_dive_steps = static_cast<size_t>(std::max(1, this->params_.max_level)) * 2U;
+        size_t dive_steps = 0U;
+        while (!cancelled && !result.timed_out && !have_leaf && dive_steps < max_dive_steps && !q_empty()) {
             if (cancel_requested()) {
                 cancelled = true;
                 break;
@@ -317,21 +591,53 @@ public:
                 result.timed_out = true;
                 break;
             }
-            if (queue.empty()) {
-                flush();
+            auto candidate = q_pop();
+            if (is_dominated(candidate.score)) {
+                profile.pruned_candidates += q_size() + 1;
+                profile.levels[static_cast<size_t>(candidate.level)].pruned += 1;
+                q_clear();
+                break;
+            }
+            if (candidate.is_leaf()) {
+                if (!this->leaf_translation_in_range(candidate)) {
+                    profile.out_of_range_candidates += 1;
+                    continue;
+                }
+                best_score = candidate.score;
+                best = candidate;
+                have_leaf = true;
+                profile.leaf_candidates += 1;
+                profile.levels[0].leaves += 1;
+                break;
+            }
+            ++dive_steps;
+            const int child_level = candidate.level - 1;
+            branch_candidate(candidate);
+            flush_level(child_level);
+        }
+
+        while (!cancelled && !result.timed_out && (!q_empty() || has_stock())) {
+            if (cancel_requested()) {
+                cancelled = true;
+                break;
+            }
+            if (deadline_reached()) {
+                result.timed_out = true;
+                break;
+            }
+            if (q_empty()) {
+                flush_all();
                 continue;
             }
-            auto candidate = queue.top();
-            queue.pop();
-            const bool dominated = is_dominated(candidate.score);
-            if (dominated) {
-                profile.pruned_candidates += queue.size() + 1;
+            auto candidate = q_pop();
+            if (is_dominated(candidate.score)) {
+                profile.pruned_candidates += q_size() + 1;
                 profile.levels[static_cast<size_t>(candidate.level)].pruned += 1;
-                queue = std::priority_queue<detail::DiscreteTransformation>();
-                if (stock.empty()) {
+                q_clear();
+                if (!has_stock()) {
                     break;
                 }
-                flush();
+                flush_all();
                 continue;
             }
             if (candidate.is_leaf()) {
@@ -346,24 +652,14 @@ public:
                 profile.leaf_candidates += 1;
                 profile.levels[0].leaves += 1;
             } else {
-                const auto branch_begin = Clock::now();
-                candidate.branch(stock, candidate.level - 1, this->params_.branch_factor,
-                                 angular[candidate.level - 1].num_division);
-                const auto branch_end = Clock::now();
-                const double branch_ms = elapsed_ms(branch_begin, branch_end);
-                profile.search_branch_ms += branch_ms;
-                auto& level_profile = profile.levels[static_cast<size_t>(candidate.level)];
-                level_profile.branch_ms += branch_ms;
-                level_profile.branched += 1;
-                profile.branch_calls += 1;
-            }
-            const bool should_dive_flush = !have_leaf && dive_flushes < max_dive_flushes;
-            if (stock.size() >= this->params_.score_batch_size ||
-                ((should_dive_flush || queue.empty()) && !stock.empty())) {
-                if (should_dive_flush && stock.size() < this->params_.score_batch_size && !queue.empty()) {
-                    ++dive_flushes;
+                const int child_level = candidate.level - 1;
+                branch_candidate(candidate);
+                if (block_stocks[static_cast<size_t>(child_level)].size() >= max_blocks_per_batch) {
+                    flush_level(child_level);
                 }
-                flush();
+            }
+            if (q_empty() && has_stock()) {
+                flush_all();
             }
         }
         const auto search_end = Clock::now();
@@ -429,8 +725,10 @@ private:
     BranchAndBoundParams params_;
     std::vector<float> resolutions_;
     VoxelOccupancyMap::ConstPtr score_map_;
-    shared_vector<TransformMatrix> score_matrices_;
-    shared_vector<uint32_t> score_counts_;
+    sycl_utils::DeviceBuffer<sycl::float4> device_query_points_;
+    sycl_utils::TransferBuffer<VoxelOccupancyMap::Affine3x4> score_transforms_;
+    sycl_utils::TransferBuffer<uint32_t> score_counts_;
+    detail::BucketQueue bucket_queue_;
     size_t target_size_ = 0;
     Eigen::Vector3f min_translation_ = Eigen::Vector3f::Zero();
     Eigen::Vector3f max_translation_ = Eigen::Vector3f::Zero();
