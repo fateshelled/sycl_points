@@ -113,6 +113,8 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
         static_cast<float>(node->declare_parameter<double>("backend/submap/voxel_size", params.mapping.voxel_size));
     params.mapping.free_space_updates_enabled =
         node->declare_parameter<bool>("backend/submap/free_space_updates", params.mapping.free_space_updates_enabled);
+    params.mapping.free_space_existing_only = node->declare_parameter<bool>(
+        "backend/submap/free_space_existing_only", params.mapping.free_space_existing_only);
     params.mapping.registration_voxel_size = static_cast<float>(
         node->declare_parameter<double>("backend/registration/voxel_size", params.mapping.registration_voxel_size));
     params.mapping.registration_inlier_ratio_threshold = static_cast<float>(node->declare_parameter<double>(

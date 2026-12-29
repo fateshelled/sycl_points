@@ -41,6 +41,8 @@ struct GlobalMappingParams {
     size_t initial_capacity = 1920001U;
     /// @brief Enable free-space ray updates in the stored submaps.
     bool free_space_updates_enabled = true;
+    /// @brief When true, free-space raycasting only decrements already-hit voxels without inserting empty cells.
+    bool free_space_existing_only = false;
     /// @brief Enable frame-age based voxel pruning. Disabled for stored submaps.
     bool voxel_pruning_enabled = false;
     /// @brief Stored voxel count (occupied and free-space) of the current submap that starts the next one.
@@ -721,6 +723,7 @@ private:
         map = std::make_unique<algorithms::mapping::OccupancyGridMap>(this->queue_, this->params_.voxel_size,
                                                                       this->params_.initial_capacity);
         map->set_free_space_updates_enabled(this->params_.free_space_updates_enabled);
+        map->set_free_space_existing_only(this->params_.free_space_existing_only);
         map->set_voxel_pruning_enabled(this->params_.voxel_pruning_enabled);
     }
 

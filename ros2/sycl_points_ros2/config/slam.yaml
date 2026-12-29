@@ -28,9 +28,10 @@ global_mapping:
     # Segment submap storage (OccupancyGridMap).
     # A new submap starts when the active submap's voxel count reaches restart_load_capacity.
     backend/submap/voxel_size: 0.2               # [m] base resolution; set output_voxel_size and registration/voxel_size >= this
-    backend/submap/initial_capacity: 1920001     # initial hash table capacity per working submap
-    backend/submap/free_space_updates: true      # raycast free-space updates to clear dynamic objects
-    backend/submap/restart_load_capacity: 960000 # stored voxel count (occupied + free) triggering the next submap
+    backend/submap/initial_capacity: 240007      # initial hash table capacity per working submap
+    backend/submap/free_space_updates: true       # raycast free-space updates to clear dynamic objects
+    backend/submap/free_space_existing_only: true # only decrement already-hit voxels (skips empty cell insertion)
+    backend/submap/restart_load_capacity: 80000 # stored voxel count (occupied + free) triggering the next submap
     backend/submap/overlap_frames: 10            # scans inserted into both old and new submaps to ensure overlap for adjacent GICP
 
     # Per-point covariance estimation on incoming scans (used by submap GICP).
