@@ -26,45 +26,72 @@ if(SYCL_IMPL STREQUAL "IntelDPCPP")
   endif()
   add_compile_definitions(SYCL_IMPL_INTEL_DPCPP)
 
-  set(SYCL_TARGET_FLAGS "spir64")
+  set(SYCL_AOT_TARGETS "" CACHE STRING
+    "Explicit Intel DPC++ -fsycl-targets list for AOT (empty = auto JIT targets)")
+  set(SYCL_AOT_INTEL_GPU_DEVICE "" CACHE STRING
+    "Intel GPU device ID/arch passed to -Xsycl-target-backend=spir64_gen \"-device <val>\" (e.g. 12.70.4)")
+  set(SYCL_AOT_LINK_OPTIONS "")
 
-  # Check for Intel oneAPI NVIDIA GPU support robustly without spawning bash
-  function(check_oneapi_nvidia_support RESULT_VAR)
-    find_program(SYCL_LS_PATH sycl-ls)
-    if(NOT SYCL_LS_PATH)
-      set(${RESULT_VAR} FALSE PARENT_SCOPE)
-      return()
+  if(SYCL_AOT_TARGETS)
+    set(SYCL_TARGET_FLAGS "${SYCL_AOT_TARGETS}")
+    if(SYCL_TARGET_FLAGS MATCHES "(^|,)spir64_gen(,|$)")
+      if(SYCL_AOT_INTEL_GPU_DEVICE)
+        list(APPEND SYCL_AOT_LINK_OPTIONS
+          "-Xsycl-target-backend=spir64_gen"
+          "-device ${SYCL_AOT_INTEL_GPU_DEVICE}"
+        )
+      else()
+        message(WARNING
+          "SYCL_AOT_TARGETS includes spir64_gen but SYCL_AOT_INTEL_GPU_DEVICE is empty; "
+          "set -DSYCL_AOT_INTEL_GPU_DEVICE=<id> (e.g. 12.70.4 or *) for Intel GPU AOT.")
+      endif()
     endif()
-
-    execute_process(
-      COMMAND ${SYCL_LS_PATH}
-      OUTPUT_VARIABLE _sycl_devices
-      ERROR_QUIET
-      RESULT_VARIABLE _sycl_result
-    )
-
-    if(_sycl_result EQUAL 0 AND _sycl_devices MATCHES "NVIDIA")
-      set(${RESULT_VAR} TRUE PARENT_SCOPE)
-    else()
-      set(${RESULT_VAR} FALSE PARENT_SCOPE)
-    endif()
-  endfunction()
-
-  check_oneapi_nvidia_support(ENABLE_CUDA_BACKEND)
-  if(ENABLE_CUDA_BACKEND)
-    message(STATUS "Intel oneAPI for NVIDIA GPU support available")
-    set(SYCL_TARGET_FLAGS "${SYCL_TARGET_FLAGS},nvptx64-nvidia-cuda")
   else()
-    message(STATUS "Intel oneAPI for NVIDIA GPU support not available")
+    set(SYCL_TARGET_FLAGS "spir64")
+
+    # Check for Intel oneAPI NVIDIA GPU support robustly without spawning bash
+    function(check_oneapi_nvidia_support RESULT_VAR)
+      find_program(SYCL_LS_PATH sycl-ls)
+      if(NOT SYCL_LS_PATH)
+        set(${RESULT_VAR} FALSE PARENT_SCOPE)
+        return()
+      endif()
+
+      execute_process(
+        COMMAND ${SYCL_LS_PATH}
+        OUTPUT_VARIABLE _sycl_devices
+        ERROR_QUIET
+        RESULT_VARIABLE _sycl_result
+      )
+
+      if(_sycl_result EQUAL 0 AND _sycl_devices MATCHES "NVIDIA")
+        set(${RESULT_VAR} TRUE PARENT_SCOPE)
+      else()
+        set(${RESULT_VAR} FALSE PARENT_SCOPE)
+      endif()
+    endfunction()
+
+    check_oneapi_nvidia_support(ENABLE_CUDA_BACKEND)
+    if(ENABLE_CUDA_BACKEND)
+      message(STATUS "Intel oneAPI for NVIDIA GPU support available")
+      set(SYCL_TARGET_FLAGS "${SYCL_TARGET_FLAGS},nvptx64-nvidia-cuda")
+    else()
+      message(STATUS "Intel oneAPI for NVIDIA GPU support not available")
+    endif()
   endif()
 
-  message(STATUS "SYCL_IMPL: IntelDPCPP (targets: ${SYCL_TARGET_FLAGS})")
+  if(SYCL_AOT_INTEL_GPU_DEVICE)
+    message(STATUS "SYCL_IMPL: IntelDPCPP (targets: ${SYCL_TARGET_FLAGS}, intel_gpu_device: ${SYCL_AOT_INTEL_GPU_DEVICE})")
+  else()
+    message(STATUS "SYCL_IMPL: IntelDPCPP (targets: ${SYCL_TARGET_FLAGS})")
+  endif()
 
 elseif(SYCL_IMPL STREQUAL "AdaptiveCpp")
   # Default ACPP_TARGETS to "generic" (SSCP/JIT) if not specified by user.
   # The generic flow JIT-compiles for the device available at runtime
-  # (CPU, Intel GPU, NVIDIA GPU, ...) and is the flow recommended by AdaptiveCpp.
-  # Explicit AOT targets (e.g. -DACPP_TARGETS="generic;cuda:sm_90") use the legacy
+  # (CPU, Intel GPU, NVIDIA GPU, ...) and is the only target supported for Intel GPU
+  # in AdaptiveCpp.
+  # Explicit AOT targets (e.g. -DACPP_TARGETS="omp;cuda:sm_120") use the legacy
   # cuda/hip flows, which AdaptiveCpp discourages outside specific use cases
   # (acpp emits a warning unless --acpp-no-warn-legacy-flows is given).
   if(NOT ACPP_TARGETS)
@@ -95,6 +122,7 @@ macro(apply_sycl_settings TARGET_NAME)
     target_link_options(${TARGET_NAME} PRIVATE
       -fsycl
       -fsycl-targets=${SYCL_TARGET_FLAGS}
+      ${SYCL_AOT_LINK_OPTIONS}
     )
   elseif(SYCL_IMPL STREQUAL "AdaptiveCpp")
     # Manually replicate add_sycl_to_target to avoid target_link_libraries keyword/plain mixing
