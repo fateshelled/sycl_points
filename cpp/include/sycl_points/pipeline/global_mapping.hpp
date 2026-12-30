@@ -33,6 +33,28 @@
 namespace sycl_points {
 namespace pipeline {
 
+/// @brief Reason that triggered starting a new submap.
+enum class SubmapRestartReason {
+    NONE = 0,
+    CAPACITY,
+    DISTANCE,
+    ROTATION,
+};
+
+inline const char* to_string(const SubmapRestartReason reason) {
+    switch (reason) {
+        case SubmapRestartReason::NONE:
+            return "none";
+        case SubmapRestartReason::CAPACITY:
+            return "capacity";
+        case SubmapRestartReason::DISTANCE:
+            return "distance";
+        case SubmapRestartReason::ROTATION:
+            return "rotation";
+    }
+    return "none";
+}
+
 /// @brief Parameters of the global mapping backend.
 struct GlobalMappingParams {
     /// @brief Voxel size of the stored submaps in meters.
@@ -45,8 +67,17 @@ struct GlobalMappingParams {
     bool free_space_existing_only = false;
     /// @brief Enable frame-age based voxel pruning. Disabled for stored submaps.
     bool voxel_pruning_enabled = false;
-    /// @brief Stored voxel count (occupied and free-space) of the current submap that starts the next one.
+    /// @brief Stored voxel count (occupied and free-space) of the current submap that starts the next one (fallback).
     size_t submap_restart_load_capacity = 960000U;
+    /// @brief Ratio multiplied by the EMA-smoothed scan range (p75) to set the adaptive restart distance
+    ///        (`<= 0` disables adaptive distance restart).
+    float submap_restart_range_ratio = 0.5f;
+    /// @brief Lower clamp [m] for the adaptive distance restart threshold.
+    float submap_restart_min_distance = 3.0f;
+    /// @brief Upper clamp [m] for the adaptive distance restart threshold.
+    float submap_restart_max_distance = 25.0f;
+    /// @brief Cumulative rotation [deg] within the active submap that starts the next one (`<= 0` disables).
+    float submap_restart_max_rotation_deg = 90.0f;
     /// @brief Number of scans inserted into both the old and the new submap.
     size_t overlap_frames = 10U;
     /// @brief Voxel size used to build the lightweight clouds for submap registration.
@@ -107,6 +138,11 @@ struct SubmapRecord {
     double first_stamp = 0.0;
     double last_stamp = 0.0;
     size_t num_points = 0U;
+    float travel_distance = 0.0f;
+    float rotation_deg = 0.0f;
+    float scene_range = 0.0f;
+    float restart_distance_threshold = 0.0f;
+    SubmapRestartReason restart_reason = SubmapRestartReason::NONE;
     /// @brief Finalized submap point cloud in the submap local frame. Null until finalized.
     PointCloudShared::ConstPtr cloud = nullptr;
     /// @brief Lazily prepared cloud used for registration (aliases `cloud` when registration_voxel_size <= voxel_size).
@@ -709,6 +745,35 @@ private:
         if (this->params_.submap_restart_load_capacity == 0U) {
             throw std::invalid_argument("GlobalMappingParams::submap_restart_load_capacity must be positive");
         }
+        if (!std::isfinite(this->params_.submap_restart_range_ratio) ||
+            this->params_.submap_restart_range_ratio < 0.0f) {
+            throw std::invalid_argument("GlobalMappingParams::submap_restart_range_ratio must be finite and non-negative");
+        }
+        if (!std::isfinite(this->params_.submap_restart_min_distance) ||
+            this->params_.submap_restart_min_distance < 0.0f) {
+            throw std::invalid_argument(
+                "GlobalMappingParams::submap_restart_min_distance must be finite and non-negative");
+        }
+        if (!std::isfinite(this->params_.submap_restart_max_distance) ||
+            this->params_.submap_restart_max_distance < 0.0f) {
+            throw std::invalid_argument(
+                "GlobalMappingParams::submap_restart_max_distance must be finite and non-negative");
+        }
+        if (this->params_.submap_restart_range_ratio > 0.0f) {
+            if (this->params_.submap_restart_max_distance <= 0.0f) {
+                throw std::invalid_argument(
+                    "GlobalMappingParams::submap_restart_max_distance must be positive when range_ratio > 0");
+            }
+            if (this->params_.submap_restart_min_distance > this->params_.submap_restart_max_distance) {
+                throw std::invalid_argument(
+                    "GlobalMappingParams::submap_restart_min_distance must be <= max_distance");
+            }
+        }
+        if (!std::isfinite(this->params_.submap_restart_max_rotation_deg) ||
+            this->params_.submap_restart_max_rotation_deg < 0.0f) {
+            throw std::invalid_argument(
+                "GlobalMappingParams::submap_restart_max_rotation_deg must be finite and non-negative");
+        }
         if (this->params_.covariance_neighbor_num < 4U) {
             throw std::invalid_argument("GlobalMappingParams::covariance_neighbor_num must be at least 4");
         }
@@ -775,6 +840,8 @@ private:
 
     /// @brief Apply scan-level preprocessing (L-infinity box filter or finite-point filtering).
     void preprocess_scan(PointCloudShared& cloud) {
+        this->scan_ranges_.clear();
+        this->last_scan_range_ = 0.0f;
         const size_t N = cloud.size();
         if (N == 0U) {
             return;
@@ -788,6 +855,7 @@ private:
         const auto& box = this->params_.scan_box_filter;
         double max_offset = 0.0;
 
+        this->scan_ranges_.reserve(N);
         this->queue_.set_accessed_by_host(cloud.points_ptr(), N);
         if (has_rgb) {
             this->queue_.set_accessed_by_host(cloud.rgb_ptr(), N);
@@ -808,6 +876,7 @@ private:
                     continue;
                 }
             }
+            this->scan_ranges_.push_back(point.head<3>().norm());
             if (write != i) {
                 (*cloud.points)[write] = point;
                 if (has_rgb) {
@@ -838,6 +907,14 @@ private:
         }
         if (has_intensity) {
             this->queue_.clear_accessed_by_host(cloud.intensities_ptr(), N);
+        }
+
+        if (!this->scan_ranges_.empty()) {
+            const size_t idx =
+                std::min((3U * this->scan_ranges_.size()) / 4U, this->scan_ranges_.size() - 1U);
+            auto nth = this->scan_ranges_.begin() + static_cast<std::ptrdiff_t>(idx);
+            std::nth_element(this->scan_ranges_.begin(), nth, this->scan_ranges_.end());
+            this->last_scan_range_ = *nth;
         }
 
         cloud.resize_points(write);
@@ -891,6 +968,8 @@ private:
         this->active_map_ = this->map_a_.get();
         this->active_id_ = 0U;
         this->active_map_->add_point_cloud(scan_cloud, Eigen::Isometry3f::Identity());
+        this->update_scene_range_ema(this->last_scan_range_, stamp);
+        this->reset_active_metrics(T_odom_lidar);
     }
 
     void insert_into_active(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
@@ -901,6 +980,8 @@ private:
         auto& record = this->submaps_[this->active_id_];
         record.last_sequence = sequence;
         record.last_stamp = stamp;
+        this->update_scene_range_ema(this->last_scan_range_, stamp);
+        this->update_active_metrics(T_odom_lidar);
     }
 
     void insert_into_old(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
@@ -913,16 +994,98 @@ private:
         record.last_stamp = stamp;
     }
 
+    float current_scene_range() const { return this->has_scene_range_ema_ ? this->scene_range_ema_ : 0.0f; }
+
+    void update_scene_range_ema(const float scan_range, const double stamp) {
+        if (!(scan_range > 0.0f) || !std::isfinite(scan_range)) {
+            return;
+        }
+        if (!this->has_scene_range_ema_) {
+            this->scene_range_ema_ = scan_range;
+            this->has_scene_range_ema_ = true;
+            this->last_scene_range_stamp_ = stamp;
+            return;
+        }
+        const double raw_dt = stamp - this->last_scene_range_stamp_;
+        const float dt = (std::isfinite(raw_dt) && raw_dt > 0.0) ? static_cast<float>(raw_dt) : kSceneRangeEmaFallbackDtSec;
+        const float alpha = 1.0f - std::exp(-dt / kSceneRangeEmaTimeConstantSec);
+        this->scene_range_ema_ += alpha * (scan_range - this->scene_range_ema_);
+        if (std::isfinite(stamp) && stamp > this->last_scene_range_stamp_) {
+            this->last_scene_range_stamp_ = stamp;
+        }
+    }
+
+    float current_adaptive_restart_distance() const {
+        if (this->params_.submap_restart_range_ratio <= 0.0f) {
+            return 0.0f;
+        }
+        return std::clamp(this->current_scene_range() * this->params_.submap_restart_range_ratio,
+                          this->params_.submap_restart_min_distance, this->params_.submap_restart_max_distance);
+    }
+
+    void sync_active_record_metrics() {
+        if (this->active_id_ >= this->submaps_.size()) {
+            return;
+        }
+        auto& record = this->submaps_[this->active_id_];
+        record.travel_distance = this->active_travel_distance_;
+        record.rotation_deg = this->active_rotation_deg_;
+        record.scene_range = this->current_scene_range();
+        record.restart_distance_threshold = this->current_adaptive_restart_distance();
+    }
+
+    void reset_active_metrics(const Eigen::Isometry3f& T_odom_lidar) {
+        this->active_last_pose_ = T_odom_lidar;
+        this->has_active_last_pose_ = true;
+        this->active_travel_distance_ = 0.0f;
+        this->active_rotation_deg_ = 0.0f;
+        this->sync_active_record_metrics();
+    }
+
+    void update_active_metrics(const Eigen::Isometry3f& T_odom_lidar) {
+        constexpr float kRadToDeg = 57.29577951308232f;
+        if (this->has_active_last_pose_) {
+            const Eigen::Isometry3f delta = this->active_last_pose_.inverse() * T_odom_lidar;
+            this->active_travel_distance_ += delta.translation().norm();
+            this->active_rotation_deg_ += std::abs(Eigen::AngleAxisf(delta.rotation()).angle()) * kRadToDeg;
+        }
+        this->active_last_pose_ = T_odom_lidar;
+        this->has_active_last_pose_ = true;
+        this->sync_active_record_metrics();
+    }
+
+    SubmapRestartReason check_submap_restart_reason() const {
+        if (this->active_map_ == nullptr) {
+            return SubmapRestartReason::NONE;
+        }
+        const auto stats = this->active_map_->storage_stats();
+        if (stats.num_voxels >= this->params_.submap_restart_load_capacity) {
+            return SubmapRestartReason::CAPACITY;
+        }
+        const float dist_thresh = this->current_adaptive_restart_distance();
+        if (dist_thresh > 0.0f && this->active_travel_distance_ >= dist_thresh) {
+            return SubmapRestartReason::DISTANCE;
+        }
+        if (this->params_.submap_restart_max_rotation_deg > 0.0f &&
+            this->active_rotation_deg_ >= this->params_.submap_restart_max_rotation_deg) {
+            return SubmapRestartReason::ROTATION;
+        }
+        return SubmapRestartReason::NONE;
+    }
+
     void maybe_start_next_submap(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
                                  const uint64_t sequence, const double stamp) {
         if (this->overlap_frames_left_ > 0U || this->standby_map_ == nullptr) {
             return;
         }
 
-        const auto stats = this->active_map_->storage_stats();
-        if (stats.num_voxels < this->params_.submap_restart_load_capacity) {
+        const SubmapRestartReason reason = this->check_submap_restart_reason();
+        if (reason == SubmapRestartReason::NONE) {
             return;
         }
+
+        this->submaps_[this->active_id_].restart_reason = reason;
+        this->sync_active_record_metrics();
 
         // The starting scan is inserted into both maps so that the overlap is guaranteed.
         this->old_map_ = this->active_map_;
@@ -948,6 +1111,7 @@ private:
 
         this->active_id_ = record.id;
         this->active_map_->add_point_cloud(scan_cloud, Eigen::Isometry3f::Identity());
+        this->reset_active_metrics(T_odom_lidar);
         this->overlap_frames_left_ = this->params_.overlap_frames;
 
         if (this->overlap_frames_left_ == 0U) {
@@ -1323,6 +1487,11 @@ private:
         json << "  \"first_stamp\": " << record.first_stamp << ",\n";
         json << "  \"last_stamp\": " << record.last_stamp << ",\n";
         json << "  \"num_points\": " << record.num_points << ",\n";
+        json << "  \"travel_distance\": " << record.travel_distance << ",\n";
+        json << "  \"rotation_deg\": " << record.rotation_deg << ",\n";
+        json << "  \"scene_range\": " << record.scene_range << ",\n";
+        json << "  \"restart_distance_threshold\": " << record.restart_distance_threshold << ",\n";
+        json << "  \"restart_reason\": \"" << to_string(record.restart_reason) << "\",\n";
         this->write_matrix(json, "T_odom_S", T_odom);
         this->write_matrix(json, "T_map_S", T_map);
         json << "  \"edges\": [";
@@ -1480,6 +1649,19 @@ private:
     size_t active_id_ = 0U;
     size_t old_id_ = 0U;
     size_t overlap_frames_left_ = 0U;
+
+    std::vector<float> scan_ranges_;
+    float last_scan_range_ = 0.0f;
+    Eigen::Isometry3f active_last_pose_ = Eigen::Isometry3f::Identity();
+    bool has_active_last_pose_ = false;
+    float active_travel_distance_ = 0.0f;
+    float active_rotation_deg_ = 0.0f;
+    float scene_range_ema_ = 0.0f;
+    bool has_scene_range_ema_ = false;
+    double last_scene_range_stamp_ = 0.0;
+
+    static constexpr float kSceneRangeEmaTimeConstantSec = 2.0f;  // [s]
+    static constexpr float kSceneRangeEmaFallbackDtSec = 0.1f;     // [s] used when stamp delta <= 0
 
     std::vector<SubmapRecord> submaps_;
     std::vector<MappingEdge> edges_;

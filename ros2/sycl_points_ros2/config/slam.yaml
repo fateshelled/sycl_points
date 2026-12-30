@@ -32,12 +32,17 @@ global_mapping:
     backend/scan/preprocess/box_filter/max: 30.0  # [m] max L-infinity distance from LiDAR origin
 
     # Segment submap storage (OccupancyGridMap).
-    # A new submap starts when the active submap's voxel count reaches restart_load_capacity.
-    backend/submap/voxel_size: 0.2               # [m] base resolution; set output_voxel_size and registration/voxel_size >= this
-    backend/submap/initial_capacity: 240007      # initial hash table capacity per working submap
+    # A new submap starts when cumulative travel distance reaches clamp(range_ratio * scene_range_p75, min, max),
+    # cumulative rotation reaches restart_max_rotation_deg, or voxel count reaches restart_load_capacity (fallback).
+    backend/submap/voxel_size: 0.2                # [m] base resolution; set output_voxel_size and registration/voxel_size >= this
+    backend/submap/initial_capacity: 240007       # initial hash table capacity per working submap
     backend/submap/free_space_updates: true       # raycast free-space updates to clear dynamic objects
     backend/submap/free_space_existing_only: true # only decrement already-hit voxels (skips empty cell insertion)
-    backend/submap/restart_load_capacity: 120000  # stored voxel count (occupied + free) triggering the next submap
+    backend/submap/restart_range_ratio: 0.5       # adaptive restart distance = clamp(ratio * scene_range_p75, min, max); <= 0 disables
+    backend/submap/restart_min_distance: 3.0      # [m] lower clamp for adaptive restart distance
+    backend/submap/restart_max_distance: 25.0     # [m] upper clamp for adaptive restart distance
+    backend/submap/restart_max_rotation_deg: 90.0 # [deg] cumulative rotation triggering the next submap (<= 0 disables)
+    backend/submap/restart_load_capacity: 120000  # fallback stored voxel count (occupied + free) triggering the next submap
     backend/submap/overlap_frames: 10             # scans inserted into both old and new submaps to ensure overlap for adjacent GICP
 
     # Per-point covariance estimation on incoming scans (used by submap GICP).
@@ -74,7 +79,7 @@ global_mapping:
     backend/loop/branch_and_bound/min_resolution: 0.8         # [m] finest BnB grid resolution
     backend/loop/branch_and_bound/max_level: 3                # BnB pyramid depth (top res = min_res * factor^max_level)
     backend/loop/branch_and_bound/branch_factor: 2            # BnB spatial branching factor per axis
-    backend/loop/branch_and_bound/score_threshold_ratio: 0.6  # min BnB occupied-hit ratio [0, 1]
+    backend/loop/branch_and_bound/score_threshold_ratio: 0.8  # min BnB occupied-hit ratio [0, 1]
     backend/loop/branch_and_bound/score_batch_size: 4000      # candidate transforms scored per SYCL kernel launch
     backend/loop/branch_and_bound/search_translation/x: 10.0  # [m] +/- x half-width around initial guess
     backend/loop/branch_and_bound/search_translation/y: 10.0  # [m] +/- y half-width around initial guess

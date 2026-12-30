@@ -694,3 +694,293 @@ TEST(GlobalMappingTest, RejectsInvalidMultiHopAdjacentParams) {
         FAIL() << "SYCL exception caught: " << e.what();
     }
 }
+
+namespace {
+
+std::vector<Eigen::Vector3f> MakeShellScene(const float radius) {
+    // 20 points arranged around the sensor at a fixed range so p75 == radius.
+    std::vector<Eigen::Vector3f> positions;
+    positions.reserve(20);
+    for (int i = 0; i < 20; ++i) {
+        const float angle = (2.0f * static_cast<float>(M_PI) * static_cast<float>(i)) / 20.0f;
+        positions.emplace_back(radius * std::cos(angle), radius * std::sin(angle), 0.1f * static_cast<float>(i % 4));
+    }
+    return positions;
+}
+
+}  // namespace
+
+TEST(GlobalMappingTest, AdaptiveDistanceRestartScalesWithSceneRange) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        auto make_params = []() {
+            auto params = MakeTestParams();
+            params.scan_box_filter.enable = false;
+            params.submap_restart_load_capacity = 1000000U;
+            params.submap_restart_range_ratio = 0.5f;
+            params.submap_restart_min_distance = 1.0f;
+            params.submap_restart_max_distance = 25.0f;
+            params.submap_restart_max_rotation_deg = 0.0f;
+            params.overlap_frames = 0U;
+            return params;
+        };
+
+        // Indoor-like scene: p75 ~= 4 m -> adaptive threshold ~= 2 m.
+        sycl_points::pipeline::GlobalMapping indoor(queue, make_params());
+        for (int i = 0; i < 10; ++i) {
+            auto cloud = MakePointCloud(queue, MakeShellScene(4.0f));
+            Eigen::Isometry3f T_odom = Eigen::Isometry3f::Identity();
+            T_odom.translation().x() = 1.0f * static_cast<float>(i);
+            indoor.add_scan(cloud, T_odom, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        ASSERT_GE(indoor.submaps().size(), 2U);
+        EXPECT_EQ(indoor.submaps()[0].restart_reason, sycl_points::pipeline::SubmapRestartReason::DISTANCE);
+        EXPECT_NEAR(indoor.submaps()[0].scene_range, 4.0f, 0.2f);
+        EXPECT_NEAR(indoor.submaps()[0].restart_distance_threshold, 2.0f, 0.2f);
+        EXPECT_GE(indoor.submaps()[0].travel_distance, indoor.submaps()[0].restart_distance_threshold - 1e-3f);
+
+        // Outdoor-like scene: p75 ~= 24 m -> adaptive threshold ~= 12 m.
+        sycl_points::pipeline::GlobalMapping outdoor(queue, make_params());
+        for (int i = 0; i < 10; ++i) {
+            auto cloud = MakePointCloud(queue, MakeShellScene(24.0f));
+            Eigen::Isometry3f T_odom = Eigen::Isometry3f::Identity();
+            T_odom.translation().x() = 1.0f * static_cast<float>(i);
+            outdoor.add_scan(cloud, T_odom, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        EXPECT_EQ(outdoor.submaps().size(), 1U);
+        EXPECT_NEAR(outdoor.submaps()[0].scene_range, 24.0f, 0.5f);
+        EXPECT_NEAR(outdoor.submaps()[0].restart_distance_threshold, 12.0f, 0.3f);
+
+        for (int i = 10; i < 15; ++i) {
+            auto cloud = MakePointCloud(queue, MakeShellScene(24.0f));
+            Eigen::Isometry3f T_odom = Eigen::Isometry3f::Identity();
+            T_odom.translation().x() = 1.0f * static_cast<float>(i);
+            outdoor.add_scan(cloud, T_odom, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        ASSERT_GE(outdoor.submaps().size(), 2U);
+        EXPECT_EQ(outdoor.submaps()[0].restart_reason, sycl_points::pipeline::SubmapRestartReason::DISTANCE);
+        EXPECT_GT(outdoor.submaps()[0].travel_distance, indoor.submaps()[0].travel_distance);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(GlobalMappingTest, AdaptiveDistanceRestartRespectsMinAndMaxClamps) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        auto params = MakeTestParams();
+        params.scan_box_filter.enable = false;
+        params.submap_restart_load_capacity = 1000000U;
+        params.submap_restart_range_ratio = 0.5f;
+        params.submap_restart_min_distance = 3.0f;
+        params.submap_restart_max_distance = 6.0f;
+        params.submap_restart_max_rotation_deg = 0.0f;
+        params.overlap_frames = 0U;
+
+        // Very narrow scene (radius=1 m, ratio*range=0.5 m) clamps to min_distance=3.0 m.
+        sycl_points::pipeline::GlobalMapping narrow(queue, params);
+        for (int i = 0; i < 6; ++i) {
+            auto cloud = MakePointCloud(queue, MakeShellScene(1.0f));
+            Eigen::Isometry3f T_odom = Eigen::Isometry3f::Identity();
+            T_odom.translation().x() = 1.0f * static_cast<float>(i);
+            narrow.add_scan(cloud, T_odom, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        ASSERT_GE(narrow.submaps().size(), 2U);
+        EXPECT_EQ(narrow.submaps()[0].restart_reason, sycl_points::pipeline::SubmapRestartReason::DISTANCE);
+        EXPECT_FLOAT_EQ(narrow.submaps()[0].restart_distance_threshold, 3.0f);
+        EXPECT_NEAR(narrow.submaps()[0].travel_distance, 3.0f, 1e-3f);
+
+        // Very wide scene (radius=40 m, ratio*range=20 m) clamps to max_distance=6.0 m.
+        sycl_points::pipeline::GlobalMapping wide(queue, params);
+        for (int i = 0; i < 8; ++i) {
+            auto cloud = MakePointCloud(queue, MakeShellScene(40.0f));
+            Eigen::Isometry3f T_odom = Eigen::Isometry3f::Identity();
+            T_odom.translation().x() = 1.0f * static_cast<float>(i);
+            wide.add_scan(cloud, T_odom, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        ASSERT_GE(wide.submaps().size(), 2U);
+        EXPECT_EQ(wide.submaps()[0].restart_reason, sycl_points::pipeline::SubmapRestartReason::DISTANCE);
+        EXPECT_FLOAT_EQ(wide.submaps()[0].restart_distance_threshold, 6.0f);
+        EXPECT_NEAR(wide.submaps()[0].travel_distance, 6.0f, 1e-3f);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(GlobalMappingTest, RotationRestartSplitsSubmapAndCanBeDisabled) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        auto params = MakeTestParams();
+        params.scan_box_filter.enable = false;
+        params.submap_restart_load_capacity = 1000000U;
+        params.submap_restart_range_ratio = 0.0f;
+        params.submap_restart_max_rotation_deg = 60.0f;
+        params.overlap_frames = 0U;
+
+        sycl_points::pipeline::GlobalMapping mapping(queue, params);
+        constexpr float kDegToRad = static_cast<float>(M_PI) / 180.0f;
+        for (int i = 0; i < 5; ++i) {
+            auto cloud = MakePointCloud(queue, MakeShellScene(5.0f));
+            Eigen::Isometry3f T_odom = Eigen::Isometry3f::Identity();
+            T_odom.linear() = Eigen::AngleAxisf(20.0f * static_cast<float>(i) * kDegToRad, Eigen::Vector3f::UnitZ())
+                                  .toRotationMatrix();
+            mapping.add_scan(cloud, T_odom, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        ASSERT_GE(mapping.submaps().size(), 2U);
+        EXPECT_EQ(mapping.submaps()[0].restart_reason, sycl_points::pipeline::SubmapRestartReason::ROTATION);
+        EXPECT_NEAR(mapping.submaps()[0].rotation_deg, 60.0f, 0.5f);
+
+        // With rotation trigger disabled (0.0f), pure rotation must not split the submap.
+        params.submap_restart_max_rotation_deg = 0.0f;
+        sycl_points::pipeline::GlobalMapping disabled(queue, params);
+        for (int i = 0; i < 8; ++i) {
+            auto cloud = MakePointCloud(queue, MakeShellScene(5.0f));
+            Eigen::Isometry3f T_odom = Eigen::Isometry3f::Identity();
+            T_odom.linear() = Eigen::AngleAxisf(20.0f * static_cast<float>(i) * kDegToRad, Eigen::Vector3f::UnitZ())
+                                  .toRotationMatrix();
+            disabled.add_scan(cloud, T_odom, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        EXPECT_EQ(disabled.submaps().size(), 1U);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(GlobalMappingTest, CapacityFallbackSplitsSubmapWhenMotionTriggersDisabled) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        auto params = MakeTestParams();
+        params.submap_restart_load_capacity = 150U;
+        params.submap_restart_range_ratio = 0.0f;
+        params.submap_restart_max_rotation_deg = 0.0f;
+        params.overlap_frames = 2U;
+
+        sycl_points::pipeline::GlobalMapping mapping(queue, params);
+        for (int i = 0; i < 6; ++i) {
+            auto cloud = MakePointCloud(queue, MakeScene(0.5f * static_cast<float>(i)));
+            Eigen::Isometry3f T_odom = Eigen::Isometry3f::Identity();
+            T_odom.translation() = Eigen::Vector3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
+            mapping.add_scan(cloud, T_odom, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        ASSERT_GE(mapping.submaps().size(), 2U);
+        EXPECT_EQ(mapping.submaps()[0].restart_reason, sycl_points::pipeline::SubmapRestartReason::CAPACITY);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(GlobalMappingTest, RejectsInvalidSubmapRestartParams) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        {
+            auto params = MakeTestParams();
+            params.submap_restart_range_ratio = -0.1f;
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+        {
+            auto params = MakeTestParams();
+            params.submap_restart_range_ratio = std::numeric_limits<float>::quiet_NaN();
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+        {
+            auto params = MakeTestParams();
+            params.submap_restart_min_distance = -1.0f;
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+        {
+            auto params = MakeTestParams();
+            params.submap_restart_max_distance = -1.0f;
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+        {
+            auto params = MakeTestParams();
+            params.submap_restart_range_ratio = 0.5f;
+            params.submap_restart_min_distance = 0.0f;
+            params.submap_restart_max_distance = 0.0f;
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+        {
+            auto params = MakeTestParams();
+            params.submap_restart_range_ratio = 0.5f;
+            params.submap_restart_min_distance = 10.0f;
+            params.submap_restart_max_distance = 5.0f;
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+        {
+            auto params = MakeTestParams();
+            params.submap_restart_max_rotation_deg = -10.0f;
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+        {
+            auto params = MakeTestParams();
+            params.submap_restart_max_rotation_deg = std::numeric_limits<float>::infinity();
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(GlobalMappingTest, AdaptiveDistanceRestartSmoothsSceneRangeAcrossSubmaps) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        auto params = MakeTestParams();
+        params.scan_box_filter.enable = false;
+        params.submap_restart_load_capacity = 1000000U;
+        params.submap_restart_range_ratio = 0.5f;
+        params.submap_restart_min_distance = 1.0f;
+        params.submap_restart_max_distance = 25.0f;
+        params.submap_restart_max_rotation_deg = 0.0f;
+        params.overlap_frames = 0U;
+
+        sycl_points::pipeline::GlobalMapping mapping(queue, params);
+
+        // Start in a narrow scene (4 m) so submap 0 splits at ~2 m.
+        for (int i = 0; i < 3; ++i) {
+            auto cloud = MakePointCloud(queue, MakeShellScene(4.0f));
+            Eigen::Isometry3f T_odom = Eigen::Isometry3f::Identity();
+            T_odom.translation().x() = 1.0f * static_cast<float>(i);
+            mapping.add_scan(cloud, T_odom, static_cast<uint64_t>(i), 1.0 + 0.2 * i);
+        }
+        ASSERT_EQ(mapping.submaps().size(), 2U);
+        EXPECT_EQ(mapping.submaps()[0].restart_reason, sycl_points::pipeline::SubmapRestartReason::DISTANCE);
+        EXPECT_NEAR(mapping.submaps()[0].scene_range, 4.0f, 0.2f);
+        EXPECT_NEAR(mapping.submaps()[1].scene_range, 4.0f, 0.2f);
+
+        // Switch immediately to a wide scene (24 m) at dt = 0.2 s.
+        // The first scan must not jump straight to 24 m because the EMA persists across submaps.
+        auto first_wide = MakePointCloud(queue, MakeShellScene(24.0f));
+        Eigen::Isometry3f T_odom = Eigen::Isometry3f::Identity();
+        T_odom.translation().x() = 3.0f;
+        mapping.add_scan(first_wide, T_odom, 3U, 1.6);
+        EXPECT_GT(mapping.submaps()[1].scene_range, 4.5f);
+        EXPECT_LT(mapping.submaps()[1].scene_range, 10.0f);
+
+        // Feed several seconds of wide scans (dt = 0.2 s -> 25 scans = 5 s, ~2.5 time constants).
+        // The EMA should move close to 24 m and raise the adaptive restart distance threshold accordingly.
+        for (int i = 4; i < 29; ++i) {
+            auto cloud = MakePointCloud(queue, MakeShellScene(24.0f));
+            Eigen::Isometry3f pose = Eigen::Isometry3f::Identity();
+            pose.translation().x() = 3.0f + 0.1f * static_cast<float>(i - 3);
+            mapping.add_scan(cloud, pose, static_cast<uint64_t>(i), 1.0 + 0.2 * i);
+        }
+        const auto& latest = mapping.submaps().back();
+        EXPECT_GT(latest.scene_range, 20.0f);
+        EXPECT_LE(latest.scene_range, 24.5f);
+        EXPECT_GT(latest.restart_distance_threshold, 10.0f);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}

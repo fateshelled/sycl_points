@@ -297,6 +297,14 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
         "backend/submap/initial_capacity", static_cast<int64_t>(params.mapping.initial_capacity));
     const int64_t restart_load_capacity = node->declare_parameter<int64_t>(
         "backend/submap/restart_load_capacity", static_cast<int64_t>(params.mapping.submap_restart_load_capacity));
+    params.mapping.submap_restart_range_ratio = static_cast<float>(node->declare_parameter<double>(
+        "backend/submap/restart_range_ratio", params.mapping.submap_restart_range_ratio));
+    params.mapping.submap_restart_min_distance = static_cast<float>(node->declare_parameter<double>(
+        "backend/submap/restart_min_distance", params.mapping.submap_restart_min_distance));
+    params.mapping.submap_restart_max_distance = static_cast<float>(node->declare_parameter<double>(
+        "backend/submap/restart_max_distance", params.mapping.submap_restart_max_distance));
+    params.mapping.submap_restart_max_rotation_deg = static_cast<float>(node->declare_parameter<double>(
+        "backend/submap/restart_max_rotation_deg", params.mapping.submap_restart_max_rotation_deg));
     const int64_t overlap_frames = node->declare_parameter<int64_t>(
         "backend/submap/overlap_frames", static_cast<int64_t>(params.mapping.overlap_frames));
     const int64_t covariance_neighbor_num = node->declare_parameter<int64_t>(
@@ -436,11 +444,17 @@ public:
 
         RCLCPP_INFO(this->get_logger(),
                     "Global mapping backend: frontend=%s topic=%s lidar_frame=%s voxel=%.3f "
-                    "box_filter=%s[%.2f, %.2f] device=%s (%s/%s)",
+                    "box_filter=%s[%.2f, %.2f] restart[range_ratio=%.2f dist=[%.1f, %.1f]m rot=%.1fdeg cap=%zu] "
+                    "device=%s (%s/%s)",
                     this->parameters_.frontend.c_str(), this->parameters_.topic.c_str(),
                     this->parameters_.lidar_frame_id.c_str(), this->parameters_.mapping.voxel_size,
                     this->parameters_.mapping.scan_box_filter.enable ? "on" : "off",
                     this->parameters_.mapping.scan_box_filter.min, this->parameters_.mapping.scan_box_filter.max,
+                    this->parameters_.mapping.submap_restart_range_ratio,
+                    this->parameters_.mapping.submap_restart_min_distance,
+                    this->parameters_.mapping.submap_restart_max_distance,
+                    this->parameters_.mapping.submap_restart_max_rotation_deg,
+                    this->parameters_.mapping.submap_restart_load_capacity,
                     device.get_info<sycl::info::device::name>().c_str(), this->parameters_.device_vendor.c_str(),
                     this->parameters_.device_type.c_str());
         if (this->parameters_.mapping.loop_closure.enable && this->loop_queue_.has_value()) {
@@ -791,6 +805,17 @@ private:
             this->mapping_->add_scan_in_place(*this->scan_cloud_, T_odom_lidar, msg.sequence, scan_stamp);
             ++this->log_.processed;
             if (this->mapping_->finalized_submap_count() > finalized_before) {
+                const auto& submaps = this->mapping_->submaps();
+                for (size_t i = finalized_before; i < submaps.size(); ++i) {
+                    if (submaps[i].finalized) {
+                        const auto& s = submaps[i];
+                        RCLCPP_INFO(this->get_logger(),
+                                    "Submap %zu finalized: reason=%s dist=%.2fm (thr=%.2fm) rot=%.1fdeg "
+                                    "range=%.2fm pts=%zu",
+                                    s.id, pipeline::to_string(s.restart_reason), s.travel_distance,
+                                    s.restart_distance_threshold, s.rotation_deg, s.scene_range, s.num_points);
+                    }
+                }
                 this->log_graph_status("Submap finalized");
             }
             if (this->mapping_->edges().size() > edges_before) {
