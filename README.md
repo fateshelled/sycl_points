@@ -4,22 +4,19 @@
 
 `sycl_points` is a C++ header-only library for point cloud processing. It uses SYCL to accelerate operations.
 
-- [sycl\_points](#sycl_points)
-  - [Overview](#overview)
-    - [Key features](#key-features)
-    - [Supported devices](#supported-devices)
-  - [Requirements](#requirements)
-    - [Install dependencies](#install-dependencies)
-      - [Eigen and GTest](#eigen-and-gtest)
-      - [oneAPI DPC++](#oneapi-dpc)
-      - [Intel oneAPI for NVIDIA GPUs (optional)](#intel-oneapi-for-nvidia-gpus-optional)
-      - [Intel GPU driver (optional)](#intel-gpu-driver-optional)
-      - [AdaptiveCpp](#adaptivecpp)
-  - [Build and run example](#build-and-run-example)
-    - [Intel oneAPI DPC++ (default)](#intel-oneapi-dpc-default)
-    - [AdaptiveCpp](#adaptivecpp-1)
-  - [References](#references)
-  - [License](#license)
+## Table of Contents
+
+- [Overview](#overview)
+  - [Key features](#key-features)
+  - [Supported devices](#supported-devices)
+- [Requirements](#requirements)
+  - [Install dependencies](#install-dependencies)
+- [Build and run example](#build-and-run-example)
+  - [Intel oneAPI DPC++ (default)](#intel-oneapi-dpc-default)
+  - [AdaptiveCpp](#adaptivecpp-1)
+- [ROS 2](#ros-2)
+- [References](#references)
+- [License](#license)
 
 ## Overview
 
@@ -205,6 +202,13 @@ CUDA_VISIBLE_DEVICES=0 ./example_registration
 > **NOTE:** If you change `SYCL_IMPL` or `ACPP_TARGETS`, use a new build directory or delete `CMakeCache.txt`. \
 > CMake keeps the selected compiler and targets in its cache. \
 > If you test more than one configuration, use a separate directory for each configuration (for example, `build_omp` and `build_cuda`).
+
+## ROS 2
+
+The `ros2/sycl_points_ros2` package provides ROS 2 nodes for LiDAR odometry (LO), LiDAR-inertial odometry (LIO), sliding-window graph odometry, SLAM, and prior map localization.
+See [ros2/sycl_points_ros2/README.md](ros2/sycl_points_ros2/README.md) for build instructions, launch examples, topics, and configuration.
+
+For design background and algorithmic details (Japanese), see [docs/design_philosophy.md](docs/design_philosophy.md).
 
 ## References
 
