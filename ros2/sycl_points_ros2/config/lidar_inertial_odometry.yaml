@@ -305,7 +305,7 @@ lidar_inertial_odometry_node:
     # GN: damped solve only (fastest).
     # LM / DOGLEG: step acceptance on the combined ICP+IMU cost, costing one extra
     #   error-evaluation pass per trial step.
-    registration/optimization_method: GN  # GN, LM, DOGLEG
+    registration/optimization_method: LM  # GN, LM, DOGLEG
     registration/gn/lambda: 1.0e-3
     registration/lm/max_inner_iterations: 5
     registration/lm/lambda_factor: 2.0
