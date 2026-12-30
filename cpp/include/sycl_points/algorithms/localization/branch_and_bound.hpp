@@ -372,15 +372,18 @@ public:
 
                     const auto queue_begin = Clock::now();
                     const uint32_t* host_cnt = this->score_counts_.host_ptr();
+                    uint32_t batch_max_score = 0;
                     for (size_t i = 0; i < num_cands; ++i) {
                         const auto& c = small_expanded[i];
                         const uint32_t sc = host_cnt[i];
+                        batch_max_score = std::max(batch_max_score, sc);
                         if (!is_dominated(sc)) {
                             q_push(sc, level, c.x, c.y, c.z, c.roll, c.pitch, c.yaw);
                             level_profile.queued += 1;
                             profile.queued_candidates += 1;
                         }
                     }
+                    level_profile.max_score = std::max(level_profile.max_score, batch_max_score);
                     profile.flush_queue_ms += elapsed_ms(queue_begin, Clock::now());
                     profile.max_queue_size = std::max(profile.max_queue_size, q_size());
                     level_profile.evaluated += num_cands;
@@ -412,6 +415,7 @@ public:
                     const auto queue_begin = Clock::now();
                     const uint32_t* host_cnt = this->score_counts_.host_ptr();
                     size_t valid_eval_count = 0;
+                    uint32_t batch_max_score = 0;
                     for (size_t b = 0; b < num_blocks; ++b) {
                         const auto& blk = stock[begin + b];
                         const uint32_t* scores = host_cnt + b * 8U;
@@ -421,6 +425,7 @@ public:
                             mask &= static_cast<uint8_t>(mask - 1U);
                             ++valid_eval_count;
                             const uint32_t sc = scores[k];
+                            batch_max_score = std::max(batch_max_score, sc);
                             if (!is_dominated(sc)) {
                                 q_push(sc, level, blk.bx + (k & 1), blk.by + ((k >> 1) & 1), blk.bz + ((k >> 2) & 1),
                                        blk.roll, blk.pitch, blk.yaw);
@@ -429,6 +434,7 @@ public:
                             }
                         }
                     }
+                    level_profile.max_score = std::max(level_profile.max_score, batch_max_score);
                     profile.flush_queue_ms += elapsed_ms(queue_begin, Clock::now());
                     profile.max_queue_size = std::max(profile.max_queue_size, q_size());
                     level_profile.evaluated += valid_eval_count;
@@ -672,6 +678,15 @@ public:
         if (have_leaf) {
             result.inlier = best_score;
             result.score_ratio = static_cast<float>(best_score) / static_cast<float>(scan.size());
+        }
+        for (int level = 0; level <= this->params_.max_level; ++level) {
+            const auto& lp = profile.levels[static_cast<size_t>(level)];
+            if (lp.evaluated > 0U) {
+                result.deepest_evaluated_level = level;
+                result.max_observed_inlier = lp.max_score;
+                result.max_observed_score_ratio = static_cast<float>(lp.max_score) / static_cast<float>(scan.size());
+                break;
+            }
         }
         const bool usable_leaf = have_leaf && best_score > threshold;
         result.converged = usable_leaf && !cancelled && (!result.timed_out || this->params_.accept_best_on_timeout);

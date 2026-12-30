@@ -193,6 +193,10 @@ struct LoopClosureAttempt {
     float candidate_distance = 0.0f;
     float bnb_score_ratio = 0.0f;
     uint32_t bnb_inlier = 0U;
+    float bnb_max_observed_score_ratio = 0.0f;
+    uint32_t bnb_max_observed_inlier = 0U;
+    int bnb_deepest_level = -1;
+    float bnb_score_threshold_ratio = 0.0f;
     bool bnb_converged = false;
     bool bnb_timed_out = false;
     double bnb_elapsed_ms = 0.0;
@@ -428,6 +432,10 @@ public:
                 }
                 attempt.bnb_score_ratio = bnb_res.score_ratio;
                 attempt.bnb_inlier = bnb_res.inlier;
+                attempt.bnb_max_observed_score_ratio = bnb_res.max_observed_score_ratio;
+                attempt.bnb_max_observed_inlier = bnb_res.max_observed_inlier;
+                attempt.bnb_deepest_level = bnb_res.deepest_evaluated_level;
+                attempt.bnb_score_threshold_ratio = this->params_.bnb.score_threshold_ratio;
                 attempt.bnb_converged = bnb_res.converged;
                 attempt.bnb_timed_out = bnb_res.timed_out;
                 attempt.bnb_elapsed_ms = bnb_res.elapsed_ms;

@@ -942,12 +942,23 @@ private:
                                 static_cast<int>(attempt.gicp_converged), attempt.gicp_inlier_ratio,
                                 attempt.gicp_translation_change, attempt.gicp_rotation_change_deg,
                                 attempt.gicp_elapsed_ms);
-                } else {
+                } else if (attempt.bnb_deepest_level >= 0) {
                     RCLCPP_INFO(this->get_logger(),
-                                "Loop candidate %zu -> %zu [%s] dist=%.1fm bnb(score=%.3f inlier=%u timeout=%d %.1fms)",
+                                "Loop candidate %zu -> %zu [%s] dist=%.1fm bnb(score=%.3f inlier=%u max_l%d=%.3f/%u "
+                                "thr=%.3f timeout=%d %.1fms)",
                                 attempt.from, attempt.to, pipeline::to_string(attempt.status),
                                 attempt.candidate_distance, attempt.bnb_score_ratio, attempt.bnb_inlier,
+                                attempt.bnb_deepest_level, attempt.bnb_max_observed_score_ratio,
+                                attempt.bnb_max_observed_inlier, attempt.bnb_score_threshold_ratio,
                                 static_cast<int>(attempt.bnb_timed_out), attempt.bnb_elapsed_ms);
+                } else {
+                    RCLCPP_INFO(this->get_logger(),
+                                "Loop candidate %zu -> %zu [%s] dist=%.1fm bnb(score=%.3f inlier=%u max=none "
+                                "thr=%.3f timeout=%d %.1fms)",
+                                attempt.from, attempt.to, pipeline::to_string(attempt.status),
+                                attempt.candidate_distance, attempt.bnb_score_ratio, attempt.bnb_inlier,
+                                attempt.bnb_score_threshold_ratio, static_cast<int>(attempt.bnb_timed_out),
+                                attempt.bnb_elapsed_ms);
                 }
             }
         }

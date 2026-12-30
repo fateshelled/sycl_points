@@ -451,6 +451,9 @@ TEST_F(LocalizationTest, StopsEarlyWhenCancelled) {
     EXPECT_FALSE(result.converged);
     EXPECT_FALSE(result.timed_out);
     EXPECT_EQ(result.evaluated_candidates, 0U);
+    EXPECT_EQ(result.deepest_evaluated_level, -1);
+    EXPECT_EQ(result.max_observed_inlier, 0U);
+    EXPECT_FLOAT_EQ(result.max_observed_score_ratio, 0.0f);
 }
 
 TEST_F(LocalizationTest, OptimalityGapRatioConvergesWithNoMoreCandidates) {
@@ -522,5 +525,45 @@ TEST_F(LocalizationTest, AcceptBestOnTimeoutReturnsLeafIfFound) {
     } else {
         EXPECT_FALSE(result.converged);
     }
+}
+
+TEST_F(LocalizationTest, RecordsMaxObservedScoreWhenPrunedByThreshold) {
+    const auto points = make_scene(180);
+    std::vector<PointType> target_points;
+    target_points.reserve(points.size());
+    for (size_t i = 0; i < points.size(); ++i) {
+        PointType pt = points[i];
+        if (i % 3 == 0) {
+            pt.x() += 5.0f;
+            pt.y() -= 5.0f;
+        }
+        target_points.push_back(pt);
+    }
+    auto source = make_cloud(this->queue, points);
+    auto target = make_cloud(this->queue, target_points);
+
+    auto p = small_params();
+    p.max_level = 2;
+    p.min_translation = Eigen::Vector3f(-2.0f, -2.0f, -1.0f);
+    p.max_translation = Eigen::Vector3f(2.0f, 2.0f, 1.0f);
+    p.min_rpy = Eigen::Vector3f(0.0f, 0.0f, -0.2f);
+    p.max_rpy = Eigen::Vector3f(0.0f, 0.0f, 0.2f);
+    p.score_threshold_ratio = 0.999f;
+
+    BranchAndBoundLocalizer localizer(this->queue, p);
+    localizer.set_target(target);
+
+    const auto result = localizer.localize(source);
+    EXPECT_FALSE(result.converged);
+    EXPECT_FALSE(result.timed_out);
+    EXPECT_EQ(result.inlier, 0U);
+    EXPECT_FLOAT_EQ(result.score_ratio, 0.0f);
+    ASSERT_GE(result.deepest_evaluated_level, 0);
+    ASSERT_LE(result.deepest_evaluated_level, p.max_level);
+    EXPECT_GT(result.max_observed_inlier, 0U);
+    EXPECT_GT(result.max_observed_score_ratio, 0.0f);
+    EXPECT_LE(result.max_observed_score_ratio, 1.0f);
+    EXPECT_EQ(result.profile.levels[static_cast<size_t>(result.deepest_evaluated_level)].max_score,
+              result.max_observed_inlier);
 }
 }  // namespace

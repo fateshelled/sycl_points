@@ -262,6 +262,43 @@ TEST(LoopClosureTest, RejectsMismatchedGeometry) {
     }
 }
 
+TEST(LoopClosureTest, RecordsMaxObservedBnbScoreOnBnbRejected) {
+    try {
+        sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        const auto cloud_a = make_cpu_cloud_with_cov(queue, make_6dof_room_points());
+        const auto cloud_b = make_cpu_cloud_with_cov(queue, make_alt_room_points());
+
+        auto params = make_test_loop_params();
+        params.min_submap_gap = 2U;
+        params.min_travel_distance = 1.0f;
+        params.bnb.score_threshold_ratio = 0.999f;
+
+        sycl_points::pipeline::LoopClosureDetector detector(queue, params);
+        for (size_t i = 0; i <= 2; ++i) {
+            sycl_points::pipeline::LoopSubmapSnapshot snap;
+            snap.id = i;
+            snap.T_odom_S = Eigen::Isometry3f(Eigen::Translation3f(3.0f * static_cast<float>(i), 0.0f, 0.0f));
+            snap.T_map_S = Eigen::Isometry3f::Identity();
+            snap.registration_cloud = (i == 2U) ? cloud_b : cloud_a;
+            detector.add_submap(std::move(snap));
+        }
+
+        EXPECT_TRUE(detector.detect(2U).empty());
+        const auto& attempts = detector.last_attempts();
+        ASSERT_GE(attempts.size(), 1U);
+        EXPECT_EQ(attempts.front().status, sycl_points::pipeline::LoopClosureAttempt::Status::BNB_REJECTED);
+        EXPECT_FLOAT_EQ(attempts.front().bnb_score_ratio, 0.0f);
+        EXPECT_GE(attempts.front().bnb_deepest_level, 0);
+        EXPECT_GT(attempts.front().bnb_max_observed_inlier, 0U);
+        EXPECT_GT(attempts.front().bnb_max_observed_score_ratio, 0.0f);
+        EXPECT_FLOAT_EQ(attempts.front().bnb_score_threshold_ratio, params.bnb.score_threshold_ratio);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
 TEST(LoopClosureTest, AsynchronousGlobalMappingClosesLoopAndOptimizesPoseGraph) {
     try {
         sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
