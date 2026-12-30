@@ -74,7 +74,12 @@ public:
             throw std::bad_alloc();
         }
         if (this->ptr_ != nullptr && this->size_ > 0) {
-            this->queue_->memcpy(new_ptr, this->ptr_, this->size_ * sizeof(T)).wait_and_throw();
+            try {
+                this->queue_->memcpy(new_ptr, this->ptr_, this->size_ * sizeof(T)).wait_and_throw();
+            } catch (...) {
+                sycl::free(new_ptr, *this->queue_);
+                throw;
+            }
         }
         if (this->ptr_ != nullptr) {
             sycl::free(this->ptr_, *this->queue_);
@@ -123,14 +128,14 @@ public:
 
     /// @brief Asynchronously upload @p count elements from @p host_src (resizing if needed).
     events upload_async(const T* host_src, size_t count, const std::vector<sycl::event>& deps = {}) {
+        if (count > 0 && host_src == nullptr) {
+            throw std::invalid_argument("[DeviceBuffer::upload_async] host_src is null");
+        }
         this->resize(count);
         events out;
         if (count == 0) {
             out.evs = deps;
             return out;
-        }
-        if (host_src == nullptr) {
-            throw std::invalid_argument("[DeviceBuffer::upload_async] host_src is null");
         }
         out += this->queue_->memcpy(this->ptr_, host_src, count * sizeof(T), deps);
         return out;
@@ -349,28 +354,35 @@ private:
         T* new_host_usm = nullptr;
         T* new_dev = nullptr;
 
-        if (this->use_pinned_host_) {
-            new_host_usm = sycl::malloc_host<T>(new_capacity, *this->queue_);
-            if (new_host_usm == nullptr) {
-                throw std::bad_alloc();
-            }
-            if (preserve_host_data && this->host_usm_ptr_ != nullptr && this->size_ > 0) {
-                std::copy_n(this->host_usm_ptr_, this->size_, new_host_usm);
-            }
-        }
-
-        if (!this->zero_copy_) {
-            new_dev = sycl::malloc_device<T>(new_capacity, *this->queue_);
-            if (new_dev == nullptr) {
-                if (new_host_usm != nullptr) {
-                    sycl::free(new_host_usm, *this->queue_);
+        try {
+            if (this->use_pinned_host_) {
+                new_host_usm = sycl::malloc_host<T>(new_capacity, *this->queue_);
+                if (new_host_usm == nullptr) {
+                    throw std::bad_alloc();
                 }
-                throw std::bad_alloc();
+                if (preserve_host_data && this->host_usm_ptr_ != nullptr && this->size_ > 0) {
+                    std::copy_n(this->host_usm_ptr_, this->size_, new_host_usm);
+                }
             }
-        }
 
-        if (!this->use_pinned_host_) {
-            this->host_vec_.resize(new_capacity);
+            if (!this->zero_copy_) {
+                new_dev = sycl::malloc_device<T>(new_capacity, *this->queue_);
+                if (new_dev == nullptr) {
+                    throw std::bad_alloc();
+                }
+            }
+
+            if (!this->use_pinned_host_) {
+                this->host_vec_.resize(new_capacity);
+            }
+        } catch (...) {
+            if (new_dev != nullptr) {
+                sycl::free(new_dev, *this->queue_);
+            }
+            if (new_host_usm != nullptr) {
+                sycl::free(new_host_usm, *this->queue_);
+            }
+            throw;
         }
 
         if (this->device_ptr_ != nullptr && !this->zero_copy_) {

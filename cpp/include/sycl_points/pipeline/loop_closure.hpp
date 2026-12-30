@@ -319,6 +319,9 @@ public:
             if (it != this->submaps_.end()) {
                 it->second.T_map_S = T_map_S;
             }
+            if (this->active_query_.state != QueryState::IDLE && id == this->active_query_.query.id) {
+                this->active_query_.query.T_map_S = T_map_S;
+            }
         }
     }
 

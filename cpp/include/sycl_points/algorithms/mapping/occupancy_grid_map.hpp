@@ -1538,7 +1538,8 @@ private:
                     auto decrement_existing = [=](uint64_t key) {
                         const size_t slot = find_slot_device(key, key_ptr, max_probe, capacity);
                         if (slot != capacity && core_ptr[slot].hit_count > 0U &&
-                            (core_ptr[slot].log_odds > min_log_odds || core_ptr[slot].pending_log_odds > 0.0f)) {
+                            (core_ptr[slot].log_odds > min_log_odds ||
+                             atomic_ref_float(core_ptr[slot].pending_log_odds).load() > 0.0f)) {
                             if (atomic_ref_float(core_ptr[slot].pending_log_odds).fetch_add(log_miss) == 0.0f) {
                                 mark_pending(words, slot);
                             }

@@ -87,6 +87,12 @@ TEST_F(UsmBufferTest, DeviceBufferHandlesZeroSizeAndMove) {
 
     std::vector<float> src = {1.5f, 2.5f, 3.5f};
     buf.upload(src.data(), src.size());
+    const size_t size_before = buf.size();
+    const size_t cap_before = buf.capacity();
+    EXPECT_THROW(buf.upload_async(nullptr, 100), std::invalid_argument);
+    EXPECT_EQ(buf.size(), size_before);
+    EXPECT_EQ(buf.capacity(), cap_before);
+
     DeviceBuffer<float> moved_ctor(std::move(buf));
     EXPECT_TRUE(buf.empty());
     EXPECT_EQ(moved_ctor.size(), src.size());

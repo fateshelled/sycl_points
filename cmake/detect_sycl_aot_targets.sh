@@ -37,7 +37,11 @@ PRINT_CMAKE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --impl)
-      IMPL="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "error: --impl requires a value" >&2
+        exit 1
+      fi
+      IMPL="$2"
       shift 2
       ;;
     --print-cmake)

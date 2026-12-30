@@ -743,3 +743,57 @@ TEST(LoopClosureTest, WorkerFinishCancelClearsActiveQuerySafely) {
         FAIL() << "SYCL exception caught: " << e.what();
     }
 }
+
+TEST(LoopClosureTest, DetectorUpdatePosesSyncsActiveQueryPose) {
+    try {
+        sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        const auto world_pts = make_6dof_room_points();
+        const Eigen::Isometry3f T_true_from_to =
+            Eigen::Translation3f(1.5f, -1.0f, 0.2f) *
+            Eigen::AngleAxisf(0.35f, Eigen::Vector3f::UnitZ());
+        const auto cloud_0 = make_cpu_cloud_with_cov(queue, world_pts, Eigen::Isometry3f::Identity());
+        const auto cloud_5 = make_cpu_cloud_with_cov(queue, world_pts, T_true_from_to.inverse());
+
+        auto params = make_test_loop_params();
+        params.min_submap_gap = 5U;
+
+        sycl_points::pipeline::LoopVerificationParams verification;
+        verification.inlier_ratio_threshold = 0.5f;
+        verification.max_translation_change = 2.0f;
+        verification.max_rotation_change_deg = 15.0f;
+
+        sycl_points::pipeline::LoopClosureDetector detector(queue, params, verification);
+        for (size_t id = 0; id <= 5; ++id) {
+            sycl_points::pipeline::LoopSubmapSnapshot snap;
+            snap.id = id;
+            snap.T_odom_S = Eigen::Isometry3f(Eigen::Translation3f(4.0f * static_cast<float>(id), 0.0f, 0.0f));
+            snap.T_map_S = Eigen::Isometry3f::Identity();
+            snap.registration_cloud = (id == 5U) ? cloud_5 : cloud_0;
+            detector.add_submap(std::move(snap));
+        }
+
+        ASSERT_TRUE(detector.start_query(5U));
+        ASSERT_TRUE(detector.has_active_query());
+
+        // Apply a large common translation shift to both the active query and candidate.
+        // Without syncing active_query_.query.T_map_S, the relative initial pose is off by ~112 m.
+        const Eigen::Isometry3f shifted_pose(Eigen::Translation3f(100.0f, -50.0f, 0.0f));
+        detector.update_poses({{0U, shifted_pose}, {5U, shifted_pose}});
+
+        std::vector<sycl_points::pipeline::LoopClosureDetection> detections;
+        std::vector<sycl_points::pipeline::LoopClosureAttempt> attempts;
+        detector.step_query(std::chrono::milliseconds(0), nullptr, detections, attempts);
+        EXPECT_FALSE(detector.has_active_query());
+
+        ASSERT_EQ(detections.size(), 1U);
+        EXPECT_EQ(detections.front().from, 0U);
+        EXPECT_EQ(detections.front().to, 5U);
+        const Eigen::Isometry3f pose_err = T_true_from_to.inverse() * detections.front().Z;
+        EXPECT_LT(pose_err.translation().norm(), 0.15f);
+        EXPECT_LT(Eigen::AngleAxisf(pose_err.rotation()).angle(), 0.05f);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
