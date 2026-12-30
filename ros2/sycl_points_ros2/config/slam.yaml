@@ -10,6 +10,12 @@ global_mapping:
 
     # Map publishing, saving, timers, and scan queue settings.
     backend/publish_map: true          # publish assembled global map on sycl_map/global_map (when subscribed)
+    backend/publish_pose_graph: true   # publish pose-graph MarkerArray on sycl_map/pose_graph
+                                       #   submap_nodes (SPHERE_LIST): blue=finalized, white=active
+                                       #   edges_1hop (LINE_LIST):     green=1-hop adjacent GICP
+                                       #   edges_khop (LINE_LIST):     cyan=k-hop (k>=2) adjacent GICP
+                                       #   edges_fallback (LINE_LIST): orange=OdomFallback
+                                       #   edges_loop (LINE_LIST):     red=LoopGICP
     backend/save_global_map: true      # save merged global_map.pcd on shutdown/session reset (requires output_directory)
     backend/output_voxel_size: 0.2     # [m] output downsampling for published/saved map (>= submap/voxel_size; <= 0 disables)
     backend/publish_period_ms: 1000    # [ms] global map publish timer period

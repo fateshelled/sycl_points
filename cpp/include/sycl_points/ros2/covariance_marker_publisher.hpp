@@ -2,8 +2,11 @@
 
 #include <Eigen/Dense>
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <geometry_msgs/msg/point.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/color_rgba.hpp>
 #include <string>
 #include <visualization_msgs/msg/marker_array.hpp>
 
@@ -97,7 +100,7 @@ public:
     /// @brief Create a MarkerArray from point cloud covariances
     /// @param header ROS2 message header
     /// @param cloud Point cloud with covariance data
-    /// @return MarkerArray message containing ellipsoid markers
+    /// @return MarkerArray message containing a single TRIANGLE_LIST marker for all ellipsoids
     visualization_msgs::msg::MarkerArray::UniquePtr create_marker_array(const std_msgs::msg::Header& header,
                                                                         const PointCloudShared& cloud) const {
         visualization_msgs::msg::MarkerArray::UniquePtr marker_array =
@@ -111,26 +114,99 @@ public:
         const auto* points_ptr = cloud.points_ptr();
         const auto* covs_ptr = cloud.covs_ptr();
 
-        // Delete all previous markers
-        visualization_msgs::msg::Marker delete_marker;
-        delete_marker.header = header;
-        delete_marker.ns = config_.marker_ns;
-        delete_marker.id = -1;
-        delete_marker.action = visualization_msgs::msg::Marker::DELETEALL;
+        // Unit octahedron vertices (6 vertices, 8 triangles, outward CCW winding).
+        static constexpr std::array<std::array<float, 3>, 24> kOctahedronVerts = {{
+            // +z hemisphere
+            {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f},
+            {0.0f, 1.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f},
+            {-1.0f, 0.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f, 1.0f},
+            {0.0f, -1.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f},
+            // -z hemisphere
+            {0.0f, 1.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f},
+            {-1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, -1.0f},
+            {0.0f, -1.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f},
+            {1.0f, 0.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f, -1.0f},
+        }};
 
-        // Reserve capacity for all markers (delete marker + one per point)
-        marker_array->markers.reserve(num_points + 1);
-        marker_array->markers.push_back(delete_marker);
+        visualization_msgs::msg::Marker marker;
+        marker.header = header;
+        marker.ns = config_.marker_ns;
+        marker.id = 0;
+        marker.type = visualization_msgs::msg::Marker::TRIANGLE_LIST;
+        marker.pose.orientation.w = 1.0;
+        marker.scale.x = 1.0;
+        marker.scale.y = 1.0;
+        marker.scale.z = 1.0;
+        marker.color.a = config_.alpha;
+
+        marker.points.reserve(num_points * kOctahedronVerts.size());
+        marker.colors.reserve(num_points * kOctahedronVerts.size());
+
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3f> solver;
+        constexpr float kMinEigenvalue = 1e-8f;
 
         for (size_t i = 0; i < num_points; ++i) {
-            // Prevent marker ID overflow by wrapping around INT32_MAX
-            const int32_t marker_id = static_cast<int32_t>(i % INT32_MAX);
-            auto marker = create_ellipsoid_marker(header, points_ptr[i], covs_ptr[i], marker_id);
-            if (marker.has_value()) {
-                marker_array->markers.push_back(marker.value());
+            const Eigen::Matrix3f cov3x3 = covs_ptr[i].block<3, 3>(0, 0);
+            solver.computeDirect(cov3x3);
+            if (solver.info() != Eigen::Success) {
+                continue;
+            }
+
+            const Eigen::Vector3f eigenvalues = solver.eigenvalues();
+            if (!eigenvalues.allFinite() || eigenvalues.minCoeff() < kMinEigenvalue) {
+                continue;
+            }
+
+            Eigen::Matrix3f rotation = solver.eigenvectors();
+            if (rotation.determinant() < 0.0f) {
+                rotation.col(0) *= -1.0f;
+            }
+
+            // SPHERE scale is a diameter, so use 0.5 * clamped_scale as the ellipsoid semi-axis radius.
+            const float rx = 0.5f * static_cast<float>(std::clamp(
+                config_.scale_factor * static_cast<double>(std::sqrt(eigenvalues(0))),
+                config_.min_scale, config_.max_scale));
+            const float ry = 0.5f * static_cast<float>(std::clamp(
+                config_.scale_factor * static_cast<double>(std::sqrt(eigenvalues(1))),
+                config_.min_scale, config_.max_scale));
+            const float rz = 0.5f * static_cast<float>(std::clamp(
+                config_.scale_factor * static_cast<double>(std::sqrt(eigenvalues(2))),
+                config_.min_scale, config_.max_scale));
+
+            Eigen::Matrix3f transform;
+            transform.col(0) = rotation.col(0) * rx;
+            transform.col(1) = rotation.col(1) * ry;
+            transform.col(2) = rotation.col(2) * rz;
+
+            std_msgs::msg::ColorRGBA color;
+            if (config_.color_by_planarity) {
+                const float planarity = std::clamp(1.0f - eigenvalues(0) / (eigenvalues(2) + 1e-6f), 0.0f, 1.0f);
+                color.r = 1.0f - planarity;
+                color.g = planarity;
+                color.b = 0.2f;
+            } else {
+                color.r = config_.default_r;
+                color.g = config_.default_g;
+                color.b = config_.default_b;
+            }
+            color.a = config_.alpha;
+
+            const Eigen::Vector3f center = points_ptr[i].head<3>();
+            for (const auto& v : kOctahedronVerts) {
+                const Eigen::Vector3f world =
+                    center + transform.col(0) * v[0] + transform.col(1) * v[1] + transform.col(2) * v[2];
+                geometry_msgs::msg::Point p;
+                p.x = static_cast<double>(world.x());
+                p.y = static_cast<double>(world.y());
+                p.z = static_cast<double>(world.z());
+                marker.points.push_back(p);
+                marker.colors.push_back(color);
             }
         }
 
+        marker.action = marker.points.empty() ? visualization_msgs::msg::Marker::DELETE
+                                              : visualization_msgs::msg::Marker::ADD;
+        marker_array->markers.push_back(std::move(marker));
         return marker_array;
     }
 
@@ -139,83 +215,6 @@ private:
     void init_publisher() {
         publisher_ = node_.create_publisher<visualization_msgs::msg::MarkerArray>(
             config_.topic_name, rclcpp::QoS(static_cast<size_t>(config_.qos_depth)));
-    }
-
-    /// @brief Create an ellipsoid marker from a point and its covariance matrix
-    /// @param header ROS2 message header
-    /// @param point Point position
-    /// @param cov 4x4 covariance matrix
-    /// @param id Marker ID
-    /// @return Optional marker (empty if eigendecomposition fails)
-    std::optional<visualization_msgs::msg::Marker> create_ellipsoid_marker(const std_msgs::msg::Header& header,
-                                                                           const PointType& point,
-                                                                           const Covariance& cov, int32_t id) const {
-        // Extract 3x3 covariance block
-        const Eigen::Matrix3f cov3x3 = cov.block<3, 3>(0, 0);
-
-        // Perform eigenvalue decomposition
-        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3f> solver(cov3x3);
-        if (solver.info() != Eigen::Success) {
-            return std::nullopt;
-        }
-
-        const Eigen::Vector3f eigenvalues = solver.eigenvalues();
-        const Eigen::Matrix3f eigenvectors = solver.eigenvectors();
-
-        // Skip if any eigenvalue is invalid (NaN, negative, or too small)
-        constexpr float MIN_EIGENVALUE = 1e-8f;
-        if (!eigenvalues.allFinite() || eigenvalues.minCoeff() < MIN_EIGENVALUE) {
-            return std::nullopt;
-        }
-
-        // Create ellipsoid marker
-        visualization_msgs::msg::Marker marker;
-        marker.header = header;
-        marker.ns = config_.marker_ns;
-        marker.id = id;
-        marker.type = visualization_msgs::msg::Marker::SPHERE;
-        marker.action = visualization_msgs::msg::Marker::ADD;
-
-        // Position
-        marker.pose.position.x = static_cast<double>(point.x());
-        marker.pose.position.y = static_cast<double>(point.y());
-        marker.pose.position.z = static_cast<double>(point.z());
-
-        // Orientation from eigenvectors
-        // Ensure proper rotation matrix (det = 1)
-        Eigen::Matrix3f rotation = eigenvectors;
-        if (rotation.determinant() < 0) {
-            rotation.col(0) *= -1.0f;
-        }
-        const Eigen::Quaternionf quat(rotation);
-        marker.pose.orientation.x = static_cast<double>(quat.x());
-        marker.pose.orientation.y = static_cast<double>(quat.y());
-        marker.pose.orientation.z = static_cast<double>(quat.z());
-        marker.pose.orientation.w = static_cast<double>(quat.w());
-
-        // Scale from eigenvalues (sqrt for std dev, scaled for visualization)
-        marker.scale.x = std::clamp(config_.scale_factor * static_cast<double>(std::sqrt(eigenvalues(0))),
-                                    config_.min_scale, config_.max_scale);
-        marker.scale.y = std::clamp(config_.scale_factor * static_cast<double>(std::sqrt(eigenvalues(1))),
-                                    config_.min_scale, config_.max_scale);
-        marker.scale.z = std::clamp(config_.scale_factor * static_cast<double>(std::sqrt(eigenvalues(2))),
-                                    config_.min_scale, config_.max_scale);
-
-        // Color
-        if (config_.color_by_planarity) {
-            // Color based on eigenvalue ratio (planarity indicator)
-            const float planarity = std::clamp(1.0f - eigenvalues(0) / (eigenvalues(2) + 1e-6f), 0.0f, 1.0f);
-            marker.color.r = static_cast<float>(1.0 - planarity);
-            marker.color.g = static_cast<float>(planarity);
-            marker.color.b = 0.2f;
-        } else {
-            marker.color.r = config_.default_r;
-            marker.color.g = config_.default_g;
-            marker.color.b = config_.default_b;
-        }
-        marker.color.a = config_.alpha;
-
-        return marker;
     }
 
     CovarianceMarkerConfig config_;

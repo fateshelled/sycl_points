@@ -29,6 +29,7 @@
 #include "sycl_points/io/point_cloud_writer.hpp"
 #include "sycl_points/pipeline/global_mapping.hpp"
 #include "sycl_points/ros2/convert.hpp"
+#include "sycl_points/ros2/pose_graph_marker_publisher.hpp"
 #include "sycl_points/utils/sycl_utils.hpp"
 #include "sycl_points/utils/time_utils.hpp"
 
@@ -50,6 +51,7 @@ struct Parameters {
     std::string loop_device_type;
 
     bool publish_map = true;
+    bool publish_pose_graph = true;
     bool save_global_map = true;
     /// @brief Wait for queued loop-closure queries to finish when the node shuts down.
     bool loop_wait_on_shutdown = true;
@@ -88,6 +90,8 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
     params.loop_device_type = loop_device_type.empty() ? params.device_type : loop_device_type;
 
     params.publish_map = node->declare_parameter<bool>("backend/publish_map", params.publish_map);
+    params.publish_pose_graph =
+        node->declare_parameter<bool>("backend/publish_pose_graph", params.publish_pose_graph);
     params.save_global_map = node->declare_parameter<bool>("backend/save_global_map", params.save_global_map);
     params.loop_wait_on_shutdown =
         node->declare_parameter<bool>("backend/loop/wait_on_shutdown", params.loop_wait_on_shutdown);
@@ -382,6 +386,9 @@ public:
 
         this->map_pub_ = this->create_publisher<CloudMsg>(
             "sycl_map/global_map", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
+        if (this->parameters_.publish_pose_graph) {
+            this->graph_marker_publisher_ = std::make_unique<PoseGraphMarkerPublisher>(*this, "sycl_map/pose_graph");
+        }
         this->tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
         this->subscription_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -636,6 +643,7 @@ private:
         }
 
         this->log_loop_closure_progress();
+        this->publish_pose_graph();
     }
 
     std::shared_ptr<pipeline::GlobalMapping> current_mapping() const {
@@ -920,6 +928,53 @@ private:
         this->last_published_graph_revision_ = graph_revision;
     }
 
+    void publish_pose_graph() {
+        if (!this->graph_marker_publisher_) {
+            return;
+        }
+
+        std::vector<PoseGraphNodeSnapshot> nodes;
+        std::vector<PoseGraphEdgeSnapshot> edges;
+        {
+            std::lock_guard<std::mutex> lock(this->mapping_mutex_);
+            const size_t session = this->session_index_;
+            const auto& submaps = this->mapping_->submaps();
+            const size_t finalized = this->mapping_->finalized_submap_count();
+            const auto& map_edges = this->mapping_->edges();
+            const uint64_t rev = this->mapping_->graph_revision();
+
+            const bool up_to_date = this->graph_published_ && session == this->last_graph_session_index_ &&
+                                    submaps.size() == this->last_graph_submap_count_ &&
+                                    finalized == this->last_graph_finalized_count_ &&
+                                    map_edges.size() == this->last_graph_edge_count_ &&
+                                    rev == this->last_graph_revision_;
+            if (up_to_date) {
+                return;
+            }
+
+            nodes.reserve(submaps.size());
+            for (const auto& s : submaps) {
+                nodes.push_back({s.T_map_S.translation(), s.has_T_map, s.finalized});
+            }
+            edges.reserve(map_edges.size());
+            for (const auto& e : map_edges) {
+                edges.push_back({e.from, e.to, e.kind});
+            }
+
+            this->graph_published_ = true;
+            this->last_graph_session_index_ = session;
+            this->last_graph_submap_count_ = submaps.size();
+            this->last_graph_finalized_count_ = finalized;
+            this->last_graph_edge_count_ = map_edges.size();
+            this->last_graph_revision_ = rev;
+        }
+
+        std_msgs::msg::Header header;
+        header.stamp = this->now();
+        header.frame_id = this->parameters_.map_frame_id;
+        this->graph_marker_publisher_->publish(header, nodes, edges);
+    }
+
     void update_map_to_odom_cache() {
         const auto T_map_odom = this->mapping_->map_to_odom();
         std::lock_guard<std::mutex> lock(this->tf_cache_mutex_);
@@ -1192,6 +1247,7 @@ private:
 
     rclcpp::Subscription<MappingScanMsg>::SharedPtr subscription_;
     rclcpp::Publisher<CloudMsg>::SharedPtr map_pub_;
+    std::unique_ptr<PoseGraphMarkerPublisher> graph_marker_publisher_;
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
     rclcpp::CallbackGroup::SharedPtr subscription_group_;
     rclcpp::CallbackGroup::SharedPtr processing_group_;
@@ -1248,6 +1304,12 @@ private:
     size_t last_published_session_index_ = 0U;
     size_t last_published_submap_count_ = 0U;
     uint64_t last_published_graph_revision_ = 0U;
+    bool graph_published_ = false;
+    size_t last_graph_session_index_ = 0U;
+    size_t last_graph_submap_count_ = 0U;
+    size_t last_graph_finalized_count_ = 0U;
+    size_t last_graph_edge_count_ = 0U;
+    uint64_t last_graph_revision_ = 0U;
 };
 
 }  // namespace sycl_points::ros2
