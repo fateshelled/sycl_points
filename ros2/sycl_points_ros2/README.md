@@ -1,6 +1,6 @@
 # sycl_points_ros2
 
-This package has ROS 2 nodes for four modes: LiDAR odometry (LO), LiDAR-inertial odometry (LIO), sliding-window graph odometry, and prior map localization. \
+This package has ROS 2 nodes for five modes: LiDAR odometry (LO), LiDAR-inertial odometry (LIO), sliding-window graph odometry, SLAM (LO/LIO frontend + global mapping backend with loop closure), and prior map localization. \
 The nodes use SYCL for acceleration. The odometry modes support live topics and offline rosbag evaluation.
 
 ## Prerequisites
@@ -54,14 +54,73 @@ source ~/ros2_ws/install/setup.bash
 | LO | `lidar_odometry_node` | `lidar_odometry_launch.py` | Only if `imu/enable=true` |
 | LIO | `lidar_inertial_odometry_node` | `lidar_inertial_odometry_launch.py` | Must have IMU data |
 | Graph | `graph_odometry_node` | `graph_odometry_launch.py` | Must have IMU data |
+| SLAM | `global_mapping_node` (+ LO or LIO frontend) | `slam_launch.py` | Depends on frontend (`lo` or `lio`); LIO also provides gravity priors |
 | Localization | `prior_map_localization_node` | `prior_map_localization_launch.py` | No; uses an odometry source |
 
 For graph mode, set `imu/enable`, `imu/initial_alignment/enable`, and `imu/deskew/enable` to `true`. \
 Set `motion_prediction/mode=IMU_SE3` as well.
 
+SLAM mode launches an LO or LIO frontend together with `global_mapping_node` for submap-based pose-graph mapping and loop closure. See [SLAM](#slam).
+
 Localization uses the odometry and submaps from an LO, LIO, or graph node. See [Prior Map Localization](#prior-map-localization).
 
 The odometry modes also provide ROS 2 components and bag-evaluation nodes.
+
+## SLAM
+
+`slam_launch.py` runs an LO (`frontend:=lo`, default) or LIO (`frontend:=lio`) frontend together with `global_mapping_node` (`sycl_points::ros2::GlobalMappingNode`) inside `/sycl_points_container` with intra-process communication. \
+The backend builds `OccupancyGridMap` submaps split adaptively by travel distance (`backend/submap/restart_range_ratio`, `restart_min_distance`, `restart_max_distance`), cumulative rotation (`restart_max_rotation_deg`), or voxel count (`restart_load_capacity`), with overlapping frames (`backend/submap/overlap_frames`) for adjacent alignment. \
+It creates adjacent and k-hop GICP submap constraints, performs asynchronous loop closure, jointly optimizes the SE(3) pose graph, and broadcasts the corrected `map` -> `odom` transform alongside the assembled global map and pose graph markers.
+
+```bash
+# LO frontend (default)
+ros2 launch sycl_points_ros2 slam_launch.py \
+  points_topic:=/lidar/points
+
+# LIO frontend (with IMU deskew and gravity priors)
+ros2 launch sycl_points_ros2 slam_launch.py \
+  frontend:=lio \
+  points_topic:=/lidar/points \
+  imu_topic:=/imu/data
+
+# Save submaps and the merged global_map.pcd
+ros2 launch sycl_points_ros2 slam_launch.py \
+  frontend:=lio \
+  points_topic:=/lidar/points \
+  imu_topic:=/imu/data \
+  backend/output_directory:=/path/to/output
+```
+
+### Loop Closure
+
+Loop-closure detection is enabled by default (`backend/loop/enable: true`) and runs as a ROS 2 timer-driven background task (`backend/loop/processing_period_ms`).
+
+- **Candidate filtering**: past submaps are filtered by submap index gap (`backend/loop/min_submap_gap`), cumulative travel distance (`backend/loop/min_travel_distance`), Euclidean search radius (`backend/loop/search_radius`), suppression radius around verified loop pairs (`backend/loop/suppression_gap`), and per-submap limits (`backend/loop/max_candidates_per_submap`, `backend/loop/max_loops_per_submap`).
+- **Two-stage verification**:
+  1. Multi-resolution voxel occupancy Branch-and-Bound search (`backend/loop/branch_and_bound/*`) with time slicing (`time_slice_ms`), timeout (`enable_timeout`, `timeout_ms`), and early termination (`optimality_gap_ratio`).
+  2. Pairwise GICP verification sharing the solver settings under `backend/registration/*`, gated by `backend/loop/inlier_ratio_threshold`, `backend/loop/max_translation_change`, and `backend/loop/max_rotation_change_deg`.
+- **SYCL device sharing**: by default, the loop timer shares the backend SYCL device and context for zero-copy sharing of submap registration clouds. If large Branch-and-Bound scoring batches increase backend scan latency, lower `backend/loop/branch_and_bound/score_batch_size` or move the loop timer to another device (for example, `backend/loop/sycl/device_type:=cpu`). Using a separate SYCL context disables zero-copy sharing and keeps a copy for loop detection.
+- **Shutdown**: with `backend/loop/wait_on_shutdown: true` (the default), queued loop queries finish before the final pose-graph optimization and map save.
+
+### Pose-Graph Optimization and Gravity Priors
+
+The backend optimizes all submap poses jointly (with submap 0 fixed) using sparse Levenberg-Marquardt (`backend/graph/*`). \
+Loop-closure edges support robust kernels via `backend/graph/robust_loss` (`none`, `huber`, or `cauchy`) and `backend/graph/robust_scale`. \
+When using the LIO frontend, per-submap IMU gravity-direction priors derived from `MappingScan` gravity observations are applied when `backend/graph/gravity_prior/enable` is `true` (configured via `sigma_rad`, `huber_delta_rad`, and `min_observations`).
+
+### Topics, TF, and Map Output
+
+The backend subscribes to `backend/topic` (when empty, defaults to `sycl_lo/mapping_scan` or `sycl_lio/mapping_scan` according to `frontend`).
+
+| Topic | Type | Content |
+| ----- | ---- | ------- |
+| `sycl_map/global_map` | `sensor_msgs/msg/PointCloud2` | Merged global map (when `backend/publish_map=true` and subscribed; transient_local/reliable) |
+| `sycl_map/pose_graph` | `visualization_msgs/msg/MarkerArray` | Pose graph markers (when `backend/publish_pose_graph=true`): `submap_nodes` (blue=finalized, white=active), `edges_1hop` (green), `edges_khop` (cyan), `edges_fallback` (orange), `edges_loop` (red) |
+
+- **TF**: broadcasts dynamic `backend/map_frame_id` (default `map`) -> `odom_frame_id` (default `odom`) at `backend/tf_publish_period_ms`.
+- **Persistence**: when `backend/output_directory` is set, submap PCD/JSON files are written periodically (`backend/submap/write_period_ms`) into a per-session subdirectory, and `global_map.pcd` is saved on shutdown or session reset when `backend/save_global_map=true`.
+
+See [config/slam.yaml](config/slam.yaml) for all SLAM parameters and defaults.
 
 ## Prior Map Localization
 
@@ -224,6 +283,11 @@ falls behind, skipped scans appear as `sequence` gaps.
 - `deskewed`: whether motion compensation succeeded for the output points. If false, a single
   `lidar_pose` cannot place every point at the correct capture-time pose; a mapper must treat the
   cloud as uncompensated or obtain per-point motion information before integrating it.
+- `has_gravity`: `true` when dynamically compensated IMU gravity information is available (LIO),
+  and `false` otherwise (LO).
+- `gravity_up`: unit gravity-up vector in the LiDAR frame (valid when `has_gravity=true`).
+- `gravity_sigma_rad`: effective angular standard deviation of `gravity_up` in radians (valid when
+  `has_gravity=true`).
 
 The first accepted scan is included; rejected and LIO IMU-only frames are not. LO applies its
 constant-velocity deskew to the unsampled scan when velocity update is enabled and IMU deskew is off;
@@ -280,6 +344,7 @@ These files contain launch defaults and all parameters:
 - [config/lidar_odometry.yaml](config/lidar_odometry.yaml)
 - [config/lidar_inertial_odometry.yaml](config/lidar_inertial_odometry.yaml)
 - [config/graph_odometry.yaml](config/graph_odometry.yaml)
+- [config/slam.yaml](config/slam.yaml)
 - [config/prior_map_localization.yaml](config/prior_map_localization.yaml)
 
 For `sycl/device_vendor`, use `default`, `intel`, `nvidia`, or `amd`. With AdaptiveCpp, you can also use `omp`. \
