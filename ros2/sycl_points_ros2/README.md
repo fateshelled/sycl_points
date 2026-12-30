@@ -3,6 +3,28 @@
 This package has ROS 2 nodes for five modes: LiDAR odometry (LO), LiDAR-inertial odometry (LIO), sliding-window graph odometry, SLAM (LO/LIO frontend + global mapping backend with loop closure), and prior map localization. \
 The nodes use SYCL for acceleration. The odometry modes support live topics and offline rosbag evaluation.
 
+- [sycl\_points\_ros2](#sycl_points_ros2)
+  - [Prerequisites](#prerequisites)
+  - [Build](#build)
+  - [Choose A Mode](#choose-a-mode)
+  - [SLAM](#slam)
+    - [Loop Closure](#loop-closure)
+    - [Pose-Graph Optimization and Gravity Priors](#pose-graph-optimization-and-gravity-priors)
+    - [Topics, TF, and Map Output](#topics-tf-and-map-output)
+  - [Prior Map Localization](#prior-map-localization)
+  - [Save The Submap On Exit](#save-the-submap-on-exit)
+  - [Live Quick Start](#live-quick-start)
+    - [Live Rosbag Playback](#live-rosbag-playback)
+  - [Input Requirements](#input-requirements)
+    - [Point Clouds](#point-clouds)
+    - [IMU](#imu)
+  - [ROS Topics And Frames](#ros-topics-and-frames)
+    - [Publications](#publications)
+    - [Mapping input from LO and LIO](#mapping-input-from-lo-and-lio)
+  - [Offline Bag Evaluation](#offline-bag-evaluation)
+  - [Configuration](#configuration)
+    - [Deskew Selection](#deskew-selection)
+
 ## Prerequisites
 
 - ROS 2 (the examples use Jazzy), C++20, Eigen, and Intel oneAPI DPC++ or AdaptiveCpp.
@@ -91,6 +113,9 @@ ros2 launch sycl_points_ros2 slam_launch.py \
   backend/output_directory:=/path/to/output
 ```
 
+By default, the frontend log level is set to `warn` (`frontend/log_level:=warn`). \
+In-process rosbag playback (for example, `rosbag/play:=true`) is also available; see [Live Rosbag Playback](#live-rosbag-playback).
+
 ### Loop Closure
 
 Loop-closure detection is enabled by default (`backend/loop/enable: true`) and runs as a ROS 2 timer-driven background task (`backend/loop/processing_period_ms`).
@@ -115,7 +140,7 @@ The backend subscribes to `backend/topic` (when empty, defaults to `sycl_lo/mapp
 | Topic | Type | Content |
 | ----- | ---- | ------- |
 | `sycl_map/global_map` | `sensor_msgs/msg/PointCloud2` | Merged global map (when `backend/publish_map=true` and subscribed; transient_local/reliable) |
-| `sycl_map/pose_graph` | `visualization_msgs/msg/MarkerArray` | Pose graph markers (when `backend/publish_pose_graph=true`): `submap_nodes` (blue=finalized, white=active), `edges_1hop` (green), `edges_khop` (cyan), `edges_fallback` (orange), `edges_loop` (red) |
+| `sycl_map/pose_graph` | `visualization_msgs/msg/MarkerArray` | Pose graph markers (when `backend/publish_pose_graph=true`; transient_local/reliable): `submap_nodes` (blue=finalized, white=active), `edges_1hop` (green), `edges_khop` (cyan), `edges_fallback` (orange), `edges_loop` (red) |
 
 - **TF**: broadcasts dynamic `backend/map_frame_id` (default `map`) -> `odom_frame_id` (default `odom`) at `backend/tf_publish_period_ms`.
 - **Persistence**: when `backend/output_directory` is set, submap PCD/JSON files are written periodically (`backend/submap/write_period_ms`) into a per-session subdirectory, and `global_map.pcd` is saved on shutdown or session reset when `backend/save_global_map=true`.

@@ -4,6 +4,23 @@
 
 `sycl_points` is a C++ header-only library for point cloud processing. It uses SYCL to accelerate operations.
 
+- [sycl\_points](#sycl_points)
+  - [Overview](#overview)
+    - [Key features](#key-features)
+    - [Supported devices](#supported-devices)
+  - [Requirements](#requirements)
+    - [Install dependencies](#install-dependencies)
+      - [Eigen and GTest](#eigen-and-gtest)
+      - [oneAPI DPC++](#oneapi-dpc)
+      - [Intel oneAPI for NVIDIA GPUs (optional)](#intel-oneapi-for-nvidia-gpus-optional)
+      - [Intel GPU driver (optional)](#intel-gpu-driver-optional)
+      - [AdaptiveCpp](#adaptivecpp)
+  - [Build and run example](#build-and-run-example)
+    - [Intel oneAPI DPC++ (default)](#intel-oneapi-dpc-default)
+    - [AdaptiveCpp](#adaptivecpp-1)
+  - [References](#references)
+  - [License](#license)
+
 ## Overview
 
 `sycl_points` uses SYCL for point cloud processing on CPUs, Intel integrated GPUs, and NVIDIA GPUs. It supports two SYCL implementations:
