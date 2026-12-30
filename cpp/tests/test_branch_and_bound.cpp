@@ -6,6 +6,7 @@
 #include <limits>
 #include <numbers>
 #include <random>
+#include <thread>
 #include <unordered_set>
 
 #include "sycl_points/algorithms/localization/branch_and_bound.hpp"
@@ -565,5 +566,105 @@ TEST_F(LocalizationTest, RecordsMaxObservedScoreWhenPrunedByThreshold) {
     EXPECT_LE(result.max_observed_score_ratio, 1.0f);
     EXPECT_EQ(result.profile.levels[static_cast<size_t>(result.deepest_evaluated_level)].max_score,
               result.max_observed_inlier);
+}
+
+TEST_F(LocalizationTest, TimeSlicedSearchMatchesUnSlicedLocalize) {
+    const auto points = make_scene(180);
+    const auto truth = (Eigen::Translation3f(2.0f, -1.5f, 0.0f) *
+                        Eigen::AngleAxisf(0.3f, Eigen::Vector3f::UnitZ()))
+                           .matrix();
+    std::vector<PointType> target_points;
+    target_points.reserve(points.size());
+    for (const auto& pt : points) {
+        target_points.push_back(truth * pt);
+    }
+    auto source = make_cloud(this->queue, points);
+    auto target = make_cloud(this->queue, target_points);
+
+    auto p = small_params();
+    p.max_level = 2;
+    p.min_translation = Eigen::Vector3f(0.0f, -4.0f, -1.0f);
+    p.max_translation = Eigen::Vector3f(4.0f, 0.0f, 1.0f);
+    p.max_rpy = Eigen::Vector3f(0.0f, 0.0f, 0.8f);
+    p.score_threshold_ratio = 0.4f;
+    p.score_batch_size = 16;
+
+    BranchAndBoundLocalizer full_loc(this->queue, p);
+    full_loc.set_target(target);
+    const auto full_res = full_loc.localize(source);
+
+    BranchAndBoundLocalizer sliced_loc(this->queue, p);
+    sliced_loc.set_target(target);
+    auto session = sliced_loc.start_search(source);
+    size_t steps = 0U;
+    while (!sliced_loc.step_search(session, std::chrono::milliseconds(1))) {
+        ++steps;
+        ASSERT_LT(steps, 10000U);
+    }
+    const auto sliced_res = sliced_loc.finish_search(session);
+
+    EXPECT_EQ(sliced_res.converged, full_res.converged);
+    EXPECT_EQ(sliced_res.inlier, full_res.inlier);
+    EXPECT_FLOAT_EQ(sliced_res.score_ratio, full_res.score_ratio);
+    EXPECT_EQ(sliced_res.evaluated_candidates, full_res.evaluated_candidates);
+    EXPECT_TRUE(sliced_res.T.matrix().isApprox(full_res.T.matrix(), 1e-5f));
+    EXPECT_GE(sliced_res.profile.total_ms, sliced_res.elapsed_ms);
+}
+
+TEST_F(LocalizationTest, TimeSlicedSearchCancelsAndIgnoresIdleWaitForTimeout) {
+    const auto points = make_scene(180);
+    auto source = make_cloud(this->queue, points);
+    auto target = make_cloud(this->queue, points);
+
+    auto p = small_params();
+    p.max_level = 3;
+    p.min_translation = Eigen::Vector3f::Constant(-6.0f);
+    p.max_translation = Eigen::Vector3f::Constant(6.0f);
+    p.max_rpy = Eigen::Vector3f(0.0f, 0.0f, 0.4f);
+    p.score_batch_size = 16;
+    p.enable_timeout = true;
+    p.timeout = std::chrono::milliseconds(5000);
+
+    // Cancel between slices.
+    {
+        BranchAndBoundLocalizer localizer(this->queue, p);
+        localizer.set_target(target);
+        std::atomic<bool> cancel{false};
+        auto session = localizer.start_search(source, Eigen::Isometry3f::Identity(), &cancel);
+        const bool first_done = localizer.step_search(session, std::chrono::milliseconds(1), &cancel);
+        if (!first_done) {
+            cancel.store(true);
+            EXPECT_TRUE(localizer.step_search(session, std::chrono::milliseconds(1), &cancel));
+            const auto res = localizer.finish_search(session);
+            EXPECT_FALSE(res.converged);
+            EXPECT_FALSE(res.timed_out);
+        }
+    }
+
+    // Idle sleep between slices must not trigger the cumulative timeout.
+    {
+        auto p_timeout = small_params();
+        p_timeout.max_level = 2;
+        p_timeout.min_translation = Eigen::Vector3f::Constant(-1.0f);
+        p_timeout.max_translation = Eigen::Vector3f::Constant(1.0f);
+        p_timeout.max_rpy = Eigen::Vector3f(0.0f, 0.0f, 0.2f);
+        p_timeout.score_batch_size = 16;
+        p_timeout.enable_timeout = true;
+        p_timeout.timeout = std::chrono::milliseconds(200);
+
+        BranchAndBoundLocalizer localizer(this->queue, p_timeout);
+        localizer.set_target(target);
+        auto session = localizer.start_search(source);
+        bool done = localizer.step_search(session, std::chrono::milliseconds(1));
+        if (!done) {
+            // Sleep longer than timeout; accumulated_elapsed_ms must ignore idle wait.
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            done = localizer.step_search(session, std::chrono::milliseconds(0));
+        }
+        EXPECT_TRUE(done);
+        const auto res = localizer.finish_search(session);
+        EXPECT_FALSE(res.timed_out);
+        EXPECT_TRUE(res.converged);
+    }
 }
 }  // namespace

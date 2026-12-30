@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -50,6 +51,8 @@ struct LoopClosureParams {
     bool enable = false;
     /// @brief Minimum submap index gap (`to_id - from_id`) required for loop candidates.
     size_t min_submap_gap = 5U;
+    /// @brief Index radius around already verified loop pairs `(v_from, v_to)` to suppress (0 = exact pair only).
+    size_t suppression_gap = 3U;
     /// @brief Minimum cumulative travel distance [m] between `from_id` and `to_id`.
     float min_travel_distance = 20.0f;
     /// @brief Euclidean search radius [m] around the current submap pose in map frame.
@@ -124,6 +127,9 @@ inline void validate_loop_closure_params(const LoopClosureParams& params, const 
     }
     if (params.bnb.enable_timeout && params.bnb.timeout.count() < 0) {
         throw std::invalid_argument("LoopClosureParams::bnb.timeout must be non-negative");
+    }
+    if (params.bnb.time_slice.count() < 0) {
+        throw std::invalid_argument("LoopClosureParams::bnb.time_slice must be non-negative");
     }
     if (!std::isfinite(params.bnb.optimality_gap_ratio) || params.bnb.optimality_gap_ratio < 0.0f) {
         throw std::invalid_argument("LoopClosureParams::bnb.optimality_gap_ratio must be finite and non-negative");
@@ -316,37 +322,38 @@ public:
         }
     }
 
-    /// @brief Detect and GICP-verify loop closures for `query_id` against past submaps.
-    std::vector<LoopClosureDetection> detect(const size_t query_id, const std::atomic<bool>* cancel = nullptr) {
+    /// @brief True when a multi-tick query state machine is currently active.
+    bool has_active_query() const noexcept { return this->active_query_.state != QueryState::IDLE; }
+
+    /// @brief Abort any in-progress query cleanly and return the detector to IDLE.
+    void abort_query() { this->active_query_ = ActiveQuery{}; }
+
+    /// @brief Begin a loop-closure query for `query_id` by collecting eligible candidates.
+    /// @return true when candidates were found and the state machine transitioned to PREPARE_MAP.
+    bool start_query(const size_t query_id, const std::atomic<bool>* cancel = nullptr) {
         using Clock = std::chrono::steady_clock;
-        const auto query_begin = Clock::now();
+        const auto start_begin = Clock::now();
+        this->abort_query();
         ++this->stats_.queries_processed;
         this->last_attempts_.clear();
 
-        std::vector<LoopClosureDetection> detections;
-        auto finish_query = [&]() -> std::vector<LoopClosureDetection> {
+        auto record_empty = [&]() {
             const double elapsed_ms =
-                std::chrono::duration<double, std::milli>(Clock::now() - query_begin).count();
-            this->stats_.last_query_ms = elapsed_ms;
-            this->stats_.max_query_ms = std::max(this->stats_.max_query_ms, elapsed_ms);
-            this->stats_.total_query_ms += elapsed_ms;
-            return detections;
+                std::chrono::duration<double, std::milli>(Clock::now() - start_begin).count();
+            this->record_query_time(elapsed_ms);
+            return false;
         };
 
         if (is_cancelled(cancel)) {
-            return finish_query();
+            return record_empty();
         }
 
         const auto query_it = this->submaps_.find(query_id);
         if (query_it == this->submaps_.end() || !query_it->second.usable) {
-            return finish_query();
+            return record_empty();
         }
         const StoredSubmap& query = query_it->second;
 
-        struct Candidate {
-            size_t id = 0U;
-            float distance = 0.0f;
-        };
         std::vector<Candidate> candidates;
         for (const auto& [from_id, cand] : this->submaps_) {
             if (from_id >= query_id) {
@@ -361,7 +368,7 @@ public:
             if (query.travel_distance - cand.travel_distance < this->params_.min_travel_distance) {
                 continue;
             }
-            if (this->verified_pairs_.count({from_id, query_id}) > 0U) {
+            if (this->is_pair_suppressed(from_id, query_id)) {
                 continue;
             }
             const float distance = (query.T_map_S.translation() - cand.T_map_S.translation()).norm();
@@ -371,7 +378,7 @@ public:
         }
 
         if (candidates.empty()) {
-            return finish_query();
+            return record_empty();
         }
 
         std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
@@ -384,168 +391,301 @@ public:
             candidates.resize(this->params_.max_candidates_per_submap);
         }
 
-        algorithms::localization::VoxelOccupancyMap::ConstPtr query_occ_map;
-        try {
-            auto occ_map = std::make_shared<algorithms::localization::VoxelOccupancyMap>(
-                this->queue_, this->bnb_localizer_.resolutions());
-            occ_map->set_target(*query.bnb_cloud);
-            query_occ_map = std::move(occ_map);
-        } catch (const std::exception&) {
-            return finish_query();
+        this->active_query_.query = query;
+        this->active_query_.candidates = std::move(candidates);
+        this->active_query_.candidate_index = 0U;
+        this->active_query_.accepted_loops = 0U;
+        this->active_query_.accumulated_query_ms =
+            std::chrono::duration<double, std::milli>(Clock::now() - start_begin).count();
+        this->active_query_.state = QueryState::PREPARE_MAP;
+        return true;
+    }
+
+    /// @brief Advance the active loop-closure query state machine.
+    /// @param time_slice BnB execution time budget for this tick (<= 0 runs the entire query to completion).
+    /// @return true if the query is still in progress, false when it has returned to IDLE.
+    bool step_query(const std::chrono::milliseconds time_slice, const std::atomic<bool>* cancel,
+                    std::vector<LoopClosureDetection>& out_detections,
+                    std::vector<LoopClosureAttempt>& out_attempts) {
+        using Clock = std::chrono::steady_clock;
+        if (this->active_query_.state == QueryState::IDLE) {
+            return false;
         }
+        const bool run_to_completion = time_slice.count() <= 0;
 
-        algorithms::knn::KDTree::Ptr query_kdtree;
+        auto finish_active_query = [&]() -> bool {
+            this->record_query_time(this->active_query_.accumulated_query_ms);
+            this->abort_query();
+            return false;
+        };
 
-        for (const auto& candidate : candidates) {
-            if (is_cancelled(cancel) || detections.size() >= this->params_.max_loops_per_submap) {
-                break;
+        auto emit_attempt = [&](const LoopClosureAttempt& attempt) {
+            this->last_attempts_.push_back(attempt);
+            out_attempts.push_back(attempt);
+        };
+
+        auto begin_next_candidate = [&]() -> bool {
+            auto& aq = this->active_query_;
+            while (aq.candidate_index < aq.candidates.size()) {
+                if (is_cancelled(cancel) || aq.accepted_loops >= this->params_.max_loops_per_submap) {
+                    return false;
+                }
+                const Candidate candidate = aq.candidates[aq.candidate_index++];
+                if (this->is_pair_suppressed(candidate.id, aq.query.id)) {
+                    continue;
+                }
+                const auto cand_it = this->submaps_.find(candidate.id);
+                if (cand_it == this->submaps_.end() || !cand_it->second.usable) {
+                    continue;
+                }
+                aq.current_from = cand_it->second;
+                ++this->stats_.candidates_tested;
+
+                LoopClosureAttempt attempt;
+                attempt.from = aq.current_from.id;
+                attempt.to = aq.query.id;
+                attempt.candidate_distance = candidate.distance;
+                aq.current_attempt = attempt;
+
+                try {
+                    const Eigen::Isometry3f T_to_from_init = aq.query.T_map_S.inverse() * aq.current_from.T_map_S;
+                    const Eigen::Matrix3f R_0 = T_to_from_init.linear();
+                    const Eigen::Vector3f c_from = aq.current_from.centroid;
+
+                    Eigen::Isometry3f scan_to_ref = Eigen::Isometry3f::Identity();
+                    scan_to_ref.linear() = R_0;
+                    scan_to_ref.translation() = -R_0 * c_from;
+
+                    const Eigen::Vector3f t_center = T_to_from_init * c_from;
+                    const Eigen::Vector3f min_t = t_center - this->params_.bnb_search_translation;
+                    const Eigen::Vector3f max_t = t_center + this->params_.bnb_search_translation;
+                    this->bnb_localizer_.set_target(aq.query_occ_map, min_t, max_t);
+
+                    aq.current_scan_to_ref = scan_to_ref;
+                    aq.bnb_session.emplace(
+                        this->bnb_localizer_.start_search(*aq.current_from.bnb_cloud, scan_to_ref, cancel));
+                    aq.state = QueryState::BNB_RUNNING;
+                    return true;
+                } catch (const std::exception&) {
+                    aq.current_attempt.status = LoopClosureAttempt::Status::EXCEPTION;
+                    emit_attempt(aq.current_attempt);
+                    aq.bnb_session.reset();
+                    continue;
+                }
             }
-            const auto cand_it = this->submaps_.find(candidate.id);
-            if (cand_it == this->submaps_.end() || !cand_it->second.usable) {
-                continue;
+            return false;
+        };
+
+        do {
+            if (is_cancelled(cancel)) {
+                return finish_active_query();
             }
-            const StoredSubmap& from = cand_it->second;
-            ++this->stats_.candidates_tested;
+            const auto step_begin = Clock::now();
+            auto add_step_time = [&]() {
+                this->active_query_.accumulated_query_ms +=
+                    std::chrono::duration<double, std::milli>(Clock::now() - step_begin).count();
+            };
 
-            LoopClosureAttempt attempt;
-            attempt.from = from.id;
-            attempt.to = query.id;
-            attempt.candidate_distance = candidate.distance;
+            auto& aq = this->active_query_;
+            switch (aq.state) {
+                case QueryState::IDLE:
+                    return false;
 
-            try {
-                const Eigen::Isometry3f T_to_from_init = query.T_map_S.inverse() * from.T_map_S;
-                const Eigen::Matrix3f R_0 = T_to_from_init.linear();
-                const Eigen::Vector3f c_from = from.centroid;
-
-                Eigen::Isometry3f scan_to_ref = Eigen::Isometry3f::Identity();
-                scan_to_ref.linear() = R_0;
-                scan_to_ref.translation() = -R_0 * c_from;
-
-                const Eigen::Vector3f t_center = T_to_from_init * c_from;
-                const Eigen::Vector3f min_t = t_center - this->params_.bnb_search_translation;
-                const Eigen::Vector3f max_t = t_center + this->params_.bnb_search_translation;
-                this->bnb_localizer_.set_target(query_occ_map, min_t, max_t);
-
-                const auto bnb_res = this->bnb_localizer_.localize(*from.bnb_cloud, scan_to_ref, cancel);
-                if (is_cancelled(cancel)) {
+                case QueryState::PREPARE_MAP: {
+                    try {
+                        auto occ_map = std::make_shared<algorithms::localization::VoxelOccupancyMap>(
+                            this->queue_, this->bnb_localizer_.resolutions());
+                        occ_map->set_target(*aq.query.bnb_cloud);
+                        aq.query_occ_map = std::move(occ_map);
+                    } catch (const std::exception&) {
+                        add_step_time();
+                        return finish_active_query();
+                    }
+                    if (!begin_next_candidate()) {
+                        add_step_time();
+                        return finish_active_query();
+                    }
+                    add_step_time();
                     break;
                 }
-                attempt.bnb_score_ratio = bnb_res.score_ratio;
-                attempt.bnb_inlier = bnb_res.inlier;
-                attempt.bnb_max_observed_score_ratio = bnb_res.max_observed_score_ratio;
-                attempt.bnb_max_observed_inlier = bnb_res.max_observed_inlier;
-                attempt.bnb_deepest_level = bnb_res.deepest_evaluated_level;
-                attempt.bnb_score_threshold_ratio = this->params_.bnb.score_threshold_ratio;
-                attempt.bnb_converged = bnb_res.converged;
-                attempt.bnb_timed_out = bnb_res.timed_out;
-                attempt.bnb_elapsed_ms = bnb_res.elapsed_ms;
-                if (bnb_res.timed_out) {
-                    ++this->stats_.bnb_timed_out;
-                }
-                if (!bnb_res.converged) {
-                    attempt.status = bnb_res.timed_out ? LoopClosureAttempt::Status::BNB_TIMED_OUT
-                                                       : LoopClosureAttempt::Status::BNB_REJECTED;
-                    this->last_attempts_.push_back(attempt);
-                    continue;
-                }
-                ++this->stats_.bnb_accepted;
 
-                const Eigen::Isometry3f T_to_from_bnb = bnb_res.T * scan_to_ref;
-                const Eigen::Isometry3f bnb_Z_from_to = T_to_from_bnb.inverse();
+                case QueryState::BNB_RUNNING: {
+                    bool done = false;
+                    try {
+                        if (!aq.bnb_session.has_value()) {
+                            throw std::runtime_error("missing BnB session");
+                        }
+                        done = this->bnb_localizer_.step_search(*aq.bnb_session, time_slice, cancel);
+                    } catch (const std::exception&) {
+                        aq.bnb_session.reset();
+                        aq.current_attempt.status = LoopClosureAttempt::Status::EXCEPTION;
+                        emit_attempt(aq.current_attempt);
+                        if (!begin_next_candidate()) {
+                            add_step_time();
+                            return finish_active_query();
+                        }
+                        add_step_time();
+                        break;
+                    }
+                    if (!done) {
+                        add_step_time();
+                        return true;
+                    }
 
-                if (!query_kdtree) {
-                    query_kdtree = algorithms::knn::KDTree::build(this->queue_, *query.registration_cloud);
-                }
-                const PointCloudShared& query_reg = *query.registration_cloud;
-                const PointCloudShared& from_reg_shared = *from.registration_cloud;
+                    const auto bnb_res = this->bnb_localizer_.finish_search(*aq.bnb_session);
+                    aq.bnb_session.reset();
+                    if (is_cancelled(cancel)) {
+                        add_step_time();
+                        return finish_active_query();
+                    }
 
-                const auto gicp_begin = Clock::now();
-                const auto reg_res = this->registration_.align(from_reg_shared, query_reg, *query_kdtree,
-                                                               T_to_from_bnb.matrix());
-                const double gicp_elapsed_ms =
-                    std::chrono::duration<double, std::milli>(Clock::now() - gicp_begin).count();
-
-                const float inlier_ratio =
-                    from_reg_shared.size() > 0U
-                        ? static_cast<float>(reg_res.inlier) / static_cast<float>(from_reg_shared.size())
-                        : 0.0f;
-                const Eigen::Isometry3f measured = reg_res.T;  // T_to_from
-                const Eigen::Isometry3f delta = bnb_Z_from_to * measured;
-                const float translation_change = delta.translation().norm();
-                constexpr float kRadToDeg = 57.29577951308232f;
-                const float rotation_change_deg = Eigen::AngleAxisf(delta.rotation()).angle() * kRadToDeg;
-
-                attempt.gicp_ran = true;
-                attempt.gicp_converged = reg_res.converged;
-                attempt.gicp_inlier_ratio = inlier_ratio;
-                attempt.gicp_translation_change = translation_change;
-                attempt.gicp_rotation_change_deg = rotation_change_deg;
-                attempt.gicp_elapsed_ms = gicp_elapsed_ms;
-
-                if (!reg_res.converged || inlier_ratio < this->verification_.inlier_ratio_threshold ||
-                    translation_change > this->verification_.max_translation_change ||
-                    rotation_change_deg > this->verification_.max_rotation_change_deg) {
-                    attempt.status = LoopClosureAttempt::Status::GICP_REJECTED;
-                    this->last_attempts_.push_back(attempt);
-                    continue;
-                }
-
-                const Eigen::Isometry3f edge_Z = measured.inverse();  // T_from_to
-                algorithms::registration::LinearizedResult final_lin;
-                final_lin.H = reg_res.H_raw;
-                final_lin.error = reg_res.error_raw;
-                final_lin.inlier = reg_res.inlier;
-                try {
-                    final_lin = this->registration_.compute_linearized_result(from_reg_shared, query_reg,
-                                                                              *query_kdtree, measured.matrix());
-                } catch (const std::exception&) {
-                    // Fall back to the final alignment iteration linearization.
+                    aq.current_attempt.bnb_score_ratio = bnb_res.score_ratio;
+                    aq.current_attempt.bnb_inlier = bnb_res.inlier;
+                    aq.current_attempt.bnb_max_observed_score_ratio = bnb_res.max_observed_score_ratio;
+                    aq.current_attempt.bnb_max_observed_inlier = bnb_res.max_observed_inlier;
+                    aq.current_attempt.bnb_deepest_level = bnb_res.deepest_evaluated_level;
+                    aq.current_attempt.bnb_score_threshold_ratio = this->params_.bnb.score_threshold_ratio;
+                    aq.current_attempt.bnb_converged = bnb_res.converged;
+                    aq.current_attempt.bnb_timed_out = bnb_res.timed_out;
+                    aq.current_attempt.bnb_elapsed_ms = bnb_res.elapsed_ms;
+                    if (bnb_res.timed_out) {
+                        ++this->stats_.bnb_timed_out;
+                    }
+                    if (!bnb_res.converged) {
+                        aq.current_attempt.status = bnb_res.timed_out ? LoopClosureAttempt::Status::BNB_TIMED_OUT
+                                                                      : LoopClosureAttempt::Status::BNB_REJECTED;
+                        emit_attempt(aq.current_attempt);
+                        if (!begin_next_candidate()) {
+                            add_step_time();
+                            return finish_active_query();
+                        }
+                        add_step_time();
+                        break;
+                    }
+                    ++this->stats_.bnb_accepted;
+                    aq.current_bnb_result = bnb_res;
+                    aq.state = QueryState::GICP_VERIFY;
+                    add_step_time();
+                    break;
                 }
 
-                const auto s_sq = algorithms::graph::PoseGraphSolver::reduced_chi2_scale(
-                    static_cast<double>(final_lin.error), final_lin.inlier);
-                if (!s_sq.has_value()) {
-                    attempt.status = LoopClosureAttempt::Status::INFORMATION_REJECTED;
-                    this->last_attempts_.push_back(attempt);
-                    continue;
-                }
-                const double calibrated_scale =
-                    static_cast<double>(this->verification_.gicp_information_scale) / (*s_sq);
-                const auto info = algorithms::graph::PoseGraphSolver::information_from_gicp_hessian(
-                    final_lin.H, edge_Z, calibrated_scale);
-                if (!info.has_value()) {
-                    attempt.status = LoopClosureAttempt::Status::INFORMATION_REJECTED;
-                    this->last_attempts_.push_back(attempt);
-                    continue;
-                }
+                case QueryState::GICP_VERIFY: {
+                    try {
+                        const Eigen::Isometry3f T_to_from_bnb = aq.current_bnb_result.T * aq.current_scan_to_ref;
+                        const Eigen::Isometry3f bnb_Z_from_to = T_to_from_bnb.inverse();
 
-                LoopClosureDetection det;
-                det.from = from.id;
-                det.to = query.id;
-                det.Z = edge_Z;
-                det.information = *info;
-                det.inlier_ratio = inlier_ratio;
-                det.translation_change = translation_change;
-                det.rotation_change_deg = rotation_change_deg;
-                det.error = reg_res.error;
-                det.bnb_score_ratio = bnb_res.score_ratio;
-                det.bnb_inlier = bnb_res.inlier;
-                det.bnb_elapsed_ms = bnb_res.elapsed_ms;
-                det.gicp_elapsed_ms = gicp_elapsed_ms;
+                        if (!aq.query_kdtree) {
+                            aq.query_kdtree =
+                                algorithms::knn::KDTree::build(this->queue_, *aq.query.registration_cloud);
+                        }
+                        const PointCloudShared& query_reg = *aq.query.registration_cloud;
+                        const PointCloudShared& from_reg_shared = *aq.current_from.registration_cloud;
 
-                attempt.status = LoopClosureAttempt::Status::ACCEPTED;
-                this->last_attempts_.push_back(attempt);
-                this->verified_pairs_.insert({det.from, det.to});
-                ++this->stats_.gicp_verified;
-                detections.push_back(det);
-            } catch (const std::exception&) {
-                attempt.status = LoopClosureAttempt::Status::EXCEPTION;
-                this->last_attempts_.push_back(attempt);
-                continue;
+                        const auto gicp_begin = Clock::now();
+                        const auto reg_res = this->registration_.align(from_reg_shared, query_reg, *aq.query_kdtree,
+                                                                       T_to_from_bnb.matrix());
+                        const double gicp_elapsed_ms =
+                            std::chrono::duration<double, std::milli>(Clock::now() - gicp_begin).count();
+
+                        const float inlier_ratio =
+                            from_reg_shared.size() > 0U
+                                ? static_cast<float>(reg_res.inlier) / static_cast<float>(from_reg_shared.size())
+                                : 0.0f;
+                        const Eigen::Isometry3f measured = reg_res.T;  // T_to_from
+                        const Eigen::Isometry3f delta = bnb_Z_from_to * measured;
+                        const float translation_change = delta.translation().norm();
+                        constexpr float kRadToDeg = 57.29577951308232f;
+                        const float rotation_change_deg = Eigen::AngleAxisf(delta.rotation()).angle() * kRadToDeg;
+
+                        aq.current_attempt.gicp_ran = true;
+                        aq.current_attempt.gicp_converged = reg_res.converged;
+                        aq.current_attempt.gicp_inlier_ratio = inlier_ratio;
+                        aq.current_attempt.gicp_translation_change = translation_change;
+                        aq.current_attempt.gicp_rotation_change_deg = rotation_change_deg;
+                        aq.current_attempt.gicp_elapsed_ms = gicp_elapsed_ms;
+
+                        if (!reg_res.converged || inlier_ratio < this->verification_.inlier_ratio_threshold ||
+                            translation_change > this->verification_.max_translation_change ||
+                            rotation_change_deg > this->verification_.max_rotation_change_deg) {
+                            aq.current_attempt.status = LoopClosureAttempt::Status::GICP_REJECTED;
+                            emit_attempt(aq.current_attempt);
+                        } else {
+                            const Eigen::Isometry3f edge_Z = measured.inverse();  // T_from_to
+                            algorithms::registration::LinearizedResult final_lin;
+                            final_lin.H = reg_res.H_raw;
+                            final_lin.error = reg_res.error_raw;
+                            final_lin.inlier = reg_res.inlier;
+                            try {
+                                final_lin = this->registration_.compute_linearized_result(
+                                    from_reg_shared, query_reg, *aq.query_kdtree, measured.matrix());
+                            } catch (const std::exception&) {
+                                // Fall back to the final alignment iteration linearization.
+                            }
+
+                            const auto s_sq = algorithms::graph::PoseGraphSolver::reduced_chi2_scale(
+                                static_cast<double>(final_lin.error), final_lin.inlier);
+                            if (!s_sq.has_value()) {
+                                aq.current_attempt.status = LoopClosureAttempt::Status::INFORMATION_REJECTED;
+                                emit_attempt(aq.current_attempt);
+                            } else {
+                                const double calibrated_scale =
+                                    static_cast<double>(this->verification_.gicp_information_scale) / (*s_sq);
+                                const auto info = algorithms::graph::PoseGraphSolver::information_from_gicp_hessian(
+                                    final_lin.H, edge_Z, calibrated_scale);
+                                if (!info.has_value()) {
+                                    aq.current_attempt.status = LoopClosureAttempt::Status::INFORMATION_REJECTED;
+                                    emit_attempt(aq.current_attempt);
+                                } else {
+                                    LoopClosureDetection det;
+                                    det.from = aq.current_from.id;
+                                    det.to = aq.query.id;
+                                    det.Z = edge_Z;
+                                    det.information = *info;
+                                    det.inlier_ratio = inlier_ratio;
+                                    det.translation_change = translation_change;
+                                    det.rotation_change_deg = rotation_change_deg;
+                                    det.error = reg_res.error;
+                                    det.bnb_score_ratio = aq.current_bnb_result.score_ratio;
+                                    det.bnb_inlier = aq.current_bnb_result.inlier;
+                                    det.bnb_elapsed_ms = aq.current_bnb_result.elapsed_ms;
+                                    det.gicp_elapsed_ms = gicp_elapsed_ms;
+
+                                    aq.current_attempt.status = LoopClosureAttempt::Status::ACCEPTED;
+                                    emit_attempt(aq.current_attempt);
+                                    this->verified_pairs_.insert({det.from, det.to});
+                                    ++this->stats_.gicp_verified;
+                                    ++aq.accepted_loops;
+                                    out_detections.push_back(det);
+                                }
+                            }
+                        }
+                    } catch (const std::exception&) {
+                        aq.current_attempt.status = LoopClosureAttempt::Status::EXCEPTION;
+                        emit_attempt(aq.current_attempt);
+                    }
+
+                    if (!begin_next_candidate()) {
+                        add_step_time();
+                        return finish_active_query();
+                    }
+                    add_step_time();
+                    break;
+                }
             }
-        }
+        } while (run_to_completion && this->active_query_.state != QueryState::IDLE);
 
-        return finish_query();
+        return this->active_query_.state != QueryState::IDLE;
+    }
+
+    /// @brief Detect and GICP-verify loop closures for `query_id` against past submaps.
+    std::vector<LoopClosureDetection> detect(const size_t query_id, const std::atomic<bool>* cancel = nullptr) {
+        std::vector<LoopClosureDetection> detections;
+        std::vector<LoopClosureAttempt> attempts;
+        if (!this->start_query(query_id, cancel)) {
+            return detections;
+        }
+        this->step_query(std::chrono::milliseconds(0), cancel, detections, attempts);
+        return detections;
     }
 
     const LoopClosureStats& stats() const { return this->stats_; }
@@ -568,6 +708,37 @@ private:
         EIGEN_MAKE_ALIGNED_OPERATOR_NEW
     };
 
+    enum class QueryState { IDLE, PREPARE_MAP, BNB_RUNNING, GICP_VERIFY };
+
+    struct Candidate {
+        size_t id = 0U;
+        float distance = 0.0f;
+    };
+
+    struct ActiveQuery {
+        QueryState state = QueryState::IDLE;
+        StoredSubmap query;
+        std::vector<Candidate> candidates;
+        size_t candidate_index = 0U;
+        size_t accepted_loops = 0U;
+        algorithms::localization::VoxelOccupancyMap::ConstPtr query_occ_map;
+        algorithms::knn::KDTree::Ptr query_kdtree;
+        StoredSubmap current_from;
+        Eigen::Isometry3f current_scan_to_ref = Eigen::Isometry3f::Identity();
+        LoopClosureAttempt current_attempt;
+        std::optional<algorithms::localization::BranchAndBoundLocalizer::SearchSession> bnb_session;
+        algorithms::localization::BranchAndBoundResult current_bnb_result;
+        double accumulated_query_ms = 0.0;
+
+        EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+    };
+
+    void record_query_time(const double elapsed_ms) {
+        this->stats_.last_query_ms = elapsed_ms;
+        this->stats_.max_query_ms = std::max(this->stats_.max_query_ms, elapsed_ms);
+        this->stats_.total_query_ms += elapsed_ms;
+    }
+
     static algorithms::localization::BranchAndBoundParams make_effective_bnb_params(const LoopClosureParams& params) {
         auto bnb = params.bnb;
         bnb.auto_translation_range = false;
@@ -576,6 +747,24 @@ private:
         bnb.min_rpy = -params.bnb_search_rpy;
         bnb.max_rpy = params.bnb_search_rpy;
         return bnb;
+    }
+
+    static size_t abs_diff(const size_t a, const size_t b) noexcept { return a >= b ? (a - b) : (b - a); }
+
+    bool is_pair_suppressed(const size_t from_id, const size_t query_id) const {
+        if (this->verified_pairs_.count({from_id, query_id}) > 0U) {
+            return true;
+        }
+        if (this->params_.suppression_gap == 0U) {
+            return false;
+        }
+        for (const auto& [v_from, v_to] : this->verified_pairs_) {
+            if (abs_diff(from_id, v_from) <= this->params_.suppression_gap &&
+                abs_diff(query_id, v_to) <= this->params_.suppression_gap) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static bool is_cancelled(const std::atomic<bool>* cancel) {
@@ -653,17 +842,21 @@ private:
     float cumulative_travel_distance_ = 0.0f;
     LoopClosureStats stats_;
     std::vector<LoopClosureAttempt> last_attempts_;
+    ActiveQuery active_query_;
 
 public:
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
 
-/// @brief Externally driven worker running LoopClosureDetector one queued query at a time.
+/// @brief Externally driven worker running LoopClosureDetector one queued query (or time slice) at a time.
 class LoopClosureWorker {
 public:
     LoopClosureWorker(const sycl_utils::DeviceQueue& queue, const LoopClosureParams& params = LoopClosureParams(),
                       const LoopVerificationParams& verification = LoopVerificationParams())
-        : queue_(queue), detector_(queue_, params, verification), max_pending_queries_(params.max_pending_queries) {}
+        : queue_(queue),
+          detector_(queue_, params, verification),
+          max_pending_queries_(params.max_pending_queries),
+          bnb_time_slice_(params.bnb.time_slice) {}
 
     LoopClosureWorker(const LoopClosureWorker&) = delete;
     LoopClosureWorker& operator=(const LoopClosureWorker&) = delete;
@@ -701,17 +894,18 @@ public:
         this->has_pending_poses_ = true;
     }
 
-    /// @brief Check whether queued submaps, pose updates, or queries are waiting to be processed.
+    /// @brief Check whether queued submaps, pose updates, queries, or an active query are pending.
     bool has_pending_work() const {
         std::lock_guard<std::mutex> lock(this->input_mutex_);
         return !this->cancel_flag_.load(std::memory_order_relaxed) &&
-               (!this->pending_submaps_.empty() || this->has_pending_poses_ || !this->pending_query_ids_.empty());
+               (!this->pending_submaps_.empty() || this->has_pending_poses_ || !this->pending_query_ids_.empty() ||
+                this->has_active_query_.load(std::memory_order_acquire));
     }
 
     /// @brief Request immediate cancellation of any in-flight loop-closure search.
     void request_cancel() { this->cancel_flag_.store(true, std::memory_order_release); }
 
-    /// @brief Process pending submap snapshots, pose updates, and at most one loop-closure query.
+    /// @brief Process pending submap snapshots, pose updates, and at most one loop-closure query step.
     /// @return true if any work was processed.
     bool process_next() {
         if (this->cancel_flag_.load(std::memory_order_acquire)) {
@@ -724,6 +918,7 @@ public:
         std::vector<std::pair<size_t, Eigen::Isometry3f>> local_poses;
         bool has_query = false;
         size_t query_id = 0U;
+        const bool already_active = this->detector_.has_active_query();
 
         {
             std::lock_guard<std::mutex> lock(this->input_mutex_);
@@ -737,12 +932,12 @@ public:
                 this->has_pending_poses_ = false;
                 apply_poses = true;
             }
-            if (!this->pending_query_ids_.empty()) {
+            if (!already_active && !this->pending_query_ids_.empty()) {
                 query_id = this->pending_query_ids_.front();
                 this->pending_query_ids_.pop_front();
                 has_query = true;
             }
-            if (local_submaps.empty() && !apply_poses && !has_query) {
+            if (local_submaps.empty() && !apply_poses && !has_query && !already_active) {
                 return false;
             }
         }
@@ -754,25 +949,33 @@ public:
         if (apply_poses) {
             this->detector_.update_poses(local_poses);
         }
-        if (has_query) {
-            auto detections = this->detector_.detect(query_id, &this->cancel_flag_);
-            const auto& attempts = this->detector_.last_attempts();
-            if (!detections.empty() || !attempts.empty()) {
-                std::lock_guard<std::mutex> out_lock(this->output_mutex_);
-                if (!detections.empty()) {
-                    this->results_.insert(this->results_.end(), std::make_move_iterator(detections.begin()),
-                                          std::make_move_iterator(detections.end()));
-                    this->has_pending_results_.store(true, std::memory_order_release);
-                }
-                if (!attempts.empty()) {
-                    for (const auto& attempt : attempts) {
-                        this->attempts_.push_back(attempt);
-                        while (this->attempts_.size() > kMaxBufferedAttempts) {
-                            this->attempts_.pop_front();
-                        }
+
+        std::vector<LoopClosureDetection> detections;
+        std::vector<LoopClosureAttempt> attempts;
+        if (!already_active && has_query) {
+            if (this->detector_.start_query(query_id, &this->cancel_flag_)) {
+                this->detector_.step_query(this->bnb_time_slice_, &this->cancel_flag_, detections, attempts);
+            }
+        } else if (already_active) {
+            this->detector_.step_query(this->bnb_time_slice_, &this->cancel_flag_, detections, attempts);
+        }
+        this->has_active_query_.store(this->detector_.has_active_query(), std::memory_order_release);
+
+        if (!detections.empty() || !attempts.empty()) {
+            std::lock_guard<std::mutex> out_lock(this->output_mutex_);
+            if (!detections.empty()) {
+                this->results_.insert(this->results_.end(), std::make_move_iterator(detections.begin()),
+                                      std::make_move_iterator(detections.end()));
+                this->has_pending_results_.store(true, std::memory_order_release);
+            }
+            if (!attempts.empty()) {
+                for (const auto& attempt : attempts) {
+                    this->attempts_.push_back(attempt);
+                    while (this->attempts_.size() > kMaxBufferedAttempts) {
+                        this->attempts_.pop_front();
                     }
-                    this->has_pending_attempts_.store(true, std::memory_order_release);
                 }
+                this->has_pending_attempts_.store(true, std::memory_order_release);
             }
         }
         {
@@ -823,6 +1026,8 @@ public:
             }
             // Wait for any in-flight process_next() call on another thread to complete.
             std::lock_guard<std::mutex> process_lock(this->process_mutex_);
+            this->detector_.abort_query();
+            this->has_active_query_.store(false, std::memory_order_release);
             return;
         }
         {
@@ -852,6 +1057,8 @@ private:
     sycl_utils::DeviceQueue queue_;
     LoopClosureDetector detector_;
     size_t max_pending_queries_ = 4U;
+    std::chrono::milliseconds bnb_time_slice_{0};
+    std::atomic<bool> has_active_query_{false};
 
     mutable std::mutex process_mutex_;
     mutable std::mutex input_mutex_;

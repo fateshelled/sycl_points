@@ -575,3 +575,122 @@ TEST(GlobalMappingTest, CompactsFinalizedSubmapCloudCapacity) {
         FAIL() << "SYCL exception caught: " << e.what();
     }
 }
+
+TEST(GlobalMappingTest, MultiHopAdjacentEdgesDefaultOneHopOnly) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        auto params = MakeTestParams();
+        params.adjacent_max_gap = 1U;
+        sycl_points::pipeline::GlobalMapping mapping(queue, params);
+
+        for (int i = 0; i < 12 && mapping.finalized_submap_count() < 3U; ++i) {
+            auto cloud = MakePointCloud(queue, MakeScene(0.5f * static_cast<float>(i)));
+            Eigen::Isometry3f T_odom_lidar = Eigen::Isometry3f::Identity();
+            T_odom_lidar.translation() = Eigen::Vector3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
+            mapping.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        mapping.flush();
+
+        ASSERT_GE(mapping.finalized_submap_count(), 3U);
+        for (const auto& edge : mapping.edges()) {
+            const size_t gap = edge.to >= edge.from ? (edge.to - edge.from) : (edge.from - edge.to);
+            EXPECT_EQ(gap, 1U);
+        }
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(GlobalMappingTest, MultiHopAdjacentEdgesConnectOptimizeAndSkipFallback) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        // Compare 2-hop edge information with and without fallback prior:
+        // Use identical scenes so 2-hop pairs pass GICP with valid information.
+        auto params = MakeTestParams();
+        params.adjacent_max_gap = 2U;
+        params.adjacent_max_distance = 10.0f;
+        sycl_points::pipeline::GlobalMapping mapping(queue, params);
+
+        for (int i = 0; i < 16 && mapping.finalized_submap_count() < 4U; ++i) {
+            auto cloud = MakePointCloud(queue, MakeScene(0.5f * static_cast<float>(i)));
+            Eigen::Isometry3f T_odom_lidar = Eigen::Isometry3f::Identity();
+            T_odom_lidar.translation() = Eigen::Vector3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
+            mapping.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        mapping.flush();
+
+        ASSERT_GE(mapping.finalized_submap_count(), 3U);
+        size_t multihop_count = 0U;
+        const auto fallback_info = sycl_points::algorithms::graph::PoseGraphSolver::make_diagonal_information(
+            static_cast<double>(params.odom_fallback_sigma_rotation),
+            static_cast<double>(params.odom_fallback_sigma_translation));
+        for (const auto& edge : mapping.edges()) {
+            const size_t gap = edge.to >= edge.from ? (edge.to - edge.from) : (edge.from - edge.to);
+            if (gap >= 2U) {
+                ++multihop_count;
+                EXPECT_EQ(edge.kind, sycl_points::pipeline::MappingEdge::Kind::GICP);
+                EXPECT_TRUE(edge.verified);
+                EXPECT_TRUE(edge.has_gicp_information);
+                EXPECT_TRUE(edge.information.allFinite());
+                EXPECT_TRUE(edge.information.isApprox(edge.information.transpose(), 1e-8));
+                // Without fallback prior, degenerate axes of the two-wall scene stay strictly below fallback_info
+                // on at least one direction or do not include the added prior.
+                const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> eig_diff(
+                    edge.information - fallback_info);
+                EXPECT_LT(eig_diff.eigenvalues().minCoeff(), 0.0);
+            }
+        }
+        EXPECT_GE(multihop_count, 1U);
+        EXPECT_TRUE(mapping.last_optimization_result().valid());
+
+        // Distance filter smaller than 2-hop separation must skip 2-hop edges without adding OdomFallback.
+        auto filtered_params = MakeTestParams();
+        filtered_params.adjacent_max_gap = 2U;
+        filtered_params.adjacent_max_distance = 0.01f;
+        sycl_points::pipeline::GlobalMapping filtered(queue, filtered_params);
+
+        for (int i = 0; i < 16 && filtered.finalized_submap_count() < 4U; ++i) {
+            auto cloud = MakePointCloud(queue, MakeScene(0.5f * static_cast<float>(i)));
+            Eigen::Isometry3f T_odom_lidar = Eigen::Isometry3f::Identity();
+            T_odom_lidar.translation() = Eigen::Vector3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
+            filtered.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+        filtered.flush();
+
+        for (const auto& edge : filtered.edges()) {
+            const size_t gap = edge.to >= edge.from ? (edge.to - edge.from) : (edge.from - edge.to);
+            EXPECT_EQ(gap, 1U);
+        }
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(GlobalMappingTest, RejectsInvalidMultiHopAdjacentParams) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        {
+            auto params = MakeTestParams();
+            params.adjacent_max_gap = 0U;
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+        {
+            auto params = MakeTestParams();
+            params.adjacent_max_distance = -1.0f;
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+        {
+            auto params = MakeTestParams();
+            params.adjacent_max_distance = std::numeric_limits<float>::quiet_NaN();
+            EXPECT_THROW(sycl_points::pipeline::GlobalMapping(queue, params), std::invalid_argument);
+        }
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}

@@ -44,6 +44,8 @@ global_mapping:
     backend/registration/inlier_ratio_threshold: 0.7  # min GICP inlier ratio [0, 1] to accept an adjacent edge
     backend/registration/max_translation_change: 0.5  # [m] max translation correction from frontend odom relative pose
     backend/registration/max_rotation_change_deg: 2.0 # [deg] max rotation correction from frontend odom relative pose
+    backend/registration/adjacent_max_gap: 3          # max submap index gap for adjacent GICP edges (1 = 1-hop chain)
+    backend/registration/adjacent_max_distance: 10.0  # [m] max distance for k-hop (k >= 2) adjacent edges (<= 0 disables)
 
     # Loop-closure detection (driven by a ROS 2 timer using Branch-and-Bound + GICP).
     # The loop timer shares the backend device by default. Branch-and-Bound launches large scoring kernels, so if
@@ -56,6 +58,7 @@ global_mapping:
     backend/loop/sycl/device_type: ""          # gpu, cpu (empty: inherit backend/sycl/device_type)
     backend/loop/sycl/device_vendor: ""        # default, intel, nvidia, amd, omp (empty: inherit backend)
     backend/loop/min_submap_gap: 5             # min submap index gap between loop endpoints (>= 2)
+    backend/loop/suppression_gap: 3            # index radius around verified loop pairs to skip (0 = exact pair only)
     backend/loop/min_travel_distance: 20.0     # [m] min cumulative travel distance before closing a loop
     backend/loop/search_radius: 20.0           # [m] search radius in map frame around query submap
     backend/loop/max_candidates_per_submap: 1  # max past submaps evaluated per finalized submap
@@ -65,7 +68,7 @@ global_mapping:
     backend/loop/branch_and_bound/min_resolution: 0.8         # [m] finest BnB grid resolution
     backend/loop/branch_and_bound/max_level: 3                # BnB pyramid depth (top res = min_res * factor^max_level)
     backend/loop/branch_and_bound/branch_factor: 2            # BnB spatial branching factor per axis
-    backend/loop/branch_and_bound/score_threshold_ratio: 0.7  # min BnB occupied-hit ratio [0, 1]
+    backend/loop/branch_and_bound/score_threshold_ratio: 0.6  # min BnB occupied-hit ratio [0, 1]
     backend/loop/branch_and_bound/score_batch_size: 4000      # candidate transforms scored per SYCL kernel launch
     backend/loop/branch_and_bound/search_translation/x: 10.0  # [m] +/- x half-width around initial guess
     backend/loop/branch_and_bound/search_translation/y: 10.0  # [m] +/- y half-width around initial guess
@@ -74,7 +77,8 @@ global_mapping:
     backend/loop/branch_and_bound/search_rpy/pitch: 0.17453293 # [rad] +/- pitch half-width (~10 deg)
     backend/loop/branch_and_bound/search_rpy/yaw: 0.17453293   # [rad] +/- yaw half-width (~10 deg)
     backend/loop/branch_and_bound/enable_timeout: true         # enforce per-candidate BnB timeout
-    backend/loop/branch_and_bound/timeout_ms: 10000            # [ms] per-candidate BnB timeout
+    backend/loop/branch_and_bound/timeout_ms: 5000            # [ms] per-candidate BnB timeout
+    backend/loop/branch_and_bound/time_slice_ms: 10           # [ms] BnB execution budget per timer tick (<= 0 disables slicing)
     backend/loop/branch_and_bound/optimality_gap_ratio: 0.2    # stop early when remaining upper bound <= best * (1 + gap) (0 = exact)
     backend/loop/branch_and_bound/accept_best_on_timeout: true # return best leaf above threshold to GICP even on timeout
 

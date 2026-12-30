@@ -22,6 +22,8 @@ struct BranchAndBoundParams {
     float score_threshold_ratio = 0.0f;
     bool enable_timeout = false;
     std::chrono::milliseconds timeout{10000};
+    /// @brief Time budget per step_search call (<= 0 runs without time slicing).
+    std::chrono::milliseconds time_slice{0};
     /// @brief Relative optimality gap used to prune nodes when a leaf above threshold exists (0 = exact).
     float optimality_gap_ratio = 0.0f;
     /// @brief Return the best leaf above threshold as converged even when search timed out.

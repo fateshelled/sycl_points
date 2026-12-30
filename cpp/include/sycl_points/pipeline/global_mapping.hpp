@@ -60,6 +60,10 @@ struct GlobalMappingParams {
     float registration_max_translation_change = 0.5f;
     /// @brief Maximum rotation change from the frontend relative pose in degrees.
     float registration_max_rotation_change_deg = 2.0f;
+    /// @brief Maximum submap index gap for adjacent GICP edges (1 preserves 1-hop chain behavior).
+    size_t adjacent_max_gap = 1U;
+    /// @brief Maximum translation distance [m] between k-hop (k >= 2) submaps (<= 0 disables distance filtering).
+    float adjacent_max_distance = 0.0f;
     /// @brief Minimum inlier ratio of an accepted loop-closure registration.
     float loop_inlier_ratio_threshold = 0.5f;
     /// @brief Maximum translation change from the initial loop guess in meters.
@@ -708,6 +712,12 @@ private:
         if (this->params_.covariance_neighbor_num < 4U) {
             throw std::invalid_argument("GlobalMappingParams::covariance_neighbor_num must be at least 4");
         }
+        if (this->params_.adjacent_max_gap < 1U) {
+            throw std::invalid_argument("GlobalMappingParams::adjacent_max_gap must be at least 1");
+        }
+        if (!std::isfinite(this->params_.adjacent_max_distance) || this->params_.adjacent_max_distance < 0.0f) {
+            throw std::invalid_argument("GlobalMappingParams::adjacent_max_distance must be finite and non-negative");
+        }
         if (!std::isfinite(this->params_.odom_fallback_sigma_rotation) ||
             this->params_.odom_fallback_sigma_rotation <= 0.0f) {
             throw std::invalid_argument("GlobalMappingParams::odom_fallback_sigma_rotation must be positive");
@@ -980,8 +990,12 @@ private:
             neighbor.has_T_map = true;
         }
 
-        this->save_submap(record, *cloud);
-        this->enqueue_submap_for_loop_closure(record);
+        if (this->connect_multihop_adjacent_edges(id)) {
+            this->optimize_pose_graph();
+        }
+
+        this->save_submap(this->submaps_[id], *cloud);
+        this->enqueue_submap_for_loop_closure(this->submaps_[id]);
     }
 
     void enqueue_submap_for_loop_closure(SubmapRecord& record) {
@@ -1037,9 +1051,64 @@ private:
         return record.registration_kdtree;
     }
 
+    bool connect_multihop_adjacent_edges(const size_t id) {
+        if (this->params_.adjacent_max_gap < 2U || id < 2U || id >= this->submaps_.size()) {
+            return false;
+        }
+        auto& current = this->submaps_[id];
+        if (!current.finalized || !current.has_T_map) {
+            return false;
+        }
+        const auto target_cloud = this->get_or_build_registration_cloud(current);
+        if (!target_cloud || target_cloud->size() < 4U || !target_cloud->has_cov()) {
+            return false;
+        }
+
+        std::shared_ptr<const algorithms::knn::KDTree> target_tree;
+        bool added = false;
+        const size_t max_gap = std::min(this->params_.adjacent_max_gap, id);
+        for (size_t gap = 2U; gap <= max_gap; ++gap) {
+            const size_t prev_id = id - gap;
+            auto& prev = this->submaps_[prev_id];
+            if (!prev.finalized || !prev.has_T_map) {
+                continue;
+            }
+            if (this->params_.adjacent_max_distance > 0.0f) {
+                const float distance = (current.T_map_S.translation() - prev.T_map_S.translation()).norm();
+                if (distance > this->params_.adjacent_max_distance) {
+                    continue;
+                }
+            }
+            const auto source_cloud = this->get_or_build_registration_cloud(prev);
+            if (!source_cloud || source_cloud->size() < 4U || !source_cloud->has_cov()) {
+                continue;
+            }
+            if (!target_tree) {
+                target_tree = this->get_or_build_registration_kdtree(current);
+                if (!target_tree) {
+                    return added;
+                }
+            }
+            const Eigen::Isometry3f initial_Z = prev.T_map_S.inverse() * current.T_map_S;
+            if (!initial_Z.matrix().allFinite()) {
+                continue;
+            }
+            const MappingEdge edge = this->register_submap_pair(prev_id, id, *source_cloud, *target_cloud, *target_tree,
+                                                                initial_Z, MappingEdge::Kind::GICP, false);
+            if (!edge.verified || !edge.has_gicp_information) {
+                continue;
+            }
+            this->edges_.push_back(edge);
+            this->metadata_dirty_ = true;
+            added = true;
+        }
+        return added;
+    }
+
     MappingEdge register_submap_pair(const size_t from_id, const size_t to_id, const PointCloudShared& source_cloud,
                                      const PointCloudShared& target_cloud, const algorithms::knn::KDTree& target_tree,
-                                     const Eigen::Isometry3f& initial_Z_from_to, const MappingEdge::Kind gicp_kind) {
+                                     const Eigen::Isometry3f& initial_Z_from_to, const MappingEdge::Kind gicp_kind,
+                                     const bool add_fallback_prior = true) {
         MappingEdge edge;
         edge.from = from_id;
         edge.to = to_id;
@@ -1110,15 +1179,15 @@ private:
                 const auto info = algorithms::graph::PoseGraphSolver::information_from_gicp_hessian(final_lin.H, edge.Z,
                                                                                                     calibrated_scale);
                 if (info.has_value()) {
-                    // Adjacent edges carry a frontend odometry prior, so add fallback_information() to
-                    // keep degenerate directions constrained; loop edges keep pure geometric information.
-                    // Note: this double-counts the odometry prior along well-constrained axes, so keep
-                    // odom_fallback_sigma_* conservative when tuning relative weights.
-                    edge.information = is_loop ? *info : (*info + this->fallback_information());
+                    // 1-hop adjacent edges carry a frontend odometry prior, so add fallback_information() to
+                    // keep degenerate directions constrained; k-hop (k >= 2) and loop edges keep pure geometric
+                    // information to avoid double-counting the odometry prior.
+                    const bool use_prior = !is_loop && add_fallback_prior;
+                    edge.information = use_prior ? (*info + this->fallback_information()) : *info;
                     edge.has_gicp_information = true;
                 }
             }
-            if (is_loop && !edge.has_gicp_information) {
+            if ((is_loop || !add_fallback_prior) && !edge.has_gicp_information) {
                 edge.verified = false;
                 edge.kind = MappingEdge::Kind::OdomFallback;
             }

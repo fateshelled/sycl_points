@@ -129,10 +129,20 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
         "backend/registration/max_translation_change", params.mapping.registration_max_translation_change));
     params.mapping.registration_max_rotation_change_deg = static_cast<float>(node->declare_parameter<double>(
         "backend/registration/max_rotation_change_deg", params.mapping.registration_max_rotation_change_deg));
+    const int64_t adjacent_max_gap = node->declare_parameter<int64_t>(
+        "backend/registration/adjacent_max_gap", static_cast<int64_t>(params.mapping.adjacent_max_gap));
+    params.mapping.adjacent_max_distance = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/adjacent_max_distance", params.mapping.adjacent_max_distance));
+    if (adjacent_max_gap < 1) {
+        throw std::invalid_argument("backend/registration/adjacent_max_gap must be at least 1");
+    }
+    params.mapping.adjacent_max_gap = static_cast<size_t>(adjacent_max_gap);
     params.mapping.loop_closure.enable =
         node->declare_parameter<bool>("backend/loop/enable", params.mapping.loop_closure.enable);
     const int64_t loop_min_submap_gap = node->declare_parameter<int64_t>(
         "backend/loop/min_submap_gap", static_cast<int64_t>(params.mapping.loop_closure.min_submap_gap));
+    const int64_t loop_suppression_gap = node->declare_parameter<int64_t>(
+        "backend/loop/suppression_gap", static_cast<int64_t>(params.mapping.loop_closure.suppression_gap));
     params.mapping.loop_closure.min_travel_distance = static_cast<float>(node->declare_parameter<double>(
         "backend/loop/min_travel_distance", params.mapping.loop_closure.min_travel_distance));
     params.mapping.loop_closure.search_radius = static_cast<float>(
@@ -179,6 +189,9 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
     const int64_t bnb_timeout_ms = node->declare_parameter<int64_t>(
         "backend/loop/branch_and_bound/timeout_ms",
         static_cast<int64_t>(params.mapping.loop_closure.bnb.timeout.count()));
+    const int64_t bnb_time_slice_ms = node->declare_parameter<int64_t>(
+        "backend/loop/branch_and_bound/time_slice_ms",
+        static_cast<int64_t>(params.mapping.loop_closure.bnb.time_slice.count()));
     params.mapping.loop_closure.bnb.optimality_gap_ratio = static_cast<float>(node->declare_parameter<double>(
         "backend/loop/branch_and_bound/optimality_gap_ratio", params.mapping.loop_closure.bnb.optimality_gap_ratio));
     params.mapping.loop_closure.bnb.accept_best_on_timeout = node->declare_parameter<bool>(
@@ -187,6 +200,9 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
 
     if (loop_min_submap_gap < 2) {
         throw std::invalid_argument("backend/loop/min_submap_gap must be at least 2");
+    }
+    if (loop_suppression_gap < 0) {
+        throw std::invalid_argument("backend/loop/suppression_gap must not be negative");
     }
     if (loop_max_candidates <= 0) {
         throw std::invalid_argument("backend/loop/max_candidates_per_submap must be positive");
@@ -209,11 +225,15 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
     if (bnb_timeout_ms < 0) {
         throw std::invalid_argument("backend/loop/branch_and_bound/timeout_ms must not be negative");
     }
+    if (bnb_time_slice_ms < 0) {
+        throw std::invalid_argument("backend/loop/branch_and_bound/time_slice_ms must not be negative");
+    }
     if (!std::isfinite(params.mapping.loop_closure.bnb.optimality_gap_ratio) ||
         params.mapping.loop_closure.bnb.optimality_gap_ratio < 0.0f) {
         throw std::invalid_argument("backend/loop/branch_and_bound/optimality_gap_ratio must be finite and non-negative");
     }
     params.mapping.loop_closure.min_submap_gap = static_cast<size_t>(loop_min_submap_gap);
+    params.mapping.loop_closure.suppression_gap = static_cast<size_t>(loop_suppression_gap);
     params.mapping.loop_closure.max_candidates_per_submap = static_cast<size_t>(loop_max_candidates);
     params.mapping.loop_closure.max_loops_per_submap = static_cast<size_t>(loop_max_loops);
     params.mapping.loop_closure.max_pending_queries = static_cast<size_t>(loop_max_pending_queries);
@@ -221,6 +241,7 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
     params.mapping.loop_closure.bnb.branch_factor = static_cast<int>(bnb_branch_factor);
     params.mapping.loop_closure.bnb.score_batch_size = static_cast<size_t>(bnb_score_batch_size);
     params.mapping.loop_closure.bnb.timeout = std::chrono::milliseconds(bnb_timeout_ms);
+    params.mapping.loop_closure.bnb.time_slice = std::chrono::milliseconds(bnb_time_slice_ms);
 
     params.mapping.loop_inlier_ratio_threshold = static_cast<float>(node->declare_parameter<double>(
         "backend/loop/inlier_ratio_threshold", params.mapping.loop_inlier_ratio_threshold));
@@ -610,6 +631,7 @@ private:
                                 static_cast<unsigned long>(this->mapping_->graph_revision()),
                                 det.bnb_elapsed_ms, det.gicp_elapsed_ms, apply_ms, opt_ms);
                 }
+                this->log_graph_status("Graph updated");
             }
         }
 
@@ -756,9 +778,13 @@ private:
             }
             const Eigen::Isometry3f T_odom_lidar = pose_from_msg(msg.lidar_pose.pose);
             const double scan_stamp = stamp_seconds(msg.lidar_pose.header.stamp);
+            const size_t finalized_before = this->mapping_->finalized_submap_count();
             const size_t edges_before = this->mapping_->edges().size();
             this->mapping_->add_scan_in_place(*this->scan_cloud_, T_odom_lidar, msg.sequence, scan_stamp);
             ++this->log_.processed;
+            if (this->mapping_->finalized_submap_count() > finalized_before) {
+                this->log_graph_status("Submap finalized");
+            }
             if (this->mapping_->edges().size() > edges_before) {
                 const auto& edges = this->mapping_->edges();
                 for (size_t i = edges_before; i < edges.size(); ++i) {
@@ -985,8 +1011,52 @@ private:
             loop_stats.max_query_ms);
     }
 
+    struct EdgeCounts {
+        size_t total = 0U;
+        size_t gicp_1hop = 0U;
+        size_t gicp_khop = 0U;
+        size_t fallback = 0U;
+        size_t loop = 0U;
+    };
+
+    EdgeCounts count_edges() const {
+        EdgeCounts counts;
+        const auto& edges = this->mapping_->edges();
+        counts.total = edges.size();
+        for (const auto& edge : edges) {
+            switch (edge.kind) {
+                case pipeline::MappingEdge::Kind::LoopGICP:
+                    ++counts.loop;
+                    break;
+                case pipeline::MappingEdge::Kind::OdomFallback:
+                    ++counts.fallback;
+                    break;
+                case pipeline::MappingEdge::Kind::GICP: {
+                    const size_t gap = edge.to >= edge.from ? (edge.to - edge.from) : (edge.from - edge.to);
+                    if (gap <= 1U) {
+                        ++counts.gicp_1hop;
+                    } else {
+                        ++counts.gicp_khop;
+                    }
+                    break;
+                }
+            }
+        }
+        return counts;
+    }
+
+    void log_graph_status(const char* event) const {
+        const auto counts = this->count_edges();
+        RCLCPP_INFO(this->get_logger(),
+                    "%s: submaps=%zu (finalized=%zu) edges=%zu (1hop=%zu khop=%zu fallback=%zu loop=%zu) graph_rev=%lu",
+                    event, this->mapping_->submaps().size(), this->mapping_->finalized_submap_count(), counts.total,
+                    counts.gicp_1hop, counts.gicp_khop, counts.fallback, counts.loop,
+                    static_cast<unsigned long>(this->mapping_->graph_revision()));
+    }
+
     void log_diagnostics() const {
         const auto& stats = this->mapping_->submaps();
+        const auto edge_counts = this->count_edges();
         const auto storage = this->mapping_->storage_snapshot();
         const auto loop_stats = this->mapping_->loop_closure_stats();
         const double mean_loop_ms =
@@ -995,12 +1065,14 @@ private:
                 : 0.0;
         RCLCPP_INFO(
             this->get_logger(),
-            "Global mapping stopped: received=%lu processed=%lu submaps=%zu edges=%zu graph_revision=%lu "
+            "Global mapping stopped: received=%lu processed=%lu submaps=%zu "
+            "edges=%zu[1hop=%zu khop=%zu fallback=%zu loop=%zu] graph_revision=%lu "
             "gaps=%lu dropped[queue=%lu frame=%lu stamp=%lu deskew=%lu pose=%lu empty=%lu] resets=%lu "
             "storage[active=%zu/%zu old=%zu/%zu rehash_failures=%lu insertion_failures=%lu] "
             "loop[applied=%lu queries=%lu candidates=%lu bnb=%lu timeout=%lu gicp=%lu dropped=%lu mean=%.1fms max=%.1fms]",
             static_cast<unsigned long>(this->log_.received), static_cast<unsigned long>(this->log_.processed),
-            stats.size(), this->mapping_->edges().size(), static_cast<unsigned long>(this->mapping_->graph_revision()),
+            stats.size(), edge_counts.total, edge_counts.gicp_1hop, edge_counts.gicp_khop, edge_counts.fallback,
+            edge_counts.loop, static_cast<unsigned long>(this->mapping_->graph_revision()),
             static_cast<unsigned long>(this->log_.sequence_gaps),
             static_cast<unsigned long>(this->log_.dropped_queue),
             static_cast<unsigned long>(this->log_.dropped_frame_mismatch),

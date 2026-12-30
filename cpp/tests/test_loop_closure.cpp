@@ -565,3 +565,181 @@ TEST(LoopClosureTest, FlushDefaultCancelsPendingQueriesAndFinalizesCleanly) {
         FAIL() << "SYCL exception caught: " << e.what();
     }
 }
+
+TEST(LoopClosureTest, SuppressionGapZeroOnlySkipsExactVerifiedPair) {
+    try {
+        sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        const auto cloud = make_cpu_cloud_with_cov(queue, make_6dof_room_points());
+        auto params = make_test_loop_params();
+        params.min_submap_gap = 4U;
+        params.min_travel_distance = 1.0f;
+        params.search_radius = 15.0f;
+        params.suppression_gap = 0U;
+
+        sycl_points::pipeline::LoopClosureDetector detector(queue, params);
+        for (size_t i = 0; i <= 7; ++i) {
+            sycl_points::pipeline::LoopSubmapSnapshot snap;
+            snap.id = i;
+            snap.T_odom_S = Eigen::Isometry3f(Eigen::Translation3f(2.0f * static_cast<float>(i), 0.0f, 0.0f));
+            snap.T_map_S = Eigen::Isometry3f::Identity();
+            snap.registration_cloud = cloud;
+            detector.add_submap(std::move(snap));
+        }
+
+        // First detection establishes verified pair (0, 5).
+        const auto first = detector.detect(5U);
+        ASSERT_EQ(first.size(), 1U);
+        EXPECT_EQ(first.front().from, 0U);
+        EXPECT_EQ(first.front().to, 5U);
+        const uint64_t tested_after_first = detector.stats().candidates_tested;
+
+        // Exact pair (0, 5) is excluded; remaining eligible candidate (1, 5) is still evaluated.
+        const auto repeat = detector.detect(5U);
+        ASSERT_EQ(repeat.size(), 1U);
+        EXPECT_EQ(repeat.front().from, 1U);
+        EXPECT_EQ(repeat.front().to, 5U);
+        EXPECT_GT(detector.stats().candidates_tested, tested_after_first);
+
+        // Neighboring query 6 is also evaluated because suppression_gap == 0.
+        const auto next_query = detector.detect(6U);
+        ASSERT_EQ(next_query.size(), 1U);
+        EXPECT_EQ(next_query.front().to, 6U);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(LoopClosureTest, SuppressionGapSkipsNearbyPairsAndKeepsDistantPairs) {
+    try {
+        sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        const auto cloud = make_cpu_cloud_with_cov(queue, make_6dof_room_points());
+        auto params = make_test_loop_params();
+        params.min_submap_gap = 4U;
+        params.min_travel_distance = 1.0f;
+        params.search_radius = 15.0f;
+        params.suppression_gap = 2U;
+
+        sycl_points::pipeline::LoopClosureDetector detector(queue, params);
+        // Only submaps 0, 1, 5, 6, 9, 10 are near the origin; submaps 2, 3, 4, 7, 8 are far away.
+        for (size_t i = 0; i <= 10; ++i) {
+            sycl_points::pipeline::LoopSubmapSnapshot snap;
+            snap.id = i;
+            snap.T_odom_S = Eigen::Isometry3f(Eigen::Translation3f(2.0f * static_cast<float>(i), 0.0f, 0.0f));
+            const bool near_origin = (i <= 1U || i == 5U || i == 6U || i == 9U || i == 10U);
+            snap.T_map_S = near_origin ? Eigen::Isometry3f::Identity()
+                                       : Eigen::Isometry3f(Eigen::Translation3f(100.0f, 100.0f, 0.0f));
+            snap.registration_cloud = cloud;
+            detector.add_submap(std::move(snap));
+        }
+
+        // First loop establishes (0, 5).
+        const auto first = detector.detect(5U);
+        ASSERT_EQ(first.size(), 1U);
+        EXPECT_EQ(first.front().from, 0U);
+        EXPECT_EQ(first.front().to, 5U);
+        const uint64_t tested_after_first = detector.stats().candidates_tested;
+
+        // Query 6 only has candidates 0 and 1 within search radius; both have |from-0|<=2 && |6-5|<=2.
+        const auto suppressed = detector.detect(6U);
+        EXPECT_TRUE(suppressed.empty());
+        EXPECT_TRUE(detector.last_attempts().empty());
+        EXPECT_EQ(detector.stats().candidates_tested, tested_after_first);
+
+        // Query 9 is |9-5| = 4 > suppression_gap(2) away from (0, 5), so it must still be detected.
+        const auto distant = detector.detect(9U);
+        ASSERT_EQ(distant.size(), 1U);
+        EXPECT_EQ(distant.front().to, 9U);
+        EXPECT_GT(detector.stats().candidates_tested, tested_after_first);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(LoopClosureTest, WorkerTimeSlicedStateMachineCompletesAndDrains) {
+    try {
+        sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        const auto world_pts = make_6dof_room_points();
+        const Eigen::Isometry3f T_true_from_to =
+            Eigen::Translation3f(1.5f, -1.0f, 0.2f) *
+            Eigen::AngleAxisf(0.35f, Eigen::Vector3f::UnitZ());
+        const auto cloud_0 = make_cpu_cloud_with_cov(queue, world_pts, Eigen::Isometry3f::Identity());
+        const auto cloud_5 = make_cpu_cloud_with_cov(queue, world_pts, T_true_from_to.inverse());
+
+        auto params = make_test_loop_params();
+        params.min_submap_gap = 5U;
+        params.bnb.time_slice = std::chrono::milliseconds(1);
+        params.bnb.score_batch_size = 16U;
+
+        sycl_points::pipeline::LoopVerificationParams verification;
+        verification.inlier_ratio_threshold = 0.5f;
+        verification.max_translation_change = 2.0f;
+        verification.max_rotation_change_deg = 15.0f;
+
+        sycl_points::pipeline::LoopClosureWorker worker(queue, params, verification);
+        for (size_t id = 0; id <= 5; ++id) {
+            sycl_points::pipeline::LoopSubmapSnapshot snap;
+            snap.id = id;
+            snap.T_odom_S = Eigen::Isometry3f(Eigen::Translation3f(4.0f * static_cast<float>(id), 0.0f, 0.0f));
+            snap.T_map_S = Eigen::Isometry3f::Identity();
+            snap.registration_cloud = (id == 5U) ? cloud_5 : cloud_0;
+            worker.enqueue_submap(std::move(snap));
+        }
+
+        // First call should start and leave the query active across multiple ticks.
+        ASSERT_TRUE(worker.process_next());
+        size_t ticks = 1U;
+        while (worker.has_pending_work() && ticks < 2000U) {
+            ASSERT_TRUE(worker.process_next());
+            ++ticks;
+        }
+        EXPECT_GT(ticks, 1U);
+        EXPECT_FALSE(worker.has_pending_work());
+
+        const auto detections = worker.drain_results();
+        ASSERT_EQ(detections.size(), 1U);
+        EXPECT_EQ(detections.front().from, 0U);
+        EXPECT_EQ(detections.front().to, 5U);
+        const Eigen::Isometry3f pose_err = T_true_from_to.inverse() * detections.front().Z;
+        EXPECT_LT(pose_err.translation().norm(), 0.15f);
+        EXPECT_LT(Eigen::AngleAxisf(pose_err.rotation()).angle(), 0.05f);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(LoopClosureTest, WorkerFinishCancelClearsActiveQuerySafely) {
+    try {
+        sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        const auto cloud = make_cpu_cloud_with_cov(queue, make_6dof_room_points());
+        auto params = make_test_loop_params();
+        params.min_submap_gap = 5U;
+        params.bnb.time_slice = std::chrono::milliseconds(1);
+        params.bnb.score_batch_size = 16U;
+
+        sycl_points::pipeline::LoopClosureWorker worker(queue, params);
+        for (size_t id = 0; id <= 5; ++id) {
+            sycl_points::pipeline::LoopSubmapSnapshot snap;
+            snap.id = id;
+            snap.T_odom_S = Eigen::Isometry3f(Eigen::Translation3f(4.0f * static_cast<float>(id), 0.0f, 0.0f));
+            snap.T_map_S = Eigen::Isometry3f::Identity();
+            snap.registration_cloud = cloud;
+            worker.enqueue_submap(std::move(snap));
+        }
+
+        // Advance into the active query state, then cancel immediately.
+        EXPECT_TRUE(worker.process_next());
+        EXPECT_TRUE(worker.has_pending_work());
+        worker.finish(true);
+        EXPECT_FALSE(worker.has_pending_work());
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
