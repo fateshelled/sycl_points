@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -12,6 +14,12 @@
 #include <sycl_points_msgs/msg/mapping_scan.hpp>
 
 namespace sycl_points::ros2 {
+
+/// Optional dynamically-compensated gravity-up observation in the LiDAR frame.
+struct MappingScanGravity {
+    Eigen::Vector3f gravity_up = Eigen::Vector3f::Zero();  // unit up vector in LiDAR frame
+    float sigma_rad = 0.0f;                                // effective angular std-dev [rad]
+};
 
 /// Publish scan and LiDAR pose atomically; the mapper never has to synchronize
 /// separate odometry and point cloud topics (whose odometry pose is for base_link).
@@ -37,7 +45,8 @@ public:
     void skip() { ++sequence_; }
 
     void publish(const std_msgs::msg::Header& scan_header, const std::string& odom_frame,
-                 const Eigen::Isometry3f& lidar_pose, const PointCloudShared& cloud, bool deskewed) {
+                 const Eigen::Isometry3f& lidar_pose, const PointCloudShared& cloud, bool deskewed,
+                 const std::optional<MappingScanGravity>& gravity = std::nullopt) {
         const uint64_t sequence = sequence_++;
         if (!has_subscribers()) return;
 
@@ -58,6 +67,21 @@ public:
         message.lidar_pose.pose.orientation.y = q.y();
         message.lidar_pose.pose.orientation.z = q.z();
         message.lidar_pose.pose.orientation.w = q.w();
+        if (gravity.has_value() && gravity->gravity_up.allFinite() && gravity->gravity_up.norm() > 1e-6f &&
+            std::isfinite(gravity->sigma_rad) && gravity->sigma_rad > 0.0f) {
+            const Eigen::Vector3f u = gravity->gravity_up.normalized();
+            message.has_gravity = true;
+            message.gravity_up.x = u.x();
+            message.gravity_up.y = u.y();
+            message.gravity_up.z = u.z();
+            message.gravity_sigma_rad = gravity->sigma_rad;
+        } else {
+            message.has_gravity = false;
+            message.gravity_up.x = 0.0;
+            message.gravity_up.y = 0.0;
+            message.gravity_up.z = 0.0;
+            message.gravity_sigma_rad = 0.0f;
+        }
         publisher_->publish(std::move(message));
     }
 

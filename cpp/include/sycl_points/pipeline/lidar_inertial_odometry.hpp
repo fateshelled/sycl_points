@@ -124,6 +124,9 @@ public:
     }
     const auto& get_registration_result() const { return *this->reg_result_; }
     const imu::State& get_lio_state() const { return this->x_; }
+    const algorithms::lio::GravityMeasurement& get_last_gravity_measurement() const {
+        return this->last_gravity_measurement_;
+    }
 
     // -------------------------------------------------------------------------
     // IMU measurement feed (thread-safe)
@@ -286,7 +289,8 @@ public:
 
             this->reset_imu_preintegration();
             this->gravity_estimator_->clear();
-            if (this->params_.lio.registration.gravity_prior.enable) {
+            this->last_gravity_measurement_ = {};
+            if (this->params_.lio.registration.gravity_prior.window_duration_sec > 0.0f) {
                 this->gravity_estimator_->push_frame(timestamp, this->x_.position, this->x_.rotation, {});
             }
             return ResultType::first_frame;
@@ -312,6 +316,7 @@ public:
                 // accepted state and reset timestamp remain unchanged, so the
                 // next frame can rebuild the complete interval exactly once.
                 this->reset_imu_preintegration();
+                this->last_gravity_measurement_ = {};
                 this->error_message_ = std::string("lio_registration: ") + e.what();
                 std::cerr << "[LidarInertialOdometry] " << this->error_message_ << std::endl;
                 return ResultType::error;
@@ -374,6 +379,7 @@ private:
     pointcloud_processing::PCProcessor::Ptr pc_processor_ = nullptr;
     algorithms::lio::LIORegistration::Ptr lio_registration_ = nullptr;
     std::shared_ptr<algorithms::lio::DynamicGravityEstimator> gravity_estimator_ = nullptr;
+    algorithms::lio::GravityMeasurement last_gravity_measurement_;
 
     algorithms::registration::RegistrationResult::Ptr reg_result_ = nullptr;
 
@@ -568,6 +574,7 @@ private:
         this->last_imu_reset_timestamp_ = timestamp;
         this->reset_imu_preintegration();
         this->gravity_estimator_->clear();
+        this->last_gravity_measurement_ = {};
 
         this->error_message_ = "point cloud size is too small; propagated with IMU only";
         return ResultType::imu_only;
@@ -615,8 +622,11 @@ private:
         this->x_ = result.state;
         clamp_bias_norm(this->x_.accel_bias, this->params_.lio.bias_estimation.max_accel_bias);
         clamp_bias_norm(this->x_.gyro_bias, this->params_.lio.bias_estimation.max_gyro_bias);
-        if (this->params_.lio.registration.gravity_prior.enable) {
+        if (this->params_.lio.registration.gravity_prior.window_duration_sec > 0.0f) {
             this->gravity_estimator_->push_frame(timestamp, this->x_.position, this->x_.rotation, this->imu_batch_);
+            this->last_gravity_measurement_ = this->gravity_estimator_->estimate(this->x_.accel_bias);
+        } else {
+            this->last_gravity_measurement_ = {};
         }
         reset_imu_preintegration();
         return result.registration_result;

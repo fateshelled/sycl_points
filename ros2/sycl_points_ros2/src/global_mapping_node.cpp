@@ -259,6 +259,19 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
         "backend/graph/odom_fallback_sigma_translation", params.mapping.odom_fallback_sigma_translation));
     params.mapping.gicp_information_scale = static_cast<float>(
         node->declare_parameter<double>("backend/graph/gicp_information_scale", params.mapping.gicp_information_scale));
+    params.mapping.gravity_prior.enable = node->declare_parameter<bool>(
+        "backend/graph/gravity_prior/enable", params.mapping.gravity_prior.enable);
+    params.mapping.gravity_prior.sigma_rad = static_cast<float>(node->declare_parameter<double>(
+        "backend/graph/gravity_prior/sigma_rad", params.mapping.gravity_prior.sigma_rad));
+    params.mapping.gravity_prior.huber_delta_rad = static_cast<float>(node->declare_parameter<double>(
+        "backend/graph/gravity_prior/huber_delta_rad", params.mapping.gravity_prior.huber_delta_rad));
+    const int64_t gravity_min_observations = node->declare_parameter<int64_t>(
+        "backend/graph/gravity_prior/min_observations",
+        static_cast<int64_t>(params.mapping.gravity_prior.min_observations));
+    if (gravity_min_observations < 1) {
+        throw std::invalid_argument("backend/graph/gravity_prior/min_observations must be at least 1");
+    }
+    params.mapping.gravity_prior.min_observations = static_cast<size_t>(gravity_min_observations);
     const int64_t graph_max_iterations = node->declare_parameter<int64_t>(
         "backend/graph/max_iterations", static_cast<int64_t>(params.mapping.graph_solver.max_iterations));
     const int64_t graph_max_inner_iterations = node->declare_parameter<int64_t>(
@@ -800,9 +813,21 @@ private:
             }
             const Eigen::Isometry3f T_odom_lidar = pose_from_msg(msg.lidar_pose.pose);
             const double scan_stamp = stamp_seconds(msg.lidar_pose.header.stamp);
+            std::optional<pipeline::GravityObservation> gravity_obs;
+            if (msg.has_gravity) {
+                const Eigen::Vector3f u(static_cast<float>(msg.gravity_up.x), static_cast<float>(msg.gravity_up.y),
+                                        static_cast<float>(msg.gravity_up.z));
+                const float sigma = msg.gravity_sigma_rad;
+                if (u.allFinite() && u.norm() > 1e-6f && std::isfinite(sigma) && sigma > 0.0f) {
+                    gravity_obs = pipeline::GravityObservation{u.normalized(), sigma};
+                } else {
+                    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                                         "Ignoring invalid gravity observation in MappingScan");
+                }
+            }
             const size_t finalized_before = this->mapping_->finalized_submap_count();
             const size_t edges_before = this->mapping_->edges().size();
-            this->mapping_->add_scan_in_place(*this->scan_cloud_, T_odom_lidar, msg.sequence, scan_stamp);
+            this->mapping_->add_scan_in_place(*this->scan_cloud_, T_odom_lidar, msg.sequence, scan_stamp, gravity_obs);
             ++this->log_.processed;
             if (this->mapping_->finalized_submap_count() > finalized_before) {
                 const auto& submaps = this->mapping_->submaps();

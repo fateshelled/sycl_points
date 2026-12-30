@@ -55,6 +55,12 @@ inline const char* to_string(const SubmapRestartReason reason) {
     return "none";
 }
 
+/// @brief Optional per-scan gravity-up observation in the LiDAR frame.
+struct GravityObservation {
+    Eigen::Vector3f gravity_up_lidar = Eigen::Vector3f::Zero();
+    float sigma_rad = 0.0f;  // angular std-dev [rad] (> 0)
+};
+
 /// @brief Parameters of the global mapping backend.
 struct GlobalMappingParams {
     /// @brief Voxel size of the stored submaps in meters.
@@ -109,6 +115,14 @@ struct GlobalMappingParams {
     float gicp_information_scale = 1.0f;
     /// @brief Sparse pose-graph optimizer parameters.
     algorithms::graph::PoseGraphSolverParams graph_solver;
+    /// @brief Per-submap unary roll/pitch gravity-direction prior applied when observations are provided (e.g. LIO).
+    struct GravityPrior {
+        bool enable = true;
+        float sigma_rad = 0.03f;        // [rad] floor angular std-dev combined with accumulated scan sigma
+        float huber_delta_rad = 0.05f;  // [rad] Huber threshold (<= 0 disables)
+        size_t min_observations = 1U;   // min valid gravity scans per submap to attach a prior
+    };
+    GravityPrior gravity_prior;
     /// @brief Asynchronous Branch-and-Bound loop closure parameters.
     LoopClosureParams loop_closure;
     /// @brief L-infinity box filter applied to incoming scans in the LiDAR frame.
@@ -149,6 +163,17 @@ struct SubmapRecord {
     PointCloudShared::ConstPtr registration_cloud = nullptr;
     /// @brief Lazily built KDTree over `registration_cloud` for repeated registration as a target.
     std::shared_ptr<const algorithms::knn::KDTree> registration_kdtree = nullptr;
+    /// @brief Precision-weighted sum of gravity-up unit vectors in the submap local frame.
+    Eigen::Vector3d gravity_up_weighted_sum = Eigen::Vector3d::Zero();
+    double gravity_weight_sum = 0.0;
+    size_t gravity_observation_count = 0U;
+
+    bool has_gravity_prior(const size_t min_observations = 1U) const {
+        return this->gravity_observation_count >= min_observations && this->gravity_weight_sum > 0.0 &&
+               this->gravity_up_weighted_sum.allFinite() && this->gravity_up_weighted_sum.norm() > 1e-6;
+    }
+
+    Eigen::Vector3d gravity_up_local() const { return this->gravity_up_weighted_sum.normalized(); }
 };
 
 /// @brief Measurement connecting two submaps.
@@ -214,17 +239,17 @@ public:
     /// @param sequence Frontend mapping scan sequence number.
     /// @param stamp Scan reference time in seconds.
     void add_scan(const PointCloudShared& cloud, const Eigen::Isometry3f& T_odom_lidar, const uint64_t sequence,
-                  const double stamp) {
+                  const double stamp, const std::optional<GravityObservation>& gravity = std::nullopt) {
         if (!cloud.points || cloud.points->empty()) {
             this->clear_current_processing_time();
             return;
         }
         this->copy_cloud(cloud, this->scan_cloud_);
-        this->add_scan_in_place(this->scan_cloud_, T_odom_lidar, sequence, stamp);
+        this->add_scan_in_place(this->scan_cloud_, T_odom_lidar, sequence, stamp, gravity);
     }
 
     void add_scan_in_place(PointCloudShared& scan, const Eigen::Isometry3f& T_odom_lidar, const uint64_t sequence,
-                           const double stamp) {
+                           const double stamp, const std::optional<GravityObservation>& gravity = std::nullopt) {
         this->clear_current_processing_time();
         if (!scan.points || scan.points->empty()) {
             return;
@@ -248,19 +273,19 @@ public:
 
         if (this->active_map_ == nullptr) {
             double dt_start = 0.0;
-            time_utils::measure_execution([&]() { this->start_first_submap(scan, T_odom_lidar, sequence, stamp); },
-                                          dt_start);
+            time_utils::measure_execution(
+                [&]() { this->start_first_submap(scan, T_odom_lidar, sequence, stamp, gravity); }, dt_start);
             this->add_delta_time(ProcessName::insert_scan, dt_start);
             return;
         }
 
         double dt_insert = 0.0;
-        time_utils::measure_execution([&]() { this->insert_into_active(scan, T_odom_lidar, sequence, stamp); },
-                                      dt_insert);
+        time_utils::measure_execution(
+            [&]() { this->insert_into_active(scan, T_odom_lidar, sequence, stamp, gravity); }, dt_insert);
 
         if (this->overlap_frames_left_ > 0U) {
-            time_utils::measure_execution([&]() { this->insert_into_old(scan, T_odom_lidar, sequence, stamp); },
-                                          dt_insert);
+            time_utils::measure_execution(
+                [&]() { this->insert_into_old(scan, T_odom_lidar, sequence, stamp, gravity); }, dt_insert);
             --this->overlap_frames_left_;
             if (this->overlap_frames_left_ == 0U) {
                 // The overlap insert and the old submap finalization share the insert stage.
@@ -271,8 +296,8 @@ public:
 
         {
             double dt_update = 0.0;
-            time_utils::measure_execution([&]() { this->maybe_start_next_submap(scan, T_odom_lidar, sequence, stamp); },
-                                          dt_update);
+            time_utils::measure_execution(
+                [&]() { this->maybe_start_next_submap(scan, T_odom_lidar, sequence, stamp, gravity); }, dt_update);
             this->add_delta_time(ProcessName::update_submap, dt_update);
         }
 
@@ -634,8 +659,34 @@ public:
                     node_has_edge[edge.to] = true;
                 }
 
+                std::vector<algorithms::graph::PoseGraphGravityPrior> gravity_priors;
+                if (this->params_.gravity_prior.enable) {
+                    const size_t min_obs = this->params_.gravity_prior.min_observations;
+                    const double sigma_floor = static_cast<double>(this->params_.gravity_prior.sigma_rad);
+                    const double sigma_floor_sq = sigma_floor * sigma_floor;
+                    const double huber_delta = static_cast<double>(this->params_.gravity_prior.huber_delta_rad);
+                    const Eigen::Vector3d world_up =
+                        this->submaps_[0].has_gravity_prior(min_obs)
+                            ? (poses[0].linear() * this->submaps_[0].gravity_up_local()).normalized()
+                            : Eigen::Vector3d::UnitZ();
+                    gravity_priors.reserve(this->submaps_.size());
+                    for (size_t i = 0; i < this->submaps_.size(); ++i) {
+                        if (!this->submaps_[i].has_gravity_prior(min_obs)) {
+                            continue;
+                        }
+                        const double sigma_eff_sq = sigma_floor_sq + (1.0 / this->submaps_[i].gravity_weight_sum);
+                        algorithms::graph::PoseGraphGravityPrior gp;
+                        gp.node = i;
+                        gp.world_up = world_up;
+                        gp.body_up_meas = this->submaps_[i].gravity_up_local();
+                        gp.information = 1.0 / sigma_eff_sq;
+                        gp.huber_delta_rad = huber_delta;
+                        gravity_priors.push_back(gp);
+                    }
+                }
+
                 algorithms::graph::PoseGraphSolver solver(this->params_.graph_solver);
-                result = solver.optimize(poses, graph_edges, {0U});
+                result = solver.optimize(poses, graph_edges, {0U}, gravity_priors);
                 if (result.valid() && result.accepted_steps > 0U) {
                     auto pose_changed = [](const Eigen::Isometry3f& a, const Eigen::Isometry3f& b) {
                         const float dt = (a.translation() - b.translation()).norm();
@@ -793,6 +844,17 @@ private:
         }
         if (!std::isfinite(this->params_.gicp_information_scale) || this->params_.gicp_information_scale <= 0.0f) {
             throw std::invalid_argument("GlobalMappingParams::gicp_information_scale must be positive");
+        }
+        if (!std::isfinite(this->params_.gravity_prior.sigma_rad) || this->params_.gravity_prior.sigma_rad <= 0.0f) {
+            throw std::invalid_argument("GlobalMappingParams::gravity_prior.sigma_rad must be positive");
+        }
+        if (!std::isfinite(this->params_.gravity_prior.huber_delta_rad) ||
+            this->params_.gravity_prior.huber_delta_rad < 0.0f) {
+            throw std::invalid_argument(
+                "GlobalMappingParams::gravity_prior.huber_delta_rad must be finite and non-negative");
+        }
+        if (this->params_.gravity_prior.min_observations < 1U) {
+            throw std::invalid_argument("GlobalMappingParams::gravity_prior.min_observations must be at least 1");
         }
         if (!std::isfinite(this->params_.loop_inlier_ratio_threshold) ||
             this->params_.loop_inlier_ratio_threshold < 0.0f || this->params_.loop_inlier_ratio_threshold > 1.0f) {
@@ -952,8 +1014,32 @@ private:
         algorithms::covariance::estimate_async(this->covariance_knn_result_, cloud, knn_events.evs).wait_and_throw();
     }
 
+    static void accumulate_gravity(SubmapRecord& record, const Eigen::Isometry3f& T_odom_lidar,
+                                   const std::optional<GravityObservation>& gravity) {
+        if (!gravity.has_value() || !gravity->gravity_up_lidar.allFinite() ||
+            !std::isfinite(gravity->sigma_rad) || gravity->sigma_rad <= 0.0f) {
+            return;
+        }
+        const float norm = gravity->gravity_up_lidar.norm();
+        if (!std::isfinite(norm) || norm <= 1e-6f) {
+            return;
+        }
+        const Eigen::Vector3f u_lidar = gravity->gravity_up_lidar / norm;
+        const Eigen::Matrix3f R_S_L = record.T_odom_S.linear().transpose() * T_odom_lidar.linear();
+        const Eigen::Vector3d u_S = (R_S_L * u_lidar).cast<double>();
+        if (!u_S.allFinite()) {
+            return;
+        }
+        const double sigma = std::max(static_cast<double>(gravity->sigma_rad), 1e-3);
+        const double w = 1.0 / (sigma * sigma);
+        record.gravity_up_weighted_sum += w * u_S;
+        record.gravity_weight_sum += w;
+        ++record.gravity_observation_count;
+    }
+
     void start_first_submap(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
-                            const uint64_t sequence, const double stamp) {
+                            const uint64_t sequence, const double stamp,
+                            const std::optional<GravityObservation>& gravity) {
         SubmapRecord record;
         record.id = 0U;
         record.T_odom_S = T_odom_lidar;
@@ -963,6 +1049,7 @@ private:
         record.last_sequence = sequence;
         record.first_stamp = stamp;
         record.last_stamp = stamp;
+        accumulate_gravity(record, T_odom_lidar, gravity);
         this->submaps_.push_back(record);
 
         this->active_map_ = this->map_a_.get();
@@ -973,25 +1060,29 @@ private:
     }
 
     void insert_into_active(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
-                            const uint64_t sequence, const double stamp) {
+                            const uint64_t sequence, const double stamp,
+                            const std::optional<GravityObservation>& gravity) {
         const Eigen::Isometry3f T_S_L = this->submaps_[this->active_id_].T_odom_S.inverse() * T_odom_lidar;
         this->active_map_->add_point_cloud(scan_cloud, T_S_L);
 
         auto& record = this->submaps_[this->active_id_];
         record.last_sequence = sequence;
         record.last_stamp = stamp;
+        accumulate_gravity(record, T_odom_lidar, gravity);
         this->update_scene_range_ema(this->last_scan_range_, stamp);
         this->update_active_metrics(T_odom_lidar);
     }
 
     void insert_into_old(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
-                         const uint64_t sequence, const double stamp) {
+                         const uint64_t sequence, const double stamp,
+                         const std::optional<GravityObservation>& gravity) {
         const Eigen::Isometry3f T_S_L = this->submaps_[this->old_id_].T_odom_S.inverse() * T_odom_lidar;
         this->old_map_->add_point_cloud(scan_cloud, T_S_L);
 
         auto& record = this->submaps_[this->old_id_];
         record.last_sequence = sequence;
         record.last_stamp = stamp;
+        accumulate_gravity(record, T_odom_lidar, gravity);
     }
 
     float current_scene_range() const { return this->has_scene_range_ema_ ? this->scene_range_ema_ : 0.0f; }
@@ -1074,7 +1165,8 @@ private:
     }
 
     void maybe_start_next_submap(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
-                                 const uint64_t sequence, const double stamp) {
+                                 const uint64_t sequence, const double stamp,
+                                 const std::optional<GravityObservation>& gravity) {
         if (this->overlap_frames_left_ > 0U || this->standby_map_ == nullptr) {
             return;
         }
@@ -1107,6 +1199,7 @@ private:
             record.T_map_S = previous.T_map_S * (previous.T_odom_S.inverse() * T_odom_lidar);
             record.has_T_map = true;
         }
+        accumulate_gravity(record, T_odom_lidar, gravity);
         this->submaps_.push_back(record);
 
         this->active_id_ = record.id;
@@ -1154,7 +1247,11 @@ private:
             neighbor.has_T_map = true;
         }
 
-        if (this->connect_multihop_adjacent_edges(id)) {
+        const bool multihop_added = this->connect_multihop_adjacent_edges(id);
+        const bool has_gravity =
+            this->params_.gravity_prior.enable &&
+            this->submaps_[id].has_gravity_prior(this->params_.gravity_prior.min_observations);
+        if (multihop_added || (connect && has_gravity)) {
             this->optimize_pose_graph();
         }
 

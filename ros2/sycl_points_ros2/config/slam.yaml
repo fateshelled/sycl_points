@@ -105,6 +105,10 @@ global_mapping:
     backend/graph/odom_fallback_sigma_rotation: 0.05     # [rad] fallback/prior rotation sigma for odom edges & degenerate adjacent GICP axes
     backend/graph/odom_fallback_sigma_translation: 0.1   # [m] fallback/prior translation sigma for odom edges & degenerate adjacent GICP axes
     backend/graph/gicp_information_scale: 1.0            # scale multiplier on chi2-calibrated GICP Hessian for edge information (> 0)
+    backend/graph/gravity_prior/enable: true             # apply per-submap IMU gravity-direction prior when provided by LIO
+    backend/graph/gravity_prior/sigma_rad: 0.03          # [rad] (~1.7 deg) floor angular std-dev for per-submap gravity prior
+    backend/graph/gravity_prior/huber_delta_rad: 0.05    # [rad] (~2.9 deg) Huber threshold (<= 0 disables)
+    backend/graph/gravity_prior/min_observations: 1      # min valid gravity scans per submap to attach a prior
     backend/graph/max_iterations: 30                     # max outer LM iterations
     backend/graph/max_inner_iterations: 10               # max damping trials per outer iteration
     backend/graph/init_lambda: 1.0e-4                    # initial LM damping factor

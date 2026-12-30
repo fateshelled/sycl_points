@@ -984,3 +984,73 @@ TEST(GlobalMappingTest, AdaptiveDistanceRestartSmoothsSceneRangeAcrossSubmaps) {
         FAIL() << "SYCL exception caught: " << e.what();
     }
 }
+
+TEST(GlobalMappingTest, GravityPriorAccumulatesPerSubmapAndSuppressesTiltDrift) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        auto params_with_grav = MakeTestParams();
+        params_with_grav.gravity_prior.enable = true;
+        params_with_grav.gravity_prior.sigma_rad = 0.01f;
+        params_with_grav.gravity_prior.huber_delta_rad = 0.05f;
+        params_with_grav.gravity_prior.min_observations = 1U;
+        // Disable GICP matching so adjacent edges are pure odometry with injected tilt drift.
+        params_with_grav.registration_inlier_ratio_threshold = 1.1f;
+
+        auto params_no_grav = params_with_grav;
+        params_no_grav.gravity_prior.enable = false;
+
+        sycl_points::pipeline::GlobalMapping mapping_with_grav(queue, params_with_grav);
+        sycl_points::pipeline::GlobalMapping mapping_no_grav(queue, params_no_grav);
+        sycl_points::pipeline::GlobalMapping mapping_no_obs(queue, params_with_grav);
+
+        for (int i = 0; i < 12; ++i) {
+            auto cloud = MakePointCloud(queue, MakeScene(0.5f * static_cast<float>(i)));
+            Eigen::Isometry3f T_odom_lidar = Eigen::Isometry3f::Identity();
+            // Inject cumulative pitch drift into frontend odometry poses.
+            const float pitch_drift = 0.03f * static_cast<float>(i);
+            T_odom_lidar.linear() = Eigen::AngleAxisf(pitch_drift, Eigen::Vector3f::UnitY()).toRotationMatrix();
+            T_odom_lidar.translation() = Eigen::Vector3f(0.5f * static_cast<float>(i), 0.0f, 0.0f);
+
+            // True world-up observed in the LiDAR frame is +Z (no true tilt).
+            sycl_points::pipeline::GravityObservation obs;
+            obs.gravity_up_lidar = Eigen::Vector3f::UnitZ();
+            obs.sigma_rad = 0.01f;
+
+            mapping_with_grav.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i, obs);
+            mapping_no_grav.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i, obs);
+            mapping_no_obs.add_scan(cloud, T_odom_lidar, static_cast<uint64_t>(i), 1.0 + 0.1 * i);
+        }
+
+        mapping_with_grav.flush();
+        mapping_no_grav.flush();
+        mapping_no_obs.flush();
+
+        ASSERT_GE(mapping_with_grav.submaps().size(), 2U);
+        ASSERT_EQ(mapping_with_grav.submaps().size(), mapping_no_grav.submaps().size());
+        ASSERT_EQ(mapping_with_grav.submaps().size(), mapping_no_obs.submaps().size());
+
+        for (const auto& s : mapping_with_grav.submaps()) {
+            EXPECT_GT(s.gravity_observation_count, 0U);
+            EXPECT_TRUE(s.has_gravity_prior(1U));
+        }
+        for (const auto& s : mapping_no_obs.submaps()) {
+            EXPECT_EQ(s.gravity_observation_count, 0U);
+            EXPECT_FALSE(s.has_gravity_prior(1U));
+        }
+
+        auto tilt_error_rad = [](const Eigen::Isometry3f& T) {
+            const Eigen::Vector3f z = T.linear() * Eigen::Vector3f::UnitZ();
+            return std::acos(std::clamp(z.dot(Eigen::Vector3f::UnitZ()), -1.0f, 1.0f));
+        };
+
+        const float last_tilt_with_grav = tilt_error_rad(mapping_with_grav.submaps().back().T_map_S);
+        const float last_tilt_no_grav = tilt_error_rad(mapping_no_grav.submaps().back().T_map_S);
+        const float last_tilt_no_obs = tilt_error_rad(mapping_no_obs.submaps().back().T_map_S);
+        EXPECT_LT(last_tilt_with_grav, last_tilt_no_grav);
+        EXPECT_NEAR(last_tilt_no_obs, last_tilt_no_grav, 1e-4f);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
