@@ -94,7 +94,7 @@ struct RegistrationOptimizationParams {
     GaussNewton gn;
     LevenbergMarquardt lm;
     Dogleg dogleg;
-    OptimizationMethod optimization_method = OptimizationMethod::GAUSS_NEWTON;  // Optimization method selector
+    OptimizationMethod optimization_method = OptimizationMethod::LEVENBERG_MARQUARDT;  // Optimization method selector
 };
 
 /// @brief Parameters for the complete LiDAR-only registration solver.

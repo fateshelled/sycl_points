@@ -4,6 +4,20 @@
 
 `sycl_points` is a C++ header-only library for point cloud processing. It uses SYCL to accelerate operations.
 
+## Table of Contents
+
+- [Overview](#overview)
+  - [Key features](#key-features)
+  - [Supported devices](#supported-devices)
+- [Requirements](#requirements)
+  - [Install dependencies](#install-dependencies)
+- [Build and run example](#build-and-run-example)
+  - [Intel oneAPI DPC++ (default)](#intel-oneapi-dpc-default)
+  - [AdaptiveCpp](#adaptivecpp-1)
+- [ROS 2](#ros-2)
+- [References](#references)
+- [License](#license)
+
 ## Overview
 
 `sycl_points` uses SYCL for point cloud processing on CPUs, Intel integrated GPUs, and NVIDIA GPUs. It supports two SYCL implementations:
@@ -24,7 +38,8 @@ The branch-and-bound global localization uses [3D-BBS](https://github.com/KOKIAO
   - Robust estimation (HUBER, TUKEY, CAUCHY, GEMAN_MCCLURE)
   - VICP: estimates sensor velocity to compensate for motion distortion. The source cloud must have a `time` field.
   - Rotation constraint with Jensen-Bregman LogDet divergence. Both clouds must have `covariance` matrices.
-- Submapping: voxel hashmap, occupancy grid map
+- Submapping: voxel hashmap, occupancy grid map with optional raycast free-space updates
+- SLAM / Global mapping: submap-based SE(3) pose-graph SLAM (`GlobalMapping`) with adjacent and k-hop GICP submap constraints, asynchronous branch-and-bound + GICP loop closure (`LoopClosureWorker`), sparse Levenberg-Marquardt pose-graph optimization with robust kernels, and optional per-submap IMU gravity priors
 - Localization: prior map localization with a multi-resolution voxel occupancy map and branch-and-bound global search
 - Filtering: L∞ (Chebyshev) distance, random sampling, FPS, angle incidence, voxel grid and polar grid downsampling
 - File I/O: PLY and PCD, ASCII and binary, CPU and shared memory
@@ -187,6 +202,13 @@ CUDA_VISIBLE_DEVICES=0 ./example_registration
 > **NOTE:** If you change `SYCL_IMPL` or `ACPP_TARGETS`, use a new build directory or delete `CMakeCache.txt`. \
 > CMake keeps the selected compiler and targets in its cache. \
 > If you test more than one configuration, use a separate directory for each configuration (for example, `build_omp` and `build_cuda`).
+
+## ROS 2
+
+The `ros2/sycl_points_ros2` package provides ROS 2 nodes for LiDAR odometry (LO), LiDAR-inertial odometry (LIO), sliding-window graph odometry, SLAM, and prior map localization.
+See [ros2/sycl_points_ros2/README.md](ros2/sycl_points_ros2/README.md) for build instructions, launch examples, topics, and configuration.
+
+For design background and algorithmic details (Japanese), see [docs/design_philosophy.md](docs/design_philosophy.md).
 
 ## References
 
