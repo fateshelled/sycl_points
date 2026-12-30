@@ -119,7 +119,7 @@ SYCL_EXTERNAL inline BinaryLinearizedKernelResult linearize_binary(
 }
 
 /// @brief Device accumulation buffers for the binary linearization reduction.
-namespace {
+namespace detail {
 struct alignas(64) BinaryLinearizedStorage {
     sycl::float16 H00_0;
     sycl::float16 H00_1;
@@ -172,7 +172,7 @@ struct BinaryLinearizedDevice {
         return ret;
     }
 };
-}  // namespace
+}  // namespace detail
 
 /// @brief Computes the binary registration factor linearization (both endpoints
 ///        variable) via a SYCL parallel reduction, mirroring Registration's reduction.
@@ -188,7 +188,7 @@ public:
                          const registration::RegistrationParams& params = registration::RegistrationParams())
         : queue_(queue), params_(params) {
         this->neighbors_.allocate(this->queue_, 1, 1);
-        this->device_ = std::make_shared<BinaryLinearizedDevice>(this->queue_);
+        this->device_ = std::make_shared<detail::BinaryLinearizedDevice>(this->queue_);
         this->error_frozen_buf_.reset_queue(this->queue_);
         this->error_frozen_buf_.resize(1);
     }
@@ -236,7 +236,7 @@ public:
             Eigen::Isometry3f(Eigen::Isometry3f(Eigen::Matrix4f(T_tgt).inverse()) *
                               Eigen::Matrix4f(T_src))
                 .matrix());
-        BinaryErrorInlierStorage* dev_ptr = this->error_frozen_buf_.device_ptr();
+        detail::BinaryErrorInlierStorage* dev_ptr = this->error_frozen_buf_.device_ptr();
         auto events = this->compute_error_async(source, target, T_rel, robust_scale, &dev_ptr->error,
                                                 &dev_ptr->inlier, true);
         this->error_frozen_buf_.sync_to_host_async(1, events.evs).wait_and_throw();
@@ -416,7 +416,7 @@ private:
             const float rotation_constraint_weight = this->params_.rotation_constraint.weight;
             const float rotation_robust_scale = this->params_.rotation_constraint.robust.default_scale;
 
-            BinaryLinearizedStorage* dev_ptr = this->device_->device_ptr();
+            detail::BinaryLinearizedStorage* dev_ptr = this->device_->device_ptr();
             auto sum_H00_0 = sycl::reduction(&dev_ptr->H00_0, sycl::plus<sycl::float16>(),
                                              {sycl::property::reduction::initialize_to_identity{}});
             auto sum_H00_1 = sycl::reduction(&dev_ptr->H00_1, sycl::plus<sycl::float16>(),
@@ -636,8 +636,8 @@ private:
     sycl_utils::DeviceQueue queue_;
     registration::RegistrationParams params_;
     mutable knn::KNNResult neighbors_;
-    std::shared_ptr<BinaryLinearizedDevice> device_ = nullptr;
-    mutable sycl_utils::TransferBuffer<BinaryErrorInlierStorage> error_frozen_buf_;
+    std::shared_ptr<detail::BinaryLinearizedDevice> device_ = nullptr;
+    mutable sycl_utils::TransferBuffer<detail::BinaryErrorInlierStorage> error_frozen_buf_;
     std::shared_ptr<std::mutex> error_frozen_mutex_ = std::make_shared<std::mutex>();
     mutable bool has_cached_correspondences_ = false;
 };

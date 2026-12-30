@@ -22,7 +22,7 @@ namespace sycl_points {
 namespace algorithms {
 namespace registration {
 
-namespace {
+namespace detail {
 
 /// @brief Device copyable linearized result storage packed into one TransferBuffer slot
 struct alignas(64) LinearizedStorage {
@@ -70,7 +70,7 @@ struct LinearizedDevice {
         return result;
     }
 };
-}  // namespace
+}  // namespace detail
 
 /// @brief Point cloud registration
 class Registration {
@@ -94,7 +94,7 @@ public:
         : params_(params), queue_(queue) {
         this->neighbors_.allocate(this->queue_, 1, 1);
 
-        this->linearized_on_device_ = std::make_shared<LinearizedDevice>(this->queue_);
+        this->linearized_on_device_ = std::make_shared<detail::LinearizedDevice>(this->queue_);
         this->error_frozen_buf_.reset_queue(this->queue_);
         this->error_frozen_buf_.resize(1);
         this->error_buf_.reset_queue(this->queue_);
@@ -356,7 +356,7 @@ public:
         const float rotation_robust_scale = options.rotation_robust_scale > 0.0f
                                                 ? options.rotation_robust_scale
                                                 : this->params_.rotation_constraint.robust.default_scale;
-        ErrorInlierStorage* dev_ptr = this->error_frozen_buf_.device_ptr();
+        detail::ErrorInlierStorage* dev_ptr = this->error_frozen_buf_.device_ptr();
         auto events = this->dispatch([&]<RegType reg, robust::RobustLossType loss>() {
             return this->compute_error_parallel_reduction_async<reg, loss>(
                 source, target, this->neighbors_, pose, robust_scale,
@@ -393,10 +393,10 @@ private:
     sycl_utils::DeviceQueue queue_;
 
     mutable knn::KNNResult neighbors_;
-    std::shared_ptr<LinearizedDevice> linearized_on_device_ = nullptr;
-    mutable sycl_utils::TransferBuffer<ErrorInlierStorage> error_frozen_buf_;
+    std::shared_ptr<detail::LinearizedDevice> linearized_on_device_ = nullptr;
+    mutable sycl_utils::TransferBuffer<detail::ErrorInlierStorage> error_frozen_buf_;
     std::shared_ptr<std::mutex> error_frozen_mutex_ = std::make_shared<std::mutex>();
-    mutable sycl_utils::TransferBuffer<ErrorInlierStorage> error_buf_;
+    mutable sycl_utils::TransferBuffer<detail::ErrorInlierStorage> error_buf_;
     std::shared_ptr<std::mutex> error_mutex_ = std::make_shared<std::mutex>();
     mutable sycl_utils::TransferBuffer<uint32_t> genz_counters_;
 
@@ -597,7 +597,7 @@ private:
             const float rotation_constraint_weight = this->params_.rotation_constraint.weight;
 
             // reduction
-            LinearizedStorage* dev_ptr = this->linearized_on_device_->device_ptr();
+            detail::LinearizedStorage* dev_ptr = this->linearized_on_device_->device_ptr();
             auto sum_H0 = sycl::reduction(&dev_ptr->H0, sycl::plus<sycl::float16>(),
                                           {sycl::property::reduction::initialize_to_identity{}});
             auto sum_H1 = sycl::reduction(&dev_ptr->H1, sycl::plus<sycl::float16>(),
@@ -829,7 +829,7 @@ private:
                                               const knn::KNNResult& knn_results, const Eigen::Matrix4f transT,
                                               float robust_scale, float rotation_robust_scale) const {
         std::lock_guard<std::mutex> lock(*this->error_mutex_);
-        ErrorInlierStorage* dev_ptr = this->error_buf_.device_ptr();
+        detail::ErrorInlierStorage* dev_ptr = this->error_buf_.device_ptr();
         auto events = this->dispatch([&]<RegType reg, robust::RobustLossType loss>() {
             return this->compute_error_parallel_reduction_async<reg, loss>(
                 source, target, knn_results, transT, robust_scale, rotation_robust_scale,
