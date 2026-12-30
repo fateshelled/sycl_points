@@ -124,7 +124,13 @@ TEST(LoopClosureTest, DetectsLoopWithLargeDriftUsingBranchAndBoundAndGICP) {
         sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
         sycl_points::sycl_utils::DeviceQueue queue(device);
 
-        const auto world_pts = make_6dof_room_points();
+        auto world_pts = make_6dof_room_points();
+        // Add tiny deterministic 3D jitter so covariances are non-singular for LogDet rotation constraint.
+        for (size_t i = 0; i < world_pts.size(); ++i) {
+            const float phase = static_cast<float>(i);
+            world_pts[i] += 0.005f * Eigen::Vector3f(std::sin(phase * 1.3f), std::cos(phase * 2.1f),
+                                                     std::sin(phase * 3.7f));
+        }
         const Eigen::Isometry3f T_true_from_to =
             Eigen::Translation3f(2.4f, -1.7f, 0.35f) *
             Eigen::AngleAxisf(0.45f, Eigen::Vector3f::UnitZ()) *
@@ -493,7 +499,13 @@ TEST(LoopClosureTest, SharedRegistrationCloudZeroCopyInSameContext) {
         sycl_points::sycl_utils::DeviceQueue sibling_queue(queue.get_context(), queue.get_device());
         EXPECT_TRUE(sycl_points::pipeline::LoopClosureDetector::shares_context(queue, sibling_queue));
 
-        const auto world_pts = make_6dof_room_points();
+        auto world_pts = make_6dof_room_points();
+        // Add tiny deterministic 3D jitter so covariances are non-singular for LogDet rotation constraint.
+        for (size_t i = 0; i < world_pts.size(); ++i) {
+            const float phase = static_cast<float>(i);
+            world_pts[i] += 0.005f * Eigen::Vector3f(std::sin(phase * 1.3f), std::cos(phase * 2.1f),
+                                                     std::sin(phase * 3.7f));
+        }
         const Eigen::Isometry3f T_true_from_to =
             Eigen::Translation3f(2.4f, -1.7f, 0.35f) *
             Eigen::AngleAxisf(0.45f, Eigen::Vector3f::UnitZ()) *
@@ -664,7 +676,13 @@ TEST(LoopClosureTest, WorkerTimeSlicedStateMachineCompletesAndDrains) {
         sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
         sycl_points::sycl_utils::DeviceQueue queue(device);
 
-        const auto world_pts = make_6dof_room_points();
+        auto world_pts = make_6dof_room_points();
+        // Add tiny deterministic 3D jitter so covariances are non-singular for LogDet rotation constraint.
+        for (size_t i = 0; i < world_pts.size(); ++i) {
+            const float phase = static_cast<float>(i);
+            world_pts[i] += 0.005f * Eigen::Vector3f(std::sin(phase * 1.3f), std::cos(phase * 2.1f),
+                                                     std::sin(phase * 3.7f));
+        }
         const Eigen::Isometry3f T_true_from_to =
             Eigen::Translation3f(1.5f, -1.0f, 0.2f) *
             Eigen::AngleAxisf(0.35f, Eigen::Vector3f::UnitZ());
@@ -749,7 +767,13 @@ TEST(LoopClosureTest, DetectorUpdatePosesSyncsActiveQueryPose) {
         sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
         sycl_points::sycl_utils::DeviceQueue queue(device);
 
-        const auto world_pts = make_6dof_room_points();
+        auto world_pts = make_6dof_room_points();
+        // Add tiny deterministic 3D jitter so covariances are non-singular for LogDet rotation constraint.
+        for (size_t i = 0; i < world_pts.size(); ++i) {
+            const float phase = static_cast<float>(i);
+            world_pts[i] += 0.005f * Eigen::Vector3f(std::sin(phase * 1.3f), std::cos(phase * 2.1f),
+                                                     std::sin(phase * 3.7f));
+        }
         const Eigen::Isometry3f T_true_from_to =
             Eigen::Translation3f(1.5f, -1.0f, 0.2f) *
             Eigen::AngleAxisf(0.35f, Eigen::Vector3f::UnitZ());
@@ -793,6 +817,131 @@ TEST(LoopClosureTest, DetectorUpdatePosesSyncsActiveQueryPose) {
         const Eigen::Isometry3f pose_err = T_true_from_to.inverse() * detections.front().Z;
         EXPECT_LT(pose_err.translation().norm(), 0.15f);
         EXPECT_LT(Eigen::AngleAxisf(pose_err.rotation()).angle(), 0.05f);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}
+
+TEST(LoopClosureTest, ValidatesVerificationRegistrationParams) {
+    const auto params = make_test_loop_params();
+
+    {
+        sycl_points::pipeline::LoopVerificationParams v;
+        v.registration.reg_type = sycl_points::algorithms::registration::RegType::POINT_TO_POINT;
+        EXPECT_THROW(sycl_points::pipeline::validate_loop_closure_params(params, v), std::invalid_argument);
+    }
+    {
+        sycl_points::pipeline::LoopVerificationParams v;
+        v.registration.max_correspondence_distance = 0.0f;
+        EXPECT_THROW(sycl_points::pipeline::validate_loop_closure_params(params, v), std::invalid_argument);
+    }
+    {
+        sycl_points::pipeline::LoopVerificationParams v;
+        v.registration.max_iterations = 0U;
+        EXPECT_THROW(sycl_points::pipeline::validate_loop_closure_params(params, v), std::invalid_argument);
+    }
+    {
+        sycl_points::pipeline::LoopVerificationParams v;
+        v.registration.robust.default_scale = 0.0f;
+        EXPECT_THROW(sycl_points::pipeline::validate_loop_closure_params(params, v), std::invalid_argument);
+    }
+    {
+        sycl_points::pipeline::LoopVerificationParams v;
+        v.registration.rotation_constraint.weight = -0.1f;
+        EXPECT_THROW(sycl_points::pipeline::validate_loop_closure_params(params, v), std::invalid_argument);
+    }
+    {
+        sycl_points::pipeline::LoopVerificationParams v;
+        v.registration.rotation_constraint.robust.default_scale = 0.0f;
+        EXPECT_THROW(sycl_points::pipeline::validate_loop_closure_params(params, v), std::invalid_argument);
+    }
+    {
+        sycl_points::pipeline::LoopVerificationParams v;
+        v.registration.lm.lambda_factor = 1.0f;
+        EXPECT_THROW(sycl_points::pipeline::validate_loop_closure_params(params, v), std::invalid_argument);
+    }
+    {
+        sycl_points::pipeline::LoopVerificationParams v;
+        v.registration.dogleg.eta1 = 0.8f;
+        v.registration.dogleg.eta2 = 0.7f;
+        EXPECT_THROW(sycl_points::pipeline::validate_loop_closure_params(params, v), std::invalid_argument);
+    }
+    {
+        sycl_points::pipeline::LoopVerificationParams v;
+        v.registration_robust_schedule.auto_scaling_iter = 0U;
+        EXPECT_THROW(sycl_points::pipeline::validate_loop_closure_params(params, v), std::invalid_argument);
+    }
+    {
+        sycl_points::pipeline::LoopVerificationParams v;
+        v.registration_robust_schedule.auto_scale = true;
+        v.registration_robust_schedule.init_scale = 2.0f;
+        v.registration_robust_schedule.min_scale = 2.0f;
+        EXPECT_THROW(sycl_points::pipeline::validate_loop_closure_params(params, v), std::invalid_argument);
+    }
+    {
+        sycl_points::pipeline::LoopVerificationParams v;
+        v.registration_robust_schedule.auto_scale = true;
+        v.registration_robust_schedule.rotation_init_scale = 2.0f;
+        v.registration_robust_schedule.rotation_min_scale = 3.0f;
+        EXPECT_THROW(sycl_points::pipeline::validate_loop_closure_params(params, v), std::invalid_argument);
+    }
+}
+
+TEST(LoopClosureTest, CustomVerificationRegistrationParams) {
+    try {
+        sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        auto world_pts = make_6dof_room_points();
+        // Add tiny deterministic 3D jitter so covariances are non-singular for LogDet rotation constraint.
+        for (size_t i = 0; i < world_pts.size(); ++i) {
+            const float phase = static_cast<float>(i);
+            world_pts[i] += 0.005f * Eigen::Vector3f(std::sin(phase * 1.3f), std::cos(phase * 2.1f),
+                                                     std::sin(phase * 3.7f));
+        }
+        const Eigen::Isometry3f T_true_from_to =
+            Eigen::Translation3f(1.0f, -0.5f, 0.1f) * Eigen::AngleAxisf(0.25f, Eigen::Vector3f::UnitZ());
+        const auto cloud_0 = make_cpu_cloud_with_cov(queue, world_pts, Eigen::Isometry3f::Identity());
+        const auto cloud_5 = make_cpu_cloud_with_cov(queue, world_pts, T_true_from_to.inverse());
+
+        auto params = make_test_loop_params();
+        params.min_submap_gap = 5U;
+
+        sycl_points::pipeline::LoopVerificationParams verification;
+        verification.inlier_ratio_threshold = 0.5f;
+        verification.max_translation_change = 2.0f;
+        verification.max_rotation_change_deg = 15.0f;
+        verification.registration.max_correspondence_distance = 1.5f;
+        verification.registration.optimization_method =
+            sycl_points::algorithms::registration::OptimizationMethod::LEVENBERG_MARQUARDT;
+        verification.registration.robust.type = sycl_points::algorithms::robust::RobustLossType::HUBER;
+        verification.registration.robust.default_scale = 2.0f;
+        verification.registration.rotation_constraint.enable = true;
+        verification.registration.rotation_constraint.weight = 1.0f;
+        verification.registration.rotation_constraint.robust.default_scale = 5.0f;
+        verification.registration_robust_schedule.auto_scale = true;
+        verification.registration_robust_schedule.init_scale = 10.0f;
+        verification.registration_robust_schedule.min_scale = 1.25f;
+        verification.registration_robust_schedule.rotation_init_scale = 5.0f;
+        verification.registration_robust_schedule.rotation_min_scale = 2.5f;
+        verification.registration_robust_schedule.auto_scaling_iter = 3U;
+
+        sycl_points::pipeline::LoopClosureDetector detector(queue, params, verification);
+        for (size_t id = 0; id <= 5; ++id) {
+            sycl_points::pipeline::LoopSubmapSnapshot snap;
+            snap.id = id;
+            snap.T_odom_S = Eigen::Isometry3f(Eigen::Translation3f(4.0f * static_cast<float>(id), 0.0f, 0.0f));
+            snap.T_map_S = Eigen::Isometry3f::Identity();
+            snap.registration_cloud = (id == 5U) ? cloud_5 : cloud_0;
+            detector.add_submap(std::move(snap));
+        }
+
+        const auto detections = detector.detect(5U);
+        ASSERT_EQ(detections.size(), 1U);
+        EXPECT_EQ(detections.front().from, 0U);
+        EXPECT_EQ(detections.front().to, 5U);
+        ASSERT_FALSE(detector.last_attempts().empty());
+        EXPECT_TRUE(detector.last_attempts().back().gicp_ran);
     } catch (const sycl::exception& e) {
         FAIL() << "SYCL exception caught: " << e.what();
     }

@@ -22,6 +22,7 @@
 #include "sycl_points/algorithms/graph/pose_graph_solver.hpp"
 #include "sycl_points/algorithms/knn/kdtree.hpp"
 #include "sycl_points/algorithms/mapping/occupancy_grid_map.hpp"
+#include "sycl_points/algorithms/registration/pipeline/robust.hpp"
 #include "sycl_points/algorithms/registration/registration.hpp"
 #include "sycl_points/io/point_cloud_writer.hpp"
 #include "sycl_points/io/submap_writer.hpp"
@@ -107,6 +108,10 @@ struct GlobalMappingParams {
     float loop_max_translation_change = 5.0f;
     /// @brief Maximum rotation change from the initial loop guess in degrees.
     float loop_max_rotation_change_deg = 20.0f;
+    /// @brief Shared GICP registration parameters used for both adjacent submap alignment and loop verification.
+    algorithms::registration::RegistrationParams registration;
+    /// @brief Robust-scale annealing schedule used around shared submap/loop GICP.
+    algorithms::registration::RegistrationRobustScheduleParams registration_robust_schedule;
     /// @brief Fallback rotation sigma [rad] when GICP registration fails or cannot provide a Hessian.
     float odom_fallback_sigma_rotation = 0.05f;
     /// @brief Fallback translation sigma [m] when GICP registration fails or cannot provide a Hessian.
@@ -212,7 +217,8 @@ public:
           registration_voxel_grid_(queue,
                                    params.registration_voxel_size > 0.0f ? params.registration_voxel_size : 1.0f),
           map_voxel_grid_(queue, params.voxel_size > 0.0f ? params.voxel_size : 1.0f),
-          registration_(queue) {
+          registration_(std::make_shared<algorithms::registration::Registration>(queue, params.registration)),
+          robust_aligner_(registration_, make_registration_pipeline_params(params)) {
         this->validate_params();
         this->create_map(this->map_a_);
         this->create_map(this->map_b_);
@@ -889,6 +895,8 @@ private:
         v.max_translation_change = this->params_.loop_max_translation_change;
         v.max_rotation_change_deg = this->params_.loop_max_rotation_change_deg;
         v.gicp_information_scale = this->params_.gicp_information_scale;
+        v.registration = this->params_.registration;
+        v.registration_robust_schedule = this->params_.registration_robust_schedule;
         return v;
     }
 
@@ -1385,11 +1393,13 @@ private:
             return edge;
         }
 
+        const bool is_loop = (gicp_kind == MappingEdge::Kind::LoopGICP);
+
         algorithms::registration::RegistrationResult result;
         // align() returns T_target_source, so the initial guess must map from the source frame to the target frame.
         const Eigen::Isometry3f guess = initial_Z_from_to.inverse();
         try {
-            result = this->registration_.align(source_cloud, target_cloud, target_tree, guess.matrix());
+            result = this->robust_aligner_.align(source_cloud, target_cloud, target_tree, guess.matrix());
         } catch (const std::exception&) {
             // Keep the chain connected through the initial relative pose.
             return edge;
@@ -1406,7 +1416,6 @@ private:
         constexpr float kRadToDeg = 57.29577951308232f;
         edge.rotation_change_deg = Eigen::AngleAxisf(delta.rotation()).angle() * kRadToDeg;
 
-        const bool is_loop = (gicp_kind == MappingEdge::Kind::LoopGICP);
         const float inlier_threshold =
             is_loop ? this->params_.loop_inlier_ratio_threshold : this->params_.registration_inlier_ratio_threshold;
         const float max_translation_change =
@@ -1427,8 +1436,8 @@ private:
             final_lin.error = result.error_raw;
             final_lin.inlier = result.inlier;
             try {
-                final_lin = this->registration_.compute_linearized_result(source_cloud, target_cloud, target_tree,
-                                                                          measured.matrix());
+                final_lin = this->registration_->compute_linearized_result(source_cloud, target_cloud, target_tree,
+                                                                           measured.matrix());
             } catch (const std::exception&) {
                 // Fall back to the last iteration's linearization from align().
             }
@@ -1732,7 +1741,17 @@ private:
     mutable PointCloudShared assembled_map_cloud_;
     algorithms::filter::VoxelGrid registration_voxel_grid_;
     mutable algorithms::filter::VoxelGrid map_voxel_grid_;
-    algorithms::registration::Registration registration_;
+    static algorithms::registration::RegistrationPipelineParams make_registration_pipeline_params(
+        const GlobalMappingParams& params) {
+        algorithms::registration::RegistrationPipelineParams pipeline_params;
+        pipeline_params.registration = params.registration;
+        pipeline_params.robust = params.registration_robust_schedule;
+        pipeline_params.robust.distribute_total_iterations = true;
+        return pipeline_params;
+    }
+
+    algorithms::registration::Registration::Ptr registration_;
+    algorithms::registration::pipeline::RobustAligner robust_aligner_;
     algorithms::knn::KDTree scratch_tree_{this->queue_};
     algorithms::knn::KNNResult covariance_knn_result_;
 

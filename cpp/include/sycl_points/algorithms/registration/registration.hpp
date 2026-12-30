@@ -80,11 +80,16 @@ public:
     struct ExecutionOptions {
         float robust_scale;
         float rotation_robust_scale;
+        size_t max_iterations;
         float dt;
         TransformMatrix prev_pose;
 
         ExecutionOptions()
-            : robust_scale(-1.0f), rotation_robust_scale(-1.0f), dt(0.1f), prev_pose(TransformMatrix::Identity()) {}
+            : robust_scale(-1.0f),
+              rotation_robust_scale(-1.0f),
+              max_iterations(0),
+              dt(0.1f),
+              prev_pose(TransformMatrix::Identity()) {}
     };
 
     /// @brief Constructor
@@ -222,7 +227,8 @@ public:
 
             const Eigen::Isometry3f T_initial(initial_guess);
 
-            for (size_t iter = 0; iter < this->params_.max_iterations; ++iter) {
+            const size_t max_iterations = options.max_iterations > 0 ? options.max_iterations : this->params_.max_iterations;
+            for (size_t iter = 0; iter < max_iterations; ++iter) {
                 // Nearest neighbor search on device
                 auto knn_event = target_knn.nearest_neighbor_search_async(
                     source, this->neighbors_, {}, result.T.matrix(), this->params_.max_correspondence_distance);

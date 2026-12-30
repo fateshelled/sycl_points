@@ -22,6 +22,9 @@ struct RegistrationRobustScheduleParams {
     float rotation_init_scale = 10.0f;
     float rotation_min_scale = 0.5f;
     size_t auto_scaling_iter = 4;
+    /// @brief When true, distribute `registration.max_iterations` across `auto_scaling_iter` levels instead of
+    ///        running up to `max_iterations` per level.
+    bool distribute_total_iterations = false;
 };
 
 struct RegistrationVelocityUpdateParams {

@@ -141,6 +141,84 @@ Parameters declare_backend_parameters(rclcpp::Node* node) {
         throw std::invalid_argument("backend/registration/adjacent_max_gap must be at least 1");
     }
     params.mapping.adjacent_max_gap = static_cast<size_t>(adjacent_max_gap);
+
+    auto& reg = params.mapping.registration;
+    reg.max_correspondence_distance = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/max_correspondence_distance", reg.max_correspondence_distance));
+    const int64_t reg_total_iterations = node->declare_parameter<int64_t>(
+        "backend/registration/total_iterations", static_cast<int64_t>(reg.max_iterations));
+    if (reg_total_iterations <= 0) {
+        throw std::invalid_argument("backend/registration/total_iterations must be positive");
+    }
+    reg.max_iterations = static_cast<size_t>(reg_total_iterations);
+    reg.criteria.translation = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/criteria/translation", reg.criteria.translation));
+    reg.criteria.rotation = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/criteria/rotation", reg.criteria.rotation));
+    const std::string reg_robust_type =
+        node->declare_parameter<std::string>("backend/registration/robust/type", "NONE");
+    reg.robust.type = algorithms::robust::RobustLossType_from_string(reg_robust_type);
+    reg.robust.default_scale = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/robust/default_scale", reg.robust.default_scale));
+    auto& reg_robust = params.mapping.registration_robust_schedule;
+    reg_robust.auto_scale =
+        node->declare_parameter<bool>("backend/registration/robust/auto_scale", reg_robust.auto_scale);
+    const int64_t reg_robust_iter = node->declare_parameter<int64_t>(
+        "backend/registration/robust/auto_scaling_iter", static_cast<int64_t>(reg_robust.auto_scaling_iter));
+    if (reg_robust_iter <= 0) {
+        throw std::invalid_argument("backend/registration/robust/auto_scaling_iter must be positive");
+    }
+    reg_robust.auto_scaling_iter = static_cast<size_t>(reg_robust_iter);
+    reg_robust.init_scale = static_cast<float>(
+        node->declare_parameter<double>("backend/registration/robust/init_scale", reg_robust.init_scale));
+    reg_robust.min_scale = static_cast<float>(
+        node->declare_parameter<double>("backend/registration/robust/min_scale", reg_robust.min_scale));
+    reg.rotation_constraint.enable = node->declare_parameter<bool>(
+        "backend/registration/rotation_constraint/enable", reg.rotation_constraint.enable);
+    reg.rotation_constraint.weight = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/rotation_constraint/weight", reg.rotation_constraint.weight));
+    reg.rotation_constraint.robust.default_scale = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/rotation_constraint/robust/default_scale",
+        reg.rotation_constraint.robust.default_scale));
+    reg_robust.rotation_init_scale = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/rotation_constraint/robust/init_scale", reg_robust.rotation_init_scale));
+    reg_robust.rotation_min_scale = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/rotation_constraint/robust/min_scale", reg_robust.rotation_min_scale));
+    const std::string reg_opt_method =
+        node->declare_parameter<std::string>("backend/registration/optimization_method", "GN");
+    reg.optimization_method = algorithms::registration::OptimizationMethod_from_string(reg_opt_method);
+    reg.gn.lambda = static_cast<float>(
+        node->declare_parameter<double>("backend/registration/gn/lambda", reg.gn.lambda));
+    const int64_t reg_lm_max_inner = node->declare_parameter<int64_t>(
+        "backend/registration/lm/max_inner_iterations",
+        static_cast<int64_t>(reg.lm.max_inner_iterations));
+    if (reg_lm_max_inner <= 0) {
+        throw std::invalid_argument("backend/registration/lm/max_inner_iterations must be positive");
+    }
+    reg.lm.max_inner_iterations = static_cast<size_t>(reg_lm_max_inner);
+    reg.lm.lambda_factor = static_cast<float>(
+        node->declare_parameter<double>("backend/registration/lm/lambda_factor", reg.lm.lambda_factor));
+    reg.lm.init_lambda = static_cast<float>(
+        node->declare_parameter<double>("backend/registration/lm/init_lambda", reg.lm.init_lambda));
+    reg.lm.max_lambda = static_cast<float>(
+        node->declare_parameter<double>("backend/registration/lm/max_lambda", reg.lm.max_lambda));
+    reg.lm.min_lambda = static_cast<float>(
+        node->declare_parameter<double>("backend/registration/lm/min_lambda", reg.lm.min_lambda));
+    reg.dogleg.initial_trust_region_radius = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/dogleg/initial_trust_region_radius", reg.dogleg.initial_trust_region_radius));
+    reg.dogleg.min_trust_region_radius = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/dogleg/min_trust_region_radius", reg.dogleg.min_trust_region_radius));
+    reg.dogleg.max_trust_region_radius = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/dogleg/max_trust_region_radius", reg.dogleg.max_trust_region_radius));
+    reg.dogleg.eta1 = static_cast<float>(
+        node->declare_parameter<double>("backend/registration/dogleg/eta1", reg.dogleg.eta1));
+    reg.dogleg.eta2 = static_cast<float>(
+        node->declare_parameter<double>("backend/registration/dogleg/eta2", reg.dogleg.eta2));
+    reg.dogleg.gamma_decrease = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/dogleg/gamma_decrease", reg.dogleg.gamma_decrease));
+    reg.dogleg.gamma_increase = static_cast<float>(node->declare_parameter<double>(
+        "backend/registration/dogleg/gamma_increase", reg.dogleg.gamma_increase));
+    reg.verbose = node->declare_parameter<bool>("backend/registration/verbose", reg.verbose);
     params.mapping.loop_closure.enable =
         node->declare_parameter<bool>("backend/loop/enable", params.mapping.loop_closure.enable);
     const int64_t loop_min_submap_gap = node->declare_parameter<int64_t>(

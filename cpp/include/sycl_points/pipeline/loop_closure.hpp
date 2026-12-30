@@ -23,6 +23,7 @@
 #include "sycl_points/algorithms/knn/kdtree.hpp"
 #include "sycl_points/algorithms/localization/branch_and_bound.hpp"
 #include "sycl_points/algorithms/localization/voxel_occupancy_map.hpp"
+#include "sycl_points/algorithms/registration/pipeline/robust.hpp"
 #include "sycl_points/algorithms/registration/registration.hpp"
 #include "sycl_points/points/point_cloud.hpp"
 #include "sycl_points/utils/sycl_utils.hpp"
@@ -75,12 +76,16 @@ struct LoopClosureParams {
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
 
-/// @brief GICP verification thresholds for loop-closure edge acceptance.
+/// @brief GICP verification thresholds and registration parameters for loop-closure edge acceptance.
 struct LoopVerificationParams {
     float inlier_ratio_threshold = 0.5f;
     float max_translation_change = 5.0f;
     float max_rotation_change_deg = 20.0f;
     float gicp_information_scale = 1.0f;
+    /// @brief GICP registration parameters dedicated to loop-closure verification.
+    algorithms::registration::RegistrationParams registration;
+    /// @brief Robust-scale annealing schedule used around loop-closure GICP.
+    algorithms::registration::RegistrationRobustScheduleParams registration_robust_schedule;
 };
 
 /// @brief Validate loop-closure and GICP verification parameters.
@@ -146,6 +151,91 @@ inline void validate_loop_closure_params(const LoopClosureParams& params, const 
     }
     if (!std::isfinite(verification.gicp_information_scale) || verification.gicp_information_scale <= 0.0f) {
         throw std::invalid_argument("LoopVerificationParams::gicp_information_scale must be positive");
+    }
+    const auto& reg = verification.registration;
+    if (reg.reg_type != algorithms::registration::RegType::GICP) {
+        throw std::invalid_argument("LoopVerificationParams::registration.reg_type must be GICP");
+    }
+    if (!std::isfinite(reg.max_correspondence_distance) || reg.max_correspondence_distance <= 0.0f) {
+        throw std::invalid_argument(
+            "LoopVerificationParams::registration.max_correspondence_distance must be finite and positive");
+    }
+    if (reg.max_iterations < 1U) {
+        throw std::invalid_argument("LoopVerificationParams::registration.max_iterations must be at least 1");
+    }
+    if (!std::isfinite(reg.criteria.translation) || reg.criteria.translation <= 0.0f) {
+        throw std::invalid_argument(
+            "LoopVerificationParams::registration.criteria.translation must be finite and positive");
+    }
+    if (!std::isfinite(reg.criteria.rotation) || reg.criteria.rotation <= 0.0f) {
+        throw std::invalid_argument(
+            "LoopVerificationParams::registration.criteria.rotation must be finite and positive");
+    }
+    if (!std::isfinite(reg.robust.default_scale) || reg.robust.default_scale <= 0.0f) {
+        throw std::invalid_argument(
+            "LoopVerificationParams::registration.robust.default_scale must be finite and positive");
+    }
+    if (!std::isfinite(reg.rotation_constraint.weight) || reg.rotation_constraint.weight < 0.0f) {
+        throw std::invalid_argument(
+            "LoopVerificationParams::registration.rotation_constraint.weight must be finite and non-negative");
+    }
+    if (!std::isfinite(reg.rotation_constraint.robust.default_scale) ||
+        reg.rotation_constraint.robust.default_scale <= 0.0f) {
+        throw std::invalid_argument(
+            "LoopVerificationParams::registration.rotation_constraint.robust.default_scale must be finite and "
+            "positive");
+    }
+    if (!std::isfinite(reg.gn.lambda) || reg.gn.lambda < 0.0f) {
+        throw std::invalid_argument("LoopVerificationParams::registration.gn.lambda must be finite and non-negative");
+    }
+    if (reg.lm.max_inner_iterations < 1U) {
+        throw std::invalid_argument("LoopVerificationParams::registration.lm.max_inner_iterations must be at least 1");
+    }
+    if (!std::isfinite(reg.lm.lambda_factor) || reg.lm.lambda_factor <= 1.0f) {
+        throw std::invalid_argument(
+            "LoopVerificationParams::registration.lm.lambda_factor must be finite and greater than 1");
+    }
+    if (!std::isfinite(reg.lm.min_lambda) || reg.lm.min_lambda <= 0.0f || !std::isfinite(reg.lm.init_lambda) ||
+        reg.lm.init_lambda < reg.lm.min_lambda || !std::isfinite(reg.lm.max_lambda) ||
+        reg.lm.max_lambda < reg.lm.init_lambda) {
+        throw std::invalid_argument("LoopVerificationParams::registration.lm lambda bounds are invalid");
+    }
+    if (!std::isfinite(reg.dogleg.initial_trust_region_radius) || reg.dogleg.initial_trust_region_radius <= 0.0f ||
+        !std::isfinite(reg.dogleg.min_trust_region_radius) || reg.dogleg.min_trust_region_radius <= 0.0f ||
+        !std::isfinite(reg.dogleg.max_trust_region_radius) ||
+        reg.dogleg.max_trust_region_radius < reg.dogleg.min_trust_region_radius) {
+        throw std::invalid_argument("LoopVerificationParams::registration.dogleg trust region bounds are invalid");
+    }
+    if (!std::isfinite(reg.dogleg.eta1) || !std::isfinite(reg.dogleg.eta2) || reg.dogleg.eta1 < 0.0f ||
+        reg.dogleg.eta1 >= reg.dogleg.eta2 || reg.dogleg.eta2 > 1.0f) {
+        throw std::invalid_argument("LoopVerificationParams::registration.dogleg eta bounds are invalid");
+    }
+    if (!std::isfinite(reg.dogleg.gamma_decrease) || reg.dogleg.gamma_decrease <= 0.0f ||
+        reg.dogleg.gamma_decrease >= 1.0f || !std::isfinite(reg.dogleg.gamma_increase) ||
+        reg.dogleg.gamma_increase <= 1.0f) {
+        throw std::invalid_argument("LoopVerificationParams::registration.dogleg gamma bounds are invalid");
+    }
+    const auto& sched = verification.registration_robust_schedule;
+    if (sched.auto_scaling_iter < 1U) {
+        throw std::invalid_argument(
+            "LoopVerificationParams::registration_robust_schedule.auto_scaling_iter must be at least 1");
+    }
+    if (!std::isfinite(sched.init_scale) || sched.init_scale <= 0.0f || !std::isfinite(sched.min_scale) ||
+        sched.min_scale <= 0.0f || !std::isfinite(sched.rotation_init_scale) || sched.rotation_init_scale <= 0.0f ||
+        !std::isfinite(sched.rotation_min_scale) || sched.rotation_min_scale <= 0.0f) {
+        throw std::invalid_argument(
+            "LoopVerificationParams::registration_robust_schedule scales must be finite and positive");
+    }
+    if (sched.auto_scale) {
+        if (sched.min_scale >= sched.init_scale) {
+            throw std::invalid_argument(
+                "LoopVerificationParams::registration_robust_schedule.min_scale must be less than init_scale");
+        }
+        if (sched.rotation_min_scale >= sched.rotation_init_scale) {
+            throw std::invalid_argument(
+                "LoopVerificationParams::registration_robust_schedule.rotation_min_scale must be less than "
+                "rotation_init_scale");
+        }
     }
 }
 
@@ -258,7 +348,8 @@ public:
           params_(params),
           verification_(verification),
           bnb_localizer_(queue, make_effective_bnb_params(params)),
-          registration_(queue) {
+          registration_(std::make_shared<algorithms::registration::Registration>(queue, verification.registration)),
+          robust_aligner_(registration_, make_registration_pipeline_params(verification)) {
         validate_loop_closure_params(this->params_, this->verification_);
         if (this->params_.bnb_voxel_size > 0.0f) {
             this->bnb_voxel_grid_ = std::make_unique<algorithms::filter::VoxelGrid>(
@@ -585,8 +676,8 @@ public:
                         const PointCloudShared& from_reg_shared = *aq.current_from.registration_cloud;
 
                         const auto gicp_begin = Clock::now();
-                        const auto reg_res = this->registration_.align(from_reg_shared, query_reg, *aq.query_kdtree,
-                                                                       T_to_from_bnb.matrix());
+                        const auto reg_res = this->robust_aligner_.align(from_reg_shared, query_reg, *aq.query_kdtree,
+                                                                         T_to_from_bnb.matrix());
                         const double gicp_elapsed_ms =
                             std::chrono::duration<double, std::milli>(Clock::now() - gicp_begin).count();
 
@@ -619,7 +710,7 @@ public:
                             final_lin.error = reg_res.error_raw;
                             final_lin.inlier = reg_res.inlier;
                             try {
-                                final_lin = this->registration_.compute_linearized_result(
+                                final_lin = this->registration_->compute_linearized_result(
                                     from_reg_shared, query_reg, *aq.query_kdtree, measured.matrix());
                             } catch (const std::exception&) {
                                 // Fall back to the final alignment iteration linearization.
@@ -831,11 +922,21 @@ private:
         return registration_cloud;
     }
 
+    static algorithms::registration::RegistrationPipelineParams make_registration_pipeline_params(
+        const LoopVerificationParams& verification) {
+        algorithms::registration::RegistrationPipelineParams pipeline_params;
+        pipeline_params.registration = verification.registration;
+        pipeline_params.robust = verification.registration_robust_schedule;
+        pipeline_params.robust.distribute_total_iterations = true;
+        return pipeline_params;
+    }
+
     sycl_utils::DeviceQueue queue_;
     LoopClosureParams params_;
     LoopVerificationParams verification_;
     algorithms::localization::BranchAndBoundLocalizer bnb_localizer_;
-    algorithms::registration::Registration registration_;
+    algorithms::registration::Registration::Ptr registration_;
+    algorithms::registration::pipeline::RobustAligner robust_aligner_;
     std::unique_ptr<algorithms::filter::VoxelGrid> bnb_voxel_grid_;
 
     std::map<size_t, StoredSubmap> submaps_;

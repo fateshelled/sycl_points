@@ -75,8 +75,17 @@ public:
                 << std::endl;
             enable_auto_scaling = false;
         }
+        const bool distribute_iterations =
+            enable_auto_scaling && this->pipeline_params_.distribute_total_iterations && options.max_iterations == 0;
+        const size_t total_iterations = this->params_.max_iterations;
         const size_t robust_levels =
-            enable_auto_scaling ? std::max<size_t>(1, this->pipeline_params_.auto_scaling_iter) : 1;
+            enable_auto_scaling
+                ? (distribute_iterations
+                       ? std::max<size_t>(1, std::min(this->pipeline_params_.auto_scaling_iter, total_iterations))
+                       : std::max<size_t>(1, this->pipeline_params_.auto_scaling_iter))
+                : 1;
+        const size_t base_iterations = distribute_iterations ? (total_iterations / robust_levels) : 0;
+        const size_t extra_iterations = distribute_iterations ? (total_iterations % robust_levels) : 0;
 
         float robust_scale = options.robust_scale > 0.0f
                                  ? options.robust_scale
@@ -104,6 +113,9 @@ public:
             auto level_options = options;
             level_options.robust_scale = robust_scale;
             level_options.rotation_robust_scale = rotation_robust_scale;
+            if (distribute_iterations) {
+                level_options.max_iterations = base_iterations + (robust_level < extra_iterations ? 1 : 0);
+            }
             result = this->aligner_(source, target, target_knn, result.T.matrix(), level_options);
 
             robust_scale *= robust_scaling_factor;

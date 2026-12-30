@@ -50,13 +50,45 @@ global_mapping:
 
     # Pairwise GICP registration between adjacent (consecutive) submaps.
     # Refines the frontend odometry relative pose to create a graph edge; falls back to odometry if rejected.
-    # Note: registration/voxel_size is also shared with loop-closure registration below.
+    # Note: registration/voxel_size and the GICP solver settings below are shared with loop-closure verification.
     backend/registration/voxel_size: 0.4              # [m] downsampling for submap registration clouds (<= submap/voxel_size skips)
     backend/registration/inlier_ratio_threshold: 0.7  # min GICP inlier ratio [0, 1] to accept an adjacent edge
     backend/registration/max_translation_change: 0.5  # [m] max translation correction from frontend odom relative pose
     backend/registration/max_rotation_change_deg: 2.0 # [deg] max rotation correction from frontend odom relative pose
     backend/registration/adjacent_max_gap: 3          # max submap index gap for adjacent GICP edges (1 = 1-hop chain)
     backend/registration/adjacent_max_distance: 10.0  # [m] max distance for k-hop (k >= 2) adjacent edges (<= 0 disables)
+
+    # Shared GICP registration solver settings (used by both adjacent alignment and loop-closure verification).
+    backend/registration/max_correspondence_distance: 2.0  # [m] max neighbor distance during GICP
+    backend/registration/total_iterations: 20              # max total GICP iterations (distributed evenly across auto_scaling_iter when auto_scale is true)
+    backend/registration/criteria/translation: 1.0e-3      # [m] translation convergence tolerance
+    backend/registration/criteria/rotation: 1.0e-3         # [rad] rotation convergence tolerance
+    backend/registration/robust/type: GEMAN_MCCLURE        # NONE, HUBER, TUKEY, CAUCHY, GEMAN_MCCLURE
+    backend/registration/robust/default_scale: 10.0        # robust loss scale (> 0)
+    backend/registration/robust/auto_scale: true          # enable GNC robust scale annealing
+    backend/registration/robust/auto_scaling_iter: 4       # number of annealing levels (>= 1)
+    backend/registration/robust/init_scale: 10.0           # initial robust scale (> min_scale)
+    backend/registration/robust/min_scale: 1.25            # final robust scale (> 0)
+    backend/registration/rotation_constraint/enable: true  # Jensen-Bregman LogDet Divergence (LM recommended)
+    backend/registration/rotation_constraint/weight: 1.0   # rotation constraint weight (>= 0)
+    backend/registration/rotation_constraint/robust/default_scale: 10.0  # robust scale (> 0)
+    backend/registration/rotation_constraint/robust/init_scale: 5.0      # initial rotation robust scale (> min_scale)
+    backend/registration/rotation_constraint/robust/min_scale: 2.5       # final rotation robust scale (> 0)
+    backend/registration/optimization_method: LM           # GN, LM, DOGLEG
+    backend/registration/gn/lambda: 1.0                    # GN damping factor (>= 0)
+    backend/registration/lm/max_inner_iterations: 10       # max LM damping trials per iteration
+    backend/registration/lm/lambda_factor: 2.0             # LM lambda multiply/divide factor (> 1.0)
+    backend/registration/lm/init_lambda: 1.0               # initial LM damping factor
+    backend/registration/lm/max_lambda: 1.0e+3             # max LM damping factor
+    backend/registration/lm/min_lambda: 1.0e-6             # min LM damping factor
+    backend/registration/dogleg/initial_trust_region_radius: 1.0
+    backend/registration/dogleg/min_trust_region_radius: 1.0e-4
+    backend/registration/dogleg/max_trust_region_radius: 10.0
+    backend/registration/dogleg/eta1: 0.25
+    backend/registration/dogleg/eta2: 0.75
+    backend/registration/dogleg/gamma_decrease: 0.25
+    backend/registration/dogleg/gamma_increase: 2.0
+    backend/registration/verbose: false
 
     # Loop-closure detection (driven by a ROS 2 timer using Branch-and-Bound + GICP).
     # The loop timer shares the backend device by default. Branch-and-Bound launches large scoring kernels, so if
@@ -118,7 +150,7 @@ global_mapping:
     backend/graph/convergence_rotation: 1.0e-5           # [rad] max per-node rotation step for convergence
     backend/graph/convergence_translation: 1.0e-5        # [m] max per-node translation step for convergence
     backend/graph/convergence_relative_cost: 1.0e-7      # relative cost reduction threshold for convergence
-    backend/graph/robust_loss: "none"                    # robust kernel for loop edges only: none, huber, cauchy
+    backend/graph/robust_loss: "huber"                    # robust kernel for loop edges only: none, huber, cauchy
     backend/graph/robust_scale: 1.0                      # scale parameter (> 0) for the robust loss kernel
 
     # Persistence output path.
