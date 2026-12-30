@@ -204,6 +204,32 @@ void LidarInertialOdometryBaseNode::process_prepared_point_cloud_message(double 
 
     frame.odom = this->pipeline_->get_odom();
     frame.keyframe_pose = this->pipeline_->get_last_keyframe_pose();
+    frame.gravity.reset();
+    if (frame.result == ResultType::success) {
+        const auto& meas = this->pipeline_->get_last_gravity_measurement();
+        const auto& gp = this->params_.lio.registration.gravity_prior;
+        if (meas.valid && meas.gravity_up_imu.allFinite() && meas.gravity_world.allFinite() &&
+            meas.R_lidar_imu.allFinite()) {
+            const float gravity_norm = meas.gravity_world.norm();
+            const float accel_norm = meas.gravity_up_imu.norm();
+            if (gravity_norm > 1e-3f && accel_norm > 1e-3f) {
+                const float accel_norm_error = std::abs(accel_norm - gravity_norm);
+                const bool within_gate =
+                    !(gp.max_accel_norm_error > 0.0f) || accel_norm_error <= gp.max_accel_norm_error;
+                if (within_gate) {
+                    const float base_sigma =
+                        (gp.sigma_rad > 0.0f && std::isfinite(gp.sigma_rad)) ? gp.sigma_rad : 0.02f;
+                    const float sigma_norm = accel_norm_error / gravity_norm;
+                    const float sigma_eff = std::sqrt(base_sigma * base_sigma + sigma_norm * sigma_norm);
+                    const Eigen::Vector3f gravity_up_lidar =
+                        (meas.R_lidar_imu * (meas.gravity_up_imu / accel_norm)).normalized();
+                    if (gravity_up_lidar.allFinite() && std::isfinite(sigma_eff) && sigma_eff > 0.0f) {
+                        frame.gravity = MappingScanGravity{gravity_up_lidar, sigma_eff};
+                    }
+                }
+            }
+        }
+    }
 
     frame.pipeline_processing_times = this->pipeline_->get_current_processing_time();
     frame.processing_subtotal = frame.dt_from_ros2_msg;
@@ -253,7 +279,8 @@ void LidarInertialOdometryBaseNode::publish_processed_frame(const std_msgs::msg:
                 this->scan_pc_) {
                 try {
                     this->mapping_scan_publisher_.publish(header, this->odom_frame_id_, frame.odom,
-                                                          *this->scan_pc_, this->params_.imu.deskew.enable);
+                                                          *this->scan_pc_, this->params_.imu.deskew.enable,
+                                                          frame.gravity);
                 } catch (const std::exception& e) {
                     RCLCPP_WARN(this->get_logger(), "Skipping mapping scan: %s", e.what());
                 }

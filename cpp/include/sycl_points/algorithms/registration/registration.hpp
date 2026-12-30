@@ -16,74 +16,61 @@
 #include "sycl_points/algorithms/registration/rotation_constraint.hpp"
 #include "sycl_points/algorithms/robust/robust.hpp"
 #include "sycl_points/points/point_cloud.hpp"
+#include "sycl_points/utils/usm_buffer.hpp"
 
 namespace sycl_points {
 namespace algorithms {
 namespace registration {
 
-namespace {
+namespace detail {
 
-/// @brief Device copyable linearized result
-struct LinearizedDevice {
+/// @brief Device copyable linearized result storage packed into one TransferBuffer slot
+struct alignas(64) LinearizedStorage {
     // H is 6x6 -> 16 + 16 + 4
-    sycl::float16* H0 = nullptr;  // H(0, 0) ~ H(2, 3)
-    sycl::float16* H1 = nullptr;  // H(2, 4) ~ H(5, 1)
-    sycl::float4* H2 = nullptr;   // H(5, 2) ~ H(5, 5)
+    sycl::float16 H0;  // H(0, 0) ~ H(2, 3)
+    sycl::float16 H1;  // H(2, 4) ~ H(5, 1)
+    sycl::float4 H2;   // H(5, 2) ~ H(5, 5)
     // b is 6x1 -> 3 + 3
-    sycl::float3* b0 = nullptr;  // b(0) ~ b(2)
-    sycl::float3* b1 = nullptr;  // b(3) ~ b(5)
+    sycl::float3 b0;  // b(0) ~ b(2)
+    sycl::float3 b1;  // b(3) ~ b(5)
     // error is scalar
-    float* error = nullptr;
+    float error;
     // inlier point num
-    uint32_t* inlier = nullptr;
+    uint32_t inlier;
+};
+static_assert(std::is_trivially_copyable_v<LinearizedStorage>);
+
+struct alignas(16) ErrorInlierStorage {
+    float error;
+    uint32_t inlier;
+};
+static_assert(std::is_trivially_copyable_v<ErrorInlierStorage>);
+
+/// @brief Device copyable linearized result backed by a single TransferBuffer
+struct LinearizedDevice {
+    sycl_utils::TransferBuffer<LinearizedStorage> buffer;
     size_t size;
 
-    sycl_utils::DeviceQueue queue;
+    LinearizedDevice(const sycl_utils::DeviceQueue& q, size_t N = 1) : buffer(q), size(N) {
+        this->buffer.resize(size);
+    }
 
-    LinearizedDevice(const sycl_utils::DeviceQueue& q, size_t N = 1) : queue(q), size(N) {
-        H0 = sycl::malloc_shared<sycl::float16>(size, *this->queue.ptr);
-        H1 = sycl::malloc_shared<sycl::float16>(size, *this->queue.ptr);
-        H2 = sycl::malloc_shared<sycl::float4>(size, *this->queue.ptr);
-        b0 = sycl::malloc_shared<sycl::float3>(size, *this->queue.ptr);
-        b1 = sycl::malloc_shared<sycl::float3>(size, *this->queue.ptr);
-        error = sycl::malloc_shared<float>(size, *this->queue.ptr);
-        inlier = sycl::malloc_shared<uint32_t>(size, *this->queue.ptr);
+    LinearizedStorage* device_ptr() noexcept { return this->buffer.device_ptr(); }
+
+    sycl_utils::events sync_to_host_async(const std::vector<sycl::event>& deps = {}) {
+        return this->buffer.sync_to_host_async(this->size, deps);
     }
-    ~LinearizedDevice() {
-        sycl_utils::free(H0, *this->queue.ptr);
-        sycl_utils::free(H1, *this->queue.ptr);
-        sycl_utils::free(H2, *this->queue.ptr);
-        sycl_utils::free(b0, *this->queue.ptr);
-        sycl_utils::free(b1, *this->queue.ptr);
-        sycl_utils::free(error, *this->queue.ptr);
-        sycl_utils::free(inlier, *this->queue.ptr);
-    }
-    void setZero() {
-        for (size_t n = 0; n < size; ++n) {
-            for (size_t i = 0; i < 16; ++i) {
-                H0[n][i] = 0.0f;
-                H1[n][i] = 0.0f;
-            }
-            for (size_t i = 0; i < 4; ++i) {
-                H2[n][i] = 0.0f;
-            }
-            for (size_t i = 0; i < 3; ++i) {
-                b0[n][i] = 0.0f;
-                b1[n][i] = 0.0f;
-            }
-            error[n] = 0.0f;
-            inlier[n] = 0;
-        }
-    }
-    LinearizedResult toCPU(size_t i = 0) {
-        const LinearizedResult result = {.H = eigen_utils::from_sycl_vec({this->H0[i], this->H1[i], this->H2[i]}),
-                                         .b = eigen_utils::from_sycl_vec({this->b0[i], this->b1[i]}),
-                                         .error = this->error[i],
-                                         .inlier = this->inlier[i]};
+
+    LinearizedResult toCPU(size_t i = 0) const {
+        const auto& s = this->buffer.host_ptr()[i];
+        const LinearizedResult result = {.H = eigen_utils::from_sycl_vec({s.H0, s.H1, s.H2}),
+                                         .b = eigen_utils::from_sycl_vec({s.b0, s.b1}),
+                                         .error = s.error,
+                                         .inlier = s.inlier};
         return result;
     }
 };
-}  // namespace
+}  // namespace detail
 
 /// @brief Point cloud registration
 class Registration {
@@ -93,11 +80,16 @@ public:
     struct ExecutionOptions {
         float robust_scale;
         float rotation_robust_scale;
+        size_t max_iterations;
         float dt;
         TransformMatrix prev_pose;
 
         ExecutionOptions()
-            : robust_scale(-1.0f), rotation_robust_scale(-1.0f), dt(0.1f), prev_pose(TransformMatrix::Identity()) {}
+            : robust_scale(-1.0f),
+              rotation_robust_scale(-1.0f),
+              max_iterations(0),
+              dt(0.1f),
+              prev_pose(TransformMatrix::Identity()) {}
     };
 
     /// @brief Constructor
@@ -105,14 +97,15 @@ public:
     /// @param params Registration parameters
     Registration(const sycl_utils::DeviceQueue& queue, const RegistrationParams& params = RegistrationParams())
         : params_(params), queue_(queue) {
-        this->neighbors_ = std::make_shared<shared_vector<knn::KNNResult>>(1, knn::KNNResult(), *this->queue_.ptr);
-        this->neighbors_->at(0).allocate(this->queue_, 1, 1);
+        this->neighbors_.allocate(this->queue_, 1, 1);
 
-        this->linearized_on_device_ = std::make_shared<LinearizedDevice>(this->queue_);
-        this->error_frozen_on_device_ = std::make_shared<shared_vector<float>>(1, 0.0f, *this->queue_.ptr);
-        this->inlier_frozen_on_device_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
-        this->error_on_device_ = std::make_shared<shared_vector<float>>(1, 0.0f, *this->queue_.ptr);
-        this->inlier_on_device_ = std::make_shared<shared_vector<uint32_t>>(1, 0U, *this->queue_.ptr);
+        this->linearized_on_device_ = std::make_shared<detail::LinearizedDevice>(this->queue_);
+        this->error_frozen_buf_.reset_queue(this->queue_);
+        this->error_frozen_buf_.resize(1);
+        this->error_buf_.reset_queue(this->queue_);
+        this->error_buf_.resize(1);
+        this->genz_counters_.reset_queue(this->queue_);
+        this->genz_counters_.resize(2);
 
         this->degenerate_reg_.set_params(this->params_.degenerate_reg);
         this->map_prior_.set_params(this->params_.map_prior);
@@ -234,10 +227,11 @@ public:
 
             const Eigen::Isometry3f T_initial(initial_guess);
 
-            for (size_t iter = 0; iter < this->params_.max_iterations; ++iter) {
+            const size_t max_iterations = options.max_iterations > 0 ? options.max_iterations : this->params_.max_iterations;
+            for (size_t iter = 0; iter < max_iterations; ++iter) {
                 // Nearest neighbor search on device
                 auto knn_event = target_knn.nearest_neighbor_search_async(
-                    source, (*this->neighbors_)[0], {}, result.T.matrix(), this->params_.max_correspondence_distance);
+                    source, this->neighbors_, {}, result.T.matrix(), this->params_.max_correspondence_distance);
 
                 // Linearize on device for the current robust scale
                 const LinearizedResult linearized_result = this->linearize(
@@ -295,7 +289,7 @@ public:
             return;
         }
 
-        auto knn_event = target_knn.nearest_neighbor_search_async(source, (*this->neighbors_)[0], {}, pose,
+        auto knn_event = target_knn.nearest_neighbor_search_async(source, this->neighbors_, {}, pose,
                                                                   this->params_.max_correspondence_distance);
         auto events = this->dispatch([&]<RegType reg, robust::RobustLossType loss>() {
             return this->compute_icp_robust_weights_async<reg, loss>(source, target, pose, robust_scale, out,
@@ -329,7 +323,7 @@ public:
         const float rotation_robust_scale = options.rotation_robust_scale > 0.0f
                                                 ? options.rotation_robust_scale
                                                 : this->params_.rotation_constraint.robust.default_scale;
-        auto knn_event = target_knn.nearest_neighbor_search_async(source, (*this->neighbors_)[0], {}, pose,
+        auto knn_event = target_knn.nearest_neighbor_search_async(source, this->neighbors_, {}, pose,
                                                                   this->params_.max_correspondence_distance);
         const auto raw = this->linearize(source, target, pose, robust_scale, rotation_robust_scale, knn_event.evs);
         return this->degenerate_reg_.regularize(raw, Eigen::Isometry3f(pose), Eigen::Isometry3f(initial_pose));
@@ -363,11 +357,20 @@ public:
                                                      const TransformMatrix& pose,
                                                      const ExecutionOptions& options = ExecutionOptions()) const {
         std::lock_guard<std::mutex> lock(*this->error_frozen_mutex_);
-        auto& error = *this->error_frozen_on_device_;
-        auto& inlier = *this->inlier_frozen_on_device_;
-        auto events = compute_error_frozen_async(source, target, pose, error, inlier, options);
-        events.wait_and_throw();
-        return {error[0], inlier[0]};
+        const float robust_scale =
+            options.robust_scale > 0.0f ? options.robust_scale : this->params_.robust.default_scale;
+        const float rotation_robust_scale = options.rotation_robust_scale > 0.0f
+                                                ? options.rotation_robust_scale
+                                                : this->params_.rotation_constraint.robust.default_scale;
+        detail::ErrorInlierStorage* dev_ptr = this->error_frozen_buf_.device_ptr();
+        auto events = this->dispatch([&]<RegType reg, robust::RobustLossType loss>() {
+            return this->compute_error_parallel_reduction_async<reg, loss>(
+                source, target, this->neighbors_, pose, robust_scale,
+                rotation_robust_scale, &dev_ptr->error, &dev_ptr->inlier, true);
+        });
+        this->error_frozen_buf_.sync_to_host_async(1, events.evs).wait_and_throw();
+        const auto& host = this->error_frozen_buf_.host_ptr()[0];
+        return {host.error, host.inlier};
     }
 
     /// @brief Asynchronous form of compute_error_frozen(). The caller owns the
@@ -386,8 +389,8 @@ public:
         inlier[0] = 0;
         return this->dispatch([&]<RegType reg, robust::RobustLossType loss>() {
             return this->compute_error_parallel_reduction_async<reg, loss>(
-                source, target, this->neighbors_->at(0), pose, robust_scale,
-                rotation_robust_scale, error, inlier);
+                source, target, this->neighbors_, pose, robust_scale,
+                rotation_robust_scale, error.data(), inlier.data(), false);
         });
     }
 
@@ -395,14 +398,13 @@ private:
     RegistrationParams params_;
     sycl_utils::DeviceQueue queue_;
 
-    mutable shared_vector_ptr<knn::KNNResult> neighbors_ = nullptr;
-    std::shared_ptr<LinearizedDevice> linearized_on_device_ = nullptr;
-    std::shared_ptr<shared_vector<float>> error_frozen_on_device_ = nullptr;
-    std::shared_ptr<shared_vector<uint32_t>> inlier_frozen_on_device_ = nullptr;
+    mutable knn::KNNResult neighbors_;
+    std::shared_ptr<detail::LinearizedDevice> linearized_on_device_ = nullptr;
+    mutable sycl_utils::TransferBuffer<detail::ErrorInlierStorage> error_frozen_buf_;
     std::shared_ptr<std::mutex> error_frozen_mutex_ = std::make_shared<std::mutex>();
-    std::shared_ptr<shared_vector<float>> error_on_device_ = nullptr;
-    std::shared_ptr<shared_vector<uint32_t>> inlier_on_device_ = nullptr;
+    mutable sycl_utils::TransferBuffer<detail::ErrorInlierStorage> error_buf_;
     std::shared_ptr<std::mutex> error_mutex_ = std::make_shared<std::mutex>();
+    mutable sycl_utils::TransferBuffer<uint32_t> genz_counters_;
 
     DegenerateRegularization degenerate_reg_;
     MapPrior map_prior_;
@@ -465,8 +467,8 @@ private:
             const auto target_cov_ptr = target.has_cov() ? target.covs_ptr() : nullptr;
             const auto target_normal_ptr = target.has_normal() ? target.normals_ptr() : nullptr;
 
-            const auto neighbors_index_ptr = (*this->neighbors_)[0].indices->data();
-            const auto neighbors_distances_ptr = (*this->neighbors_)[0].distances->data();
+            const auto neighbors_index_ptr = this->neighbors_.indices->data();
+            const auto neighbors_distances_ptr = this->neighbors_.distances->data();
 
             const float max_corr_dist_squared =
                 this->params_.max_correspondence_distance * this->params_.max_correspondence_distance;
@@ -503,8 +505,7 @@ private:
     float compute_genz_alpha(const PointCloudShared& source,  //
                              const PointCloudShared& target,  //
                              float max_correspondence_distance, const std::vector<sycl::event>& depends = {}) const {
-        sycl_points::shared_vector<uint32_t> counter_inlier(1, 0, *this->queue_.ptr);
-        sycl_points::shared_vector<uint32_t> counter_plane(1, 0, *this->queue_.ptr);
+        uint32_t* counters_ptr = this->genz_counters_.device_ptr();
 
         auto event = this->queue_.ptr->submit([&](sycl::handler& h) {
             const size_t N = source.size();
@@ -513,11 +514,13 @@ private:
             const size_t global_size = this->queue_.get_global_size_for_parallel_reduction(N);
 
             const auto target_cov_ptr = target.covs_ptr();
-            const auto neighbors_index_ptr = (*this->neighbors_)[0].indices->data();
-            const auto neighbors_distances_ptr = (*this->neighbors_)[0].distances->data();
+            const auto neighbors_index_ptr = this->neighbors_.indices->data();
+            const auto neighbors_distances_ptr = this->neighbors_.distances->data();
 
-            auto sum_inlier = sycl::reduction(counter_inlier.data(), sycl::plus<uint32_t>());
-            auto sum_plane = sycl::reduction(counter_plane.data(), sycl::plus<uint32_t>());
+            auto sum_inlier = sycl::reduction(&counters_ptr[0], sycl::plus<uint32_t>(),
+                                              {sycl::property::reduction::initialize_to_identity{}});
+            auto sum_plane = sycl::reduction(&counters_ptr[1], sycl::plus<uint32_t>(),
+                                             {sycl::property::reduction::initialize_to_identity{}});
 
             const float planarity_threshold = this->params_.genz.planarity_threshold;
             const float max_corr_dist_squared = max_correspondence_distance * max_correspondence_distance;
@@ -541,12 +544,12 @@ private:
                     ++sum_inlier_arg;
                 });
         });
-        event.wait_and_throw();
-        const auto inlier_count = counter_inlier[0];
+        this->genz_counters_.sync_to_host_async(2, {event}).wait_and_throw();
+        const auto inlier_count = this->genz_counters_.host_ptr()[0];
         if (inlier_count == 0U) {
             return 1.0f;
         }
-        return static_cast<float>(counter_plane[0]) / static_cast<float>(inlier_count);
+        return static_cast<float>(this->genz_counters_.host_ptr()[1]) / static_cast<float>(inlier_count);
     }
 
     template <RegType reg, robust::RobustLossType loss>
@@ -587,8 +590,8 @@ private:
             const auto source_intensity_ptr = source.has_intensity() ? source.intensities_ptr() : nullptr;
             const auto target_intensity_ptr = target.has_intensity() ? target.intensities_ptr() : nullptr;
 
-            const auto neighbors_index_ptr = (*this->neighbors_)[0].indices->data();
-            const auto neighbors_distances_ptr = (*this->neighbors_)[0].distances->data();
+            const auto neighbors_index_ptr = this->neighbors_.indices->data();
+            const auto neighbors_distances_ptr = this->neighbors_.distances->data();
 
             const float max_corr_dist_squared =
                 this->params_.max_correspondence_distance * this->params_.max_correspondence_distance;
@@ -600,14 +603,21 @@ private:
             const float rotation_constraint_weight = this->params_.rotation_constraint.weight;
 
             // reduction
-            this->linearized_on_device_->setZero();
-            auto sum_H0 = sycl::reduction(this->linearized_on_device_->H0, sycl::plus<sycl::float16>());
-            auto sum_H1 = sycl::reduction(this->linearized_on_device_->H1, sycl::plus<sycl::float16>());
-            auto sum_H2 = sycl::reduction(this->linearized_on_device_->H2, sycl::plus<sycl::float4>());
-            auto sum_b0 = sycl::reduction(this->linearized_on_device_->b0, sycl::plus<sycl::float3>());
-            auto sum_b1 = sycl::reduction(this->linearized_on_device_->b1, sycl::plus<sycl::float3>());
-            auto sum_error = sycl::reduction(this->linearized_on_device_->error, sycl::plus<float>());
-            auto sum_inlier = sycl::reduction(this->linearized_on_device_->inlier, sycl::plus<uint32_t>());
+            detail::LinearizedStorage* dev_ptr = this->linearized_on_device_->device_ptr();
+            auto sum_H0 = sycl::reduction(&dev_ptr->H0, sycl::plus<sycl::float16>(),
+                                          {sycl::property::reduction::initialize_to_identity{}});
+            auto sum_H1 = sycl::reduction(&dev_ptr->H1, sycl::plus<sycl::float16>(),
+                                          {sycl::property::reduction::initialize_to_identity{}});
+            auto sum_H2 = sycl::reduction(&dev_ptr->H2, sycl::plus<sycl::float4>(),
+                                          {sycl::property::reduction::initialize_to_identity{}});
+            auto sum_b0 = sycl::reduction(&dev_ptr->b0, sycl::plus<sycl::float3>(),
+                                          {sycl::property::reduction::initialize_to_identity{}});
+            auto sum_b1 = sycl::reduction(&dev_ptr->b1, sycl::plus<sycl::float3>(),
+                                          {sycl::property::reduction::initialize_to_identity{}});
+            auto sum_error = sycl::reduction(&dev_ptr->error, sycl::plus<float>(),
+                                             {sycl::property::reduction::initialize_to_identity{}});
+            auto sum_inlier = sycl::reduction(&dev_ptr->inlier, sycl::plus<uint32_t>(),
+                                              {sycl::property::reduction::initialize_to_identity{}});
 
             // wait for knn search
             h.depends_on(depends);
@@ -711,7 +721,7 @@ private:
                                                                        rotation_robust_scale, depends);
         });
 
-        events.wait_and_throw();
+        this->linearized_on_device_->sync_to_host_async(events.evs).wait_and_throw();
         return this->linearized_on_device_->toCPU(0);
     }
 
@@ -719,8 +729,8 @@ private:
     sycl_utils::events compute_error_parallel_reduction_async(
         const PointCloudShared& source, const PointCloudShared& target,
         const knn::KNNResult& knn_results, const Eigen::Matrix4f transT,
-        float robust_scale, float rotation_robust_scale, shared_vector<float>& error,
-        shared_vector<uint32_t>& inlier) const {
+        float robust_scale, float rotation_robust_scale, float* error_ptr,
+        uint32_t* inlier_ptr, bool init_to_identity) const {
         // The robust_scale argument ensures error reduction uses the caller-provided loss scale.
         sycl_utils::events events;
         auto event = this->queue_.ptr->submit([&](sycl::handler& h) {
@@ -755,8 +765,14 @@ private:
             const float rotation_constraint_weight = this->params_.rotation_constraint.weight;
 
             // output
-            auto sum_error = sycl::reduction(error.data(), sycl::plus<float>());
-            auto sum_inlier = sycl::reduction(inlier.data(), sycl::plus<uint32_t>());
+            auto sum_error = init_to_identity
+                                 ? sycl::reduction(error_ptr, sycl::plus<float>(),
+                                                   {sycl::property::reduction::initialize_to_identity{}})
+                                 : sycl::reduction(error_ptr, sycl::plus<float>());
+            auto sum_inlier = init_to_identity
+                                  ? sycl::reduction(inlier_ptr, sycl::plus<uint32_t>(),
+                                                    {sycl::property::reduction::initialize_to_identity{}})
+                                  : sycl::reduction(inlier_ptr, sycl::plus<uint32_t>());
 
             h.parallel_for(                                       //
                 sycl::nd_range<1>(global_size, work_group_size),  // range
@@ -819,17 +835,15 @@ private:
                                               const knn::KNNResult& knn_results, const Eigen::Matrix4f transT,
                                               float robust_scale, float rotation_robust_scale) const {
         std::lock_guard<std::mutex> lock(*this->error_mutex_);
-        auto& error = *this->error_on_device_;
-        auto& inlier = *this->inlier_on_device_;
-        error[0] = 0.0f;
-        inlier[0] = 0;
+        detail::ErrorInlierStorage* dev_ptr = this->error_buf_.device_ptr();
         auto events = this->dispatch([&]<RegType reg, robust::RobustLossType loss>() {
             return this->compute_error_parallel_reduction_async<reg, loss>(
                 source, target, knn_results, transT, robust_scale, rotation_robust_scale,
-                error, inlier);
+                &dev_ptr->error, &dev_ptr->inlier, true);
         });
-        events.wait_and_throw();
-        return {error[0], inlier[0]};
+        this->error_buf_.sync_to_host_async(1, events.evs).wait_and_throw();
+        const auto& host = this->error_buf_.host_ptr()[0];
+        return {host.error, host.inlier};
     }
 
     bool solve_linear_system(const Eigen::Matrix<float, 6, 6>& H, const Eigen::Vector<float, 6>& b,
@@ -896,7 +910,7 @@ private:
             }
             const Eigen::Isometry3f new_T = result.T * Eigen::Isometry3f(eigen_utils::lie::se3_exp(delta));
 
-            const auto [new_gicp_error, inlier] = compute_error(source, target, this->neighbors_->at(0), new_T.matrix(),
+            const auto [new_gicp_error, inlier] = compute_error(source, target, this->neighbors_, new_T.matrix(),
                                                                 robust_scale, rotation_robust_scale);
             const float new_error = new_gicp_error + this->map_prior_.prior_error(new_T);
 
@@ -976,7 +990,7 @@ private:
 
         const Eigen::Isometry3f new_T = result.T * Eigen::Isometry3f(eigen_utils::lie::se3_exp(p_dl));
         const auto [new_gicp_error, inlier] =
-            compute_error(source, target, this->neighbors_->at(0), new_T.matrix(), robust_scale, rotation_robust_scale);
+            compute_error(source, target, this->neighbors_, new_T.matrix(), robust_scale, rotation_robust_scale);
         const float new_error = new_gicp_error + this->map_prior_.prior_error(new_T);
 
         const float actual_reduction = current_error - new_error;

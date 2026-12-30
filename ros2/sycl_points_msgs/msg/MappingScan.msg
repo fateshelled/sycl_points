@@ -7,3 +7,8 @@ uint64 sequence
 bool deskewed
 geometry_msgs/PoseStamped lidar_pose
 sensor_msgs/PointCloud2 cloud
+# Optional dynamically-compensated IMU gravity-up unit vector in the LiDAR frame
+# and its effective angular standard deviation [rad]. Set has_gravity=false when unavailable (e.g. LO).
+bool has_gravity
+geometry_msgs/Vector3 gravity_up
+float32 gravity_sigma_rad

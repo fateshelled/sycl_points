@@ -13,6 +13,9 @@ struct BranchAndBoundResult {
     Eigen::Isometry3f T = Eigen::Isometry3f::Identity();
     uint32_t inlier = 0;
     float score_ratio = 0.0f;
+    uint32_t max_observed_inlier = 0;
+    float max_observed_score_ratio = 0.0f;
+    int deepest_evaluated_level = -1;
     bool converged = false;
     bool timed_out = false;
     double elapsed_ms = 0.0;

@@ -853,11 +853,20 @@ private:
             const Eigen::Isometry3f base_from_odom = pose(job.odom->pose.pose).inverse();
             try {
                 const auto bnb = this->bnb_->localize(*this->source_pc_, base_from_odom);
-                RCLCPP_INFO(get_logger(),
-                            "Branch and bound: converged=%d inlier=%u score_ratio=%.3f elapsed_ms=%.2f "
-                            "candidates=%zu timed_out=%d",
-                            static_cast<int>(bnb.converged), bnb.inlier, bnb.score_ratio, bnb.elapsed_ms,
-                            bnb.evaluated_candidates, static_cast<int>(bnb.timed_out));
+                if (!bnb.converged && bnb.deepest_evaluated_level >= 0) {
+                    RCLCPP_INFO(get_logger(),
+                                "Branch and bound: converged=%d inlier=%u score_ratio=%.3f max_l%d=%.3f "
+                                "elapsed_ms=%.2f candidates=%zu timed_out=%d",
+                                static_cast<int>(bnb.converged), bnb.inlier, bnb.score_ratio,
+                                bnb.deepest_evaluated_level, bnb.max_observed_score_ratio, bnb.elapsed_ms,
+                                bnb.evaluated_candidates, static_cast<int>(bnb.timed_out));
+                } else {
+                    RCLCPP_INFO(get_logger(),
+                                "Branch and bound: converged=%d inlier=%u score_ratio=%.3f elapsed_ms=%.2f "
+                                "candidates=%zu timed_out=%d",
+                                static_cast<int>(bnb.converged), bnb.inlier, bnb.score_ratio, bnb.elapsed_ms,
+                                bnb.evaluated_candidates, static_cast<int>(bnb.timed_out));
+                }
                 if (this->parameters_.bnb_log_profile) {
                     log_branch_and_bound_profile(bnb.profile);
                 }

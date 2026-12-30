@@ -307,26 +307,22 @@ private:
     size_t work_group_size;
     size_t work_group_size_for_parallel_reduction;
     size_t max_sub_group_size;
+    bool host_unified_memory_ = false;
+    bool zero_copy_host_io_ = false;
 
-public:
-    using Ptr = std::shared_ptr<DeviceQueue>;
+    static void async_exception_handler(sycl::exception_list el) {
+        for (auto& e : el) {
+            try {
+                std::rethrow_exception(e);
+            } catch (const std::exception& ex) {
+                std::cerr << "[SYCL async exception] " << ex.what() << std::endl;
+            } catch (...) {
+                std::cerr << "[SYCL async exception] unknown exception" << std::endl;
+            }
+        }
+    }
 
-    std::shared_ptr<sycl::queue> ptr = nullptr;  // sycl::queue pointer
-
-    /// @brief constructor
-    /// @param device sycl::device class
-    DeviceQueue(const sycl::device& device)
-        : ptr(std::make_shared<sycl::queue>(device, [](sycl::exception_list el) {
-              for (auto& e : el) {
-                  try {
-                      std::rethrow_exception(e);
-                  } catch (const std::exception& ex) {
-                      std::cerr << "[SYCL async exception] " << ex.what() << std::endl;
-                  } catch (...) {
-                      std::cerr << "[SYCL async exception] unknown exception" << std::endl;
-                  }
-              }
-          })) {
+    void init_device_info(const sycl::device& device) {
         if (!sycl_utils::device_selector::is_supported_device(device)) {
             const std::string device_name = device.get_info<sycl::info::device::name>();
             const std::string error_msg =
@@ -336,12 +332,36 @@ public:
         this->work_group_size = sycl_utils::get_work_group_size(device);
         this->work_group_size_for_parallel_reduction = sycl_utils::get_work_group_size_for_parallel_reduction(device);
         this->max_sub_group_size = sycl_utils::get_max_sub_group_size(device);
+        this->host_unified_memory_ = sycl_utils::has_host_unified_memory(device);
+        this->zero_copy_host_io_ = sycl_utils::supports_zero_copy_host_io(device);
+    }
+
+public:
+    using Ptr = std::shared_ptr<DeviceQueue>;
+
+    std::shared_ptr<sycl::queue> ptr = nullptr;  // sycl::queue pointer
+
+    /// @brief constructor
+    /// @param device sycl::device class
+    DeviceQueue(const sycl::device& device)
+        : ptr(std::make_shared<sycl::queue>(device, DeviceQueue::async_exception_handler)) {
+        this->init_device_info(device);
+    }
+
+    /// @brief constructor sharing an existing SYCL context
+    /// @param context sycl::context class
+    /// @param device sycl::device class
+    DeviceQueue(const sycl::context& context, const sycl::device& device)
+        : ptr(std::make_shared<sycl::queue>(context, device, DeviceQueue::async_exception_handler)) {
+        this->init_device_info(device);
     }
 
     /// @brief Print device info
     void print_device_info() const { sycl_utils::print_device_info(*this->ptr); }
     /// @brief SYCL device this queue was constructed with.
     sycl::device get_device() const { return this->ptr->get_device(); }
+    /// @brief SYCL context this queue belongs to.
+    sycl::context get_context() const { return this->ptr->get_context(); }
     /// @brief device is CPU or not
     bool is_cpu() const { return sycl_utils::is_cpu(*this->ptr); }
     /// @brief device is GPU or not
@@ -354,6 +374,10 @@ public:
     bool is_amd() const { return sycl_utils::is_amd(*this->ptr); }
     /// @brief device support double precision or not
     bool is_supported_double() const { return this->ptr->get_device().has(sycl::aspect::fp64); }
+    /// @brief Return true if host and device share unified physical memory.
+    bool has_host_unified_memory() const { return this->host_unified_memory_; }
+    /// @brief Return true if USM host allocations support zero-copy kernel I/O on this device.
+    bool supports_zero_copy_host_io() const { return this->zero_copy_host_io_; }
 
     /// @brief get work group size
     /// @return work group size

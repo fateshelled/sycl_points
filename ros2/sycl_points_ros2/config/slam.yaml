@@ -10,12 +10,18 @@ global_mapping:
 
     # Map publishing, saving, timers, and scan queue settings.
     backend/publish_map: true          # publish assembled global map on sycl_map/global_map (when subscribed)
+    backend/publish_pose_graph: true   # publish pose-graph MarkerArray on sycl_map/pose_graph
+                                       #   submap_nodes (SPHERE_LIST): blue=finalized, white=active
+                                       #   edges_1hop (LINE_LIST):     green=1-hop adjacent GICP
+                                       #   edges_khop (LINE_LIST):     cyan=k-hop (k>=2) adjacent GICP
+                                       #   edges_fallback (LINE_LIST): orange=OdomFallback
+                                       #   edges_loop (LINE_LIST):     red=LoopGICP
     backend/save_global_map: true      # save merged global_map.pcd on shutdown/session reset (requires output_directory)
     backend/output_voxel_size: 0.2     # [m] output downsampling for published/saved map (>= submap/voxel_size; <= 0 disables)
     backend/publish_period_ms: 1000    # [ms] global map publish timer period
     backend/tf_publish_period_ms: 100  # [ms] map -> odom TF broadcast timer period
     backend/processing_period_ms: 10   # [ms] scan queue processing timer period
-    backend/log_each_scan: true        # log per-stage processing times for every scan
+    backend/log_each_scan: false        # log per-stage processing times for every scan
     backend/queue_capacity: 50         # max queued incoming scans (drops oldest when full; <= 0 unlimited)
     backend/max_scans_per_cycle: 10    # max scans processed per timer tick (<= 0 drains entire queue)
     backend/require_deskewed: false    # drop incoming scans whose deskewed flag is false
@@ -26,23 +32,98 @@ global_mapping:
     backend/scan/preprocess/box_filter/max: 30.0  # [m] max L-infinity distance from LiDAR origin
 
     # Segment submap storage (OccupancyGridMap).
-    # A new submap starts when the active submap's voxel count reaches restart_load_capacity.
-    backend/submap/voxel_size: 0.2               # [m] base resolution; set output_voxel_size and registration/voxel_size >= this
-    backend/submap/initial_capacity: 1920001     # initial hash table capacity per working submap
-    backend/submap/free_space_updates: true      # raycast free-space updates to clear dynamic objects
-    backend/submap/restart_load_capacity: 960000 # stored voxel count (occupied + free) triggering the next submap
-    backend/submap/overlap_frames: 10            # scans inserted into both old and new submaps to ensure overlap for adjacent GICP
+    # A new submap starts when cumulative travel distance reaches clamp(range_ratio * scene_range_p75, min, max),
+    # cumulative rotation reaches restart_max_rotation_deg, or voxel count reaches restart_load_capacity (fallback).
+    backend/submap/voxel_size: 0.2                # [m] base resolution; set output_voxel_size and registration/voxel_size >= this
+    backend/submap/initial_capacity: 240007       # initial hash table capacity per working submap
+    backend/submap/free_space_updates: true       # raycast free-space updates to clear dynamic objects
+    backend/submap/free_space_existing_only: true # only decrement already-hit voxels (skips empty cell insertion)
+    backend/submap/restart_range_ratio: 0.5       # adaptive restart distance = clamp(ratio * scene_range_p75, min, max); <= 0 disables
+    backend/submap/restart_min_distance: 3.0      # [m] lower clamp for adaptive restart distance
+    backend/submap/restart_max_distance: 25.0     # [m] upper clamp for adaptive restart distance
+    backend/submap/restart_max_rotation_deg: 90.0 # [deg] cumulative rotation triggering the next submap (<= 0 disables)
+    backend/submap/restart_load_capacity: 120000  # fallback stored voxel count (occupied + free) triggering the next submap
+    backend/submap/overlap_frames: 10             # scans inserted into both old and new submaps to ensure overlap for adjacent GICP
 
     # Per-point covariance estimation on incoming scans (used by submap GICP).
     backend/covariance/neighbor_num: 10  # k-NN count for covariance estimation (>= 4)
 
     # Pairwise GICP registration between adjacent (consecutive) submaps.
     # Refines the frontend odometry relative pose to create a graph edge; falls back to odometry if rejected.
-    # Note: registration/voxel_size is also shared with loop-closure registration below.
-    backend/registration/voxel_size: 0.2              # [m] downsampling for submap registration clouds (<= submap/voxel_size skips)
+    # Note: registration/voxel_size and the GICP solver settings below are shared with loop-closure verification.
+    backend/registration/voxel_size: 0.4              # [m] downsampling for submap registration clouds (<= submap/voxel_size skips)
     backend/registration/inlier_ratio_threshold: 0.7  # min GICP inlier ratio [0, 1] to accept an adjacent edge
     backend/registration/max_translation_change: 0.5  # [m] max translation correction from frontend odom relative pose
     backend/registration/max_rotation_change_deg: 2.0 # [deg] max rotation correction from frontend odom relative pose
+    backend/registration/adjacent_max_gap: 3          # max submap index gap for adjacent GICP edges (1 = 1-hop chain)
+    backend/registration/adjacent_max_distance: 10.0  # [m] max distance for k-hop (k >= 2) adjacent edges (<= 0 disables)
+
+    # Shared GICP registration solver settings (used by both adjacent alignment and loop-closure verification).
+    backend/registration/max_correspondence_distance: 2.0  # [m] max neighbor distance during GICP
+    backend/registration/total_iterations: 20              # max total GICP iterations (distributed evenly across auto_scaling_iter when auto_scale is true)
+    backend/registration/criteria/translation: 1.0e-3      # [m] translation convergence tolerance
+    backend/registration/criteria/rotation: 1.0e-3         # [rad] rotation convergence tolerance
+    backend/registration/robust/type: GEMAN_MCCLURE        # NONE, HUBER, TUKEY, CAUCHY, GEMAN_MCCLURE
+    backend/registration/robust/default_scale: 10.0        # robust loss scale (> 0)
+    backend/registration/robust/auto_scale: true          # enable GNC robust scale annealing
+    backend/registration/robust/auto_scaling_iter: 4       # number of annealing levels (>= 1)
+    backend/registration/robust/init_scale: 10.0           # initial robust scale (> min_scale)
+    backend/registration/robust/min_scale: 1.25            # final robust scale (> 0)
+    backend/registration/rotation_constraint/enable: true  # Jensen-Bregman LogDet Divergence (LM recommended)
+    backend/registration/rotation_constraint/weight: 1.0   # rotation constraint weight (>= 0)
+    backend/registration/rotation_constraint/robust/default_scale: 10.0  # robust scale (> 0)
+    backend/registration/rotation_constraint/robust/init_scale: 5.0      # initial rotation robust scale (> min_scale)
+    backend/registration/rotation_constraint/robust/min_scale: 2.5       # final rotation robust scale (> 0)
+    backend/registration/optimization_method: LM           # GN, LM, DOGLEG
+    backend/registration/gn/lambda: 1.0                    # GN damping factor (>= 0)
+    backend/registration/lm/max_inner_iterations: 10       # max LM damping trials per iteration
+    backend/registration/lm/lambda_factor: 2.0             # LM lambda multiply/divide factor (> 1.0)
+    backend/registration/lm/init_lambda: 1.0               # initial LM damping factor
+    backend/registration/lm/max_lambda: 1.0e+3             # max LM damping factor
+    backend/registration/lm/min_lambda: 1.0e-6             # min LM damping factor
+    backend/registration/dogleg/initial_trust_region_radius: 1.0
+    backend/registration/dogleg/min_trust_region_radius: 1.0e-4
+    backend/registration/dogleg/max_trust_region_radius: 10.0
+    backend/registration/dogleg/eta1: 0.25
+    backend/registration/dogleg/eta2: 0.75
+    backend/registration/dogleg/gamma_decrease: 0.25
+    backend/registration/dogleg/gamma_increase: 2.0
+    backend/registration/verbose: false
+
+    # Loop-closure detection (driven by a ROS 2 timer using Branch-and-Bound + GICP).
+    # The loop timer shares the backend device by default. Branch-and-Bound launches large scoring kernels, so if
+    # backend scan processing latency increases, lower branch_and_bound/score_batch_size or move the loop timer to
+    # another device (e.g. backend/loop/sycl/device_type: cpu). Using a different SYCL context disables zero-copy
+    # sharing of submap registration clouds, so the loop detector then keeps its own copy.
+    backend/loop/enable: true
+    backend/loop/processing_period_ms: 50      # [ms] loop-closure timer period
+    backend/loop/wait_on_shutdown: true        # finish queued loop queries before the final optimization on shutdown
+    backend/loop/sycl/device_type: ""          # gpu, cpu (empty: inherit backend/sycl/device_type)
+    backend/loop/sycl/device_vendor: ""        # default, intel, nvidia, amd, omp (empty: inherit backend)
+    backend/loop/min_submap_gap: 5             # min submap index gap between loop endpoints (>= 2)
+    backend/loop/suppression_gap: 3            # index radius around verified loop pairs to skip (0 = exact pair only)
+    backend/loop/min_travel_distance: 20.0     # [m] min cumulative travel distance before closing a loop
+    backend/loop/search_radius: 20.0           # [m] search radius in map frame around query submap
+    backend/loop/max_candidates_per_submap: 1  # max past submaps evaluated per finalized submap
+    backend/loop/max_loops_per_submap: 1       # max accepted loop edges per finalized submap
+    backend/loop/max_pending_queries: 16       # max queued query submaps (0 = unlimited)
+    backend/loop/branch_and_bound/voxel_size: 0.0             # [m] downsampling voxel size for BnB (<= 0 skips)
+    backend/loop/branch_and_bound/min_resolution: 0.8         # [m] finest BnB grid resolution
+    backend/loop/branch_and_bound/max_level: 3                # BnB pyramid depth (top res = min_res * factor^max_level)
+    backend/loop/branch_and_bound/branch_factor: 2            # BnB spatial branching factor per axis
+    backend/loop/branch_and_bound/score_threshold_ratio: 0.8  # min BnB occupied-hit ratio [0, 1]
+    backend/loop/branch_and_bound/score_batch_size: 4000      # candidate transforms scored per SYCL kernel launch
+    backend/loop/branch_and_bound/search_translation/x: 10.0  # [m] +/- x half-width around initial guess
+    backend/loop/branch_and_bound/search_translation/y: 10.0  # [m] +/- y half-width around initial guess
+    backend/loop/branch_and_bound/search_translation/z: 20.0  # [m] +/- z half-width around initial guess
+    backend/loop/branch_and_bound/search_rpy/roll: 0.17453293  # [rad] +/- roll half-width (~10 deg)
+    backend/loop/branch_and_bound/search_rpy/pitch: 0.17453293 # [rad] +/- pitch half-width (~10 deg)
+    backend/loop/branch_and_bound/search_rpy/yaw: 0.17453293   # [rad] +/- yaw half-width (~10 deg)
+    backend/loop/branch_and_bound/enable_timeout: true         # enforce per-candidate BnB timeout
+    backend/loop/branch_and_bound/timeout_ms: 5000            # [ms] per-candidate BnB timeout
+    backend/loop/branch_and_bound/time_slice_ms: 10           # [ms] BnB execution budget per timer tick (<= 0 disables slicing)
+    backend/loop/branch_and_bound/optimality_gap_ratio: 0.2    # stop early when remaining upper bound <= best * (1 + gap) (0 = exact)
+    backend/loop/branch_and_bound/accept_best_on_timeout: true # return best leaf above threshold to GICP even on timeout
 
     # Pairwise GICP verification gates for non-adjacent (loop-closure) submap pairs.
     # Looser than adjacent registration to tolerate accumulated drift; rejected loop edges are discarded.
@@ -56,6 +137,10 @@ global_mapping:
     backend/graph/odom_fallback_sigma_rotation: 0.05     # [rad] fallback/prior rotation sigma for odom edges & degenerate adjacent GICP axes
     backend/graph/odom_fallback_sigma_translation: 0.1   # [m] fallback/prior translation sigma for odom edges & degenerate adjacent GICP axes
     backend/graph/gicp_information_scale: 1.0            # scale multiplier on chi2-calibrated GICP Hessian for edge information (> 0)
+    backend/graph/gravity_prior/enable: true             # apply per-submap IMU gravity-direction prior when provided by LIO
+    backend/graph/gravity_prior/sigma_rad: 0.03          # [rad] (~1.7 deg) floor angular std-dev for per-submap gravity prior
+    backend/graph/gravity_prior/huber_delta_rad: 0.05    # [rad] (~2.9 deg) Huber threshold (<= 0 disables)
+    backend/graph/gravity_prior/min_observations: 1      # min valid gravity scans per submap to attach a prior
     backend/graph/max_iterations: 30                     # max outer LM iterations
     backend/graph/max_inner_iterations: 10               # max damping trials per outer iteration
     backend/graph/init_lambda: 1.0e-4                    # initial LM damping factor
@@ -65,8 +150,9 @@ global_mapping:
     backend/graph/convergence_rotation: 1.0e-5           # [rad] max per-node rotation step for convergence
     backend/graph/convergence_translation: 1.0e-5        # [m] max per-node translation step for convergence
     backend/graph/convergence_relative_cost: 1.0e-7      # relative cost reduction threshold for convergence
-    backend/graph/robust_loss: "none"                    # robust kernel for loop edges only: none, huber, cauchy
+    backend/graph/robust_loss: "huber"                    # robust kernel for loop edges only: none, huber, cauchy
     backend/graph/robust_scale: 1.0                      # scale parameter (> 0) for the robust loss kernel
 
     # Persistence output path.
     backend/output_directory: ""  # base dir for per-session submap PCD/JSON and global_map.pcd (empty: disable saving)
+    backend/submap/write_period_ms: 1000  # [ms] submap PCD/JSON persistence timer period

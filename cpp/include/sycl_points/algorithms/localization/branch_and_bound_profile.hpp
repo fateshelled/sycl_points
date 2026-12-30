@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace sycl_points::algorithms::localization {
@@ -13,6 +14,7 @@ struct BranchAndBoundLevelProfile {
     size_t branched = 0;           ///< Expanded nodes at this level.
     size_t pruned = 0;             ///< Candidates removed at this level by the score bound.
     size_t leaves = 0;             ///< Accepted leaves at this level.
+    uint32_t max_score = 0;        ///< Max observed inlier score at this level before pruning.
     double score_ms = 0.0;         ///< Occupancy scoring time at this level.
     double matrix_build_ms = 0.0;  ///< Transform matrix build time at this level.
     double branch_ms = 0.0;        ///< Child expansion time at this level.

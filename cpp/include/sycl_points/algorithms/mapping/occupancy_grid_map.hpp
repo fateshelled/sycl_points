@@ -138,6 +138,12 @@ public:
     /// @brief Enable or disable free-space carving along measurement rays.
     void set_free_space_updates_enabled(const bool enabled) { this->free_space_updates_enabled_ = enabled; }
 
+    /// @brief When enabled, free-space raycasting only decrements log-odds of voxels already
+    ///        present in the hash table (with hit_count > 0) instead of inserting new empty cells.
+    void set_free_space_existing_only(const bool enabled) { this->free_space_existing_only_ = enabled; }
+
+    bool free_space_existing_only() const { return this->free_space_existing_only_; }
+
     /// @brief Enable or disable pruning of stale voxels.
     void set_voxel_pruning_enabled(const bool enabled) { this->voxel_pruning_enabled_ = enabled; }
 
@@ -949,6 +955,27 @@ private:
         return true;
     }
 
+    static size_t find_slot_device(const uint64_t voxel_hash, const uint64_t* key_ptr, const size_t max_probe,
+                                   const size_t capacity) {
+        if (voxel_hash == VoxelConstants::invalid_coord) {
+            return capacity;
+        }
+        for (size_t probe = 0; probe < max_probe; ++probe) {
+            const size_t slot_idx = compute_slot_id(voxel_hash, probe, capacity);
+            const uint64_t stored_key = key_ptr[slot_idx];
+            if (stored_key == voxel_hash) {
+                return slot_idx;
+            }
+            if (stored_key == VoxelConstants::invalid_coord) {
+                return capacity;
+            }
+            if (stored_key == VoxelConstants::deleted_coord) {
+                continue;
+            }
+        }
+        return capacity;
+    }
+
     template <typename CounterFunc>
     static size_t find_or_insert_slot(const uint64_t voxel_hash, uint64_t* key_ptr, const size_t max_probe,
                                       const size_t capacity, CounterFunc counter, uint32_t* insertion_failure_ptr) {
@@ -1421,7 +1448,7 @@ private:
 
     void update_free_space(const PointCloudShared& cloud, const Eigen::Isometry3f& sensor_pose) {
         const size_t point_count = cloud.size();
-        if (point_count == 0U) {
+        if (point_count == 0U || (this->free_space_existing_only_ && this->voxel_num_ == 0U)) {
             return;
         }
 
@@ -1464,6 +1491,85 @@ private:
                     }
                 });
             });
+        }
+
+        if (this->free_space_existing_only_) {
+            auto event = this->queue_.ptr->submit([&](sycl::handler& h) {
+                h.depends_on(hit_event);
+
+                const auto trans = eigen_utils::to_sycl_vec(sensor_pose.matrix());
+                const float inv_voxel_size = this->inv_voxel_size_;
+                const auto* key_ptr = this->key_ptr_->data();
+                auto* core_ptr = this->core_data_ptr_->data();
+                auto* words = this->pending_words_->data();
+                const auto* origin_hit_ptr = this->origin_hit_flag_->data();
+                const auto* local_points_ptr = cloud.points_ptr();
+                const float log_miss = this->log_odds_miss_;
+                const float min_log_odds = this->min_log_odds_;
+                const size_t max_probe = this->max_probe_length_;
+                const size_t capacity = this->capacity_;
+                const uint32_t current_frame = this->frame_index_;
+
+                h.parallel_for(sycl::range<1>(point_count), [=](sycl::id<1> idx) {
+                    const size_t i = idx[0];
+                    const PointType local_point = local_points_ptr[i];
+                    PointType world_point;
+                    transform::kernel::transform_point(local_point, world_point, trans);
+
+                    const float world_x = world_point.x();
+                    const float world_y = world_point.y();
+                    const float world_z = world_point.z();
+
+                    const float diff_x = world_x - sensor_x;
+                    const float diff_y = world_y - sensor_y;
+                    const float diff_z = world_z - sensor_z;
+                    const float dist_sq = diff_x * diff_x + diff_y * diff_y + diff_z * diff_z;
+                    if (dist_sq <= std::numeric_limits<float>::epsilon()) {
+                        return;
+                    }
+
+                    const int64_t origin_ix = static_cast<int64_t>(sycl::floor(scaled_origin_x));
+                    const int64_t origin_iy = static_cast<int64_t>(sycl::floor(scaled_origin_y));
+                    const int64_t origin_iz = static_cast<int64_t>(sycl::floor(scaled_origin_z));
+                    const int64_t target_ix = static_cast<int64_t>(sycl::floor(world_x * inv_voxel_size));
+                    const int64_t target_iy = static_cast<int64_t>(sycl::floor(world_y * inv_voxel_size));
+                    const int64_t target_iz = static_cast<int64_t>(sycl::floor(world_z * inv_voxel_size));
+
+                    auto decrement_existing = [=](uint64_t key) {
+                        const size_t slot = find_slot_device(key, key_ptr, max_probe, capacity);
+                        if (slot != capacity && core_ptr[slot].hit_count > 0U &&
+                            (core_ptr[slot].log_odds > min_log_odds ||
+                             atomic_ref_float(core_ptr[slot].pending_log_odds).load() > 0.0f)) {
+                            if (atomic_ref_float(core_ptr[slot].pending_log_odds).fetch_add(log_miss) == 0.0f) {
+                                mark_pending(words, slot);
+                            }
+                            atomic_ref_uint32_t(core_ptr[slot].last_updated).store(current_frame);
+                        }
+                    };
+
+                    const bool skip_origin_miss = has_origin_key ? origin_hit_ptr[0] != 0U : false;
+                    if (!skip_origin_miss &&
+                        (origin_ix != target_ix || origin_iy != target_iy || origin_iz != target_iz)) {
+                        uint64_t origin_key_cell = VoxelConstants::invalid_coord;
+                        if (grid_to_key_device(origin_ix, origin_iy, origin_iz, origin_key_cell)) {
+                            decrement_existing(origin_key_cell);
+                        }
+                    }
+
+                    traverse_ray_exclusive_impl(
+                        sensor_x, sensor_y, sensor_z, world_x, world_y, world_z, inv_voxel_size,
+                        [=](int64_t grid_x, int64_t grid_y, int64_t grid_z) {
+                            uint64_t key = VoxelConstants::invalid_coord;
+                            if (!grid_to_key_device(grid_x, grid_y, grid_z, key)) {
+                                return true;
+                            }
+                            decrement_existing(key);
+                            return true;
+                        });
+                });
+            });
+            event.wait_and_throw();
+            return;
         }
 
         const int64_t shared_radius = static_cast<int64_t>(std::sqrt(static_cast<double>(point_count)) / 2.0);
@@ -1846,6 +1952,7 @@ private:
     float max_log_odds_ = 4.0f;
     float occupancy_threshold_log_odds_ = probability_to_log_odds(0.5f);
     bool free_space_updates_enabled_ = true;
+    bool free_space_existing_only_ = false;
     bool voxel_pruning_enabled_ = true;
 
     bool has_cov_data_ = false;

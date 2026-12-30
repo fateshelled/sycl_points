@@ -16,6 +16,7 @@
 #include "sycl_points/algorithms/knn/result.hpp"
 #include "sycl_points/points/point_cloud.hpp"
 #include "sycl_points/utils/eigen_utils.hpp"
+#include "sycl_points/utils/usm_buffer.hpp"
 
 namespace sycl_points {
 
@@ -412,10 +413,9 @@ inline void sort_bestK(NodeEntry* bestK, size_t count) {
 /// @brief KDTree with SYCL implementation (split 8B implicit-left node / 16B leaf point layout)
 class KDTree : public KNNBase {
 private:
-    using KDNodeVector = shared_vector<detail::KDNode>;
-    using KDLeafPointVector = shared_vector<detail::KDLeafPoint>;
-    std::shared_ptr<KDNodeVector> nodes_;
-    std::shared_ptr<KDLeafPointVector> points_;
+    sycl_utils::TransferBuffer<detail::KDNode> nodes_;
+    sycl_utils::TransferBuffer<detail::KDLeafPoint> points_;
+    mutable sycl_utils::events upload_events_;
     uintptr_t source_points_addr_ = 0;
     size_t max_depth_ = 0;
     size_t search_wg_size_ = 1;
@@ -426,14 +426,19 @@ public:
 
     /// @brief Constructor
     /// @param q SYCL queue
-    KDTree(const sycl_utils::DeviceQueue& q) : queue(q) {
-        nodes_ = std::make_shared<KDNodeVector>(0, *this->queue.ptr);
-        points_ = std::make_shared<KDLeafPointVector>(0, *this->queue.ptr);
+    KDTree(const sycl_utils::DeviceQueue& q) : nodes_(q), points_(q), queue(q) {
         this->search_wg_size_ = this->compute_search_work_group_size();
     }
 
     /// @brief Destructor
-    ~KDTree() = default;
+    ~KDTree() {
+        if (!this->upload_events_.evs.empty()) {
+            try {
+                this->upload_events_.wait_and_throw();
+            } catch (...) {
+            }
+        }
+    }
 
     /// @brief Build KDTree
     /// @param q SYCL queue
@@ -665,7 +670,7 @@ private:
         }
     }
     bool can_use_spatial_order(const PointType* queries, size_t query_size) const {
-        return this->source_points_addr_ != 0 && query_size == this->points_->size() &&
+        return this->source_points_addr_ != 0 && query_size == this->points_.size() &&
                reinterpret_cast<uintptr_t>(queries) == this->source_points_addr_;
     }
 
@@ -694,12 +699,16 @@ private:
 
     size_t get_search_work_group_size() const { return this->search_wg_size_; }
 
-    /// @brief Rebuild split-layout KDTree directly in USM shared memory
+    /// @brief Rebuild split-layout KDTree in TransferBuffer (pinned host / zero-copy) and async upload to device
     void rebuild_impl(const PointContainerShared& points, size_t leaf_threshold = 16, size_t num_threads = 0) {
+        if (!this->upload_events_.evs.empty()) {
+            this->upload_events_.wait_and_throw();
+            this->upload_events_.evs.clear();
+        }
         const size_t n = points.size();
         if (n == 0) {
-            this->nodes_->clear();
-            this->points_->clear();
+            this->nodes_.clear();
+            this->points_.clear();
             this->source_points_addr_ = 0;
             this->max_depth_ = 0;
             return;
@@ -716,11 +725,11 @@ private:
 
         this->source_points_addr_ = 0;
         this->max_depth_ = detail::compute_kd_max_depth(n, effective_leaf_threshold);
-        this->nodes_->resize(total_nodes);
-        this->points_->resize(n);
+        this->nodes_.resize(total_nodes);
+        this->points_.resize(n);
 
         // Copy input points directly into the leaf point buffer (no temporary BuildPoint array)
-        detail::KDLeafPoint* pts_ptr = this->points_->data();
+        detail::KDLeafPoint* pts_ptr = this->points_.host_ptr();
         for (size_t i = 0; i < n; ++i) {
             const PointType& pt = points[i];
             pts_ptr[i] = detail::KDLeafPoint{pt[0], pt[1], pt[2], static_cast<int32_t>(i)};
@@ -728,15 +737,17 @@ private:
 
         const size_t worker_count = detail::resolve_build_thread_count(n, effective_leaf_threshold, num_threads);
         try {
-            detail::build_tree_iterative_parallel(pts_ptr, this->nodes_->data(), static_cast<uint32_t>(n),
+            detail::build_tree_iterative_parallel(pts_ptr, this->nodes_.host_ptr(), static_cast<uint32_t>(n),
                                                   effective_leaf_threshold, worker_count);
         } catch (...) {
-            this->nodes_->clear();
-            this->points_->clear();
+            this->nodes_.clear();
+            this->points_.clear();
             this->source_points_addr_ = 0;
             this->max_depth_ = 0;
             throw;
         }
+        this->upload_events_ += this->nodes_.sync_to_device_async();
+        this->upload_events_ += this->points_.sync_to_device_async();
         this->source_points_addr_ = reinterpret_cast<uintptr_t>(points.data());
     }
 
@@ -744,7 +755,7 @@ private:
     sycl_utils::events knn_search_async_kernel(const PointType* queries, const size_t query_size, const size_t k,
                                                KNNResult& result, const std::vector<sycl::event>& depends,
                                                const TransformMatrix& transT) const {
-        const size_t nodeCount = this->nodes_->size();
+        const size_t nodeCount = this->nodes_.size();
         const size_t work_group_size = this->get_search_work_group_size();
         const size_t global_size = sycl_utils::get_global_size(query_size, work_group_size);
 
@@ -752,8 +763,8 @@ private:
             const auto query_ptr = queries;
             const auto distance_ptr = result.distances->data();
             const auto index_ptr = result.indices->data();
-            const auto nodes_ptr = (*this->nodes_).data();
-            const auto points_ptr = (*this->points_).data();
+            const auto nodes_ptr = this->nodes_.device_ptr();
+            const auto points_ptr = this->points_.device_ptr();
             const auto trans_vec = eigen_utils::to_sycl_vec(transT);
 
             h.parallel_for(sycl::nd_range<1>(global_size, work_group_size), [=](sycl::nd_item<1> item) {
@@ -901,7 +912,12 @@ private:
 
         sycl_utils::events events;
         events += this->queue.ptr->submit([&](sycl::handler& h) {
-            h.depends_on(depends);
+            if (!depends.empty()) {
+                h.depends_on(depends);
+            }
+            if (!this->upload_events_.evs.empty()) {
+                h.depends_on(this->upload_events_.evs);
+            }
             search_task(h);
         });
         return events;
@@ -968,7 +984,7 @@ private:
                                                   const float radius, KNNResult& result,
                                                   const std::vector<sycl::event>& depends,
                                                   const TransformMatrix& transT) const {
-        const size_t nodeCount = this->nodes_->size();
+        const size_t nodeCount = this->nodes_.size();
         const size_t work_group_size = this->get_search_work_group_size();
         const size_t global_size = sycl_utils::get_global_size(query_size, work_group_size);
 
@@ -976,8 +992,8 @@ private:
             const auto query_ptr = queries;
             const auto distance_ptr = result.distances->data();
             const auto index_ptr = result.indices->data();
-            const auto nodes_ptr = (*this->nodes_).data();
-            const auto points_ptr = (*this->points_).data();
+            const auto nodes_ptr = this->nodes_.device_ptr();
+            const auto points_ptr = this->points_.device_ptr();
             const auto trans_vec = eigen_utils::to_sycl_vec(transT);
             const float radius_sq = radius * radius;
 
@@ -1136,7 +1152,12 @@ private:
 
         sycl_utils::events events;
         events += this->queue.ptr->submit([&](sycl::handler& h) {
-            h.depends_on(depends);
+            if (!depends.empty()) {
+                h.depends_on(depends);
+            }
+            if (!this->upload_events_.evs.empty()) {
+                h.depends_on(this->upload_events_.evs);
+            }
             search_task(h);
         });
         return events;

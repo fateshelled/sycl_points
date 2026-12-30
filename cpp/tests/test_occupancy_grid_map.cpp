@@ -738,3 +738,50 @@ TEST(OccupancyGridMapTest, FreeSpaceTraversalTerminatesOnBoundaryAlignedNegative
         FAIL() << "SYCL exception caught: " << e.what();
     }
 }
+
+TEST(OccupancyGridMapTest, FreeSpaceExistingOnlyClearsDynamicWithoutInsertingEmptyVoxels) {
+    try {
+        sycl::device device = sycl::device(sycl_points::sycl_utils::device_selector::default_selector_v);
+        sycl_points::sycl_utils::DeviceQueue queue(device);
+
+        sycl_points::algorithms::mapping::OccupancyGridMap map(queue, 0.2f);
+        map.set_free_space_updates_enabled(true);
+        map.set_free_space_existing_only(true);
+        map.set_log_odds_hit(0.9f);
+        map.set_log_odds_miss(-0.6f);
+
+        // Frame 1: a dynamic object at x=1.05 and a static background wall at x=3.05.
+        const Eigen::Vector3f dynamic_pos(1.05f, 0.05f, 0.05f);
+        const Eigen::Vector3f wall_pos(3.05f, 0.05f, 0.05f);
+        auto frame1 = MakePointCloud(queue, {dynamic_pos, wall_pos});
+        map.add_point_cloud(frame1, Eigen::Isometry3f::Identity());
+
+        EXPECT_EQ(map.storage_stats().num_voxels, 2U);
+        EXPECT_GT(map.voxel_probability(dynamic_pos), 0.5f);
+        EXPECT_GT(map.voxel_probability(wall_pos), 0.5f);
+
+        // Frames 2..5: only the background wall is observed; rays pass through dynamic_pos.
+        auto background_only = MakePointCloud(queue, {wall_pos});
+        for (int i = 0; i < 4; ++i) {
+            map.add_point_cloud(background_only, Eigen::Isometry3f::Identity());
+        }
+
+        // Empty intermediate cells must never be inserted; only the 2 hit voxels remain stored.
+        EXPECT_EQ(map.storage_stats().num_voxels, 2U);
+        EXPECT_NEAR(map.voxel_probability(Eigen::Vector3f(0.45f, 0.05f, 0.05f)), 0.5f, 1e-5f);
+        EXPECT_NEAR(map.voxel_probability(Eigen::Vector3f(2.05f, 0.05f, 0.05f)), 0.5f, 1e-5f);
+
+        // The dynamic voxel has been carved below occupancy threshold while the wall stays occupied.
+        EXPECT_LT(map.voxel_probability(dynamic_pos), 0.5f);
+        EXPECT_GT(map.voxel_probability(wall_pos), 0.5f);
+
+        sycl_points::PointCloudShared extracted(queue);
+        map.extract_all_points(extracted);
+        ASSERT_EQ(extracted.size(), 1U);
+        EXPECT_NEAR(extracted.points->at(0).x(), wall_pos.x(), 1e-4f);
+        EXPECT_NEAR(extracted.points->at(0).y(), wall_pos.y(), 1e-4f);
+        EXPECT_NEAR(extracted.points->at(0).z(), wall_pos.z(), 1e-4f);
+    } catch (const sycl::exception& e) {
+        FAIL() << "SYCL exception caught: " << e.what();
+    }
+}

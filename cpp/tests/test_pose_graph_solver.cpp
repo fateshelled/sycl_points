@@ -423,3 +423,177 @@ TEST(PoseGraphSolverTest, HandlesEdgeCasesSafely) {
     EXPECT_TRUE(clipped_res.converged);
     EXPECT_NEAR(clipped_poses[1].translation().x(), 1.0, 1e-4);
 }
+
+TEST(PoseGraphSolverTest, GravityPriorNumericalJacobianAndCost) {
+    using sycl_points::algorithms::graph::PoseGraphGravityPrior;
+
+    const Eigen::Isometry3d pose = MakePose(0.18, -0.12, 0.75, 1.5, -2.0, 0.3);
+    const Eigen::Vector3d world_up = Eigen::Vector3d(0.05, -0.03, 1.0).normalized();
+    const Eigen::Vector3d body_up_meas = Eigen::Vector3d(-0.08, 0.11, 0.99).normalized();
+    const Eigen::Vector3d u_pred = pose.linear().transpose() * world_up;
+    const Eigen::Vector3d r = u_pred - body_up_meas;
+    const Eigen::Matrix3d J_analytic = detail::skew_d(u_pred);
+
+    constexpr double kEps = 1e-6;
+    Eigen::Matrix3d J_numeric = Eigen::Matrix3d::Zero();
+    for (int col = 0; col < 3; ++col) {
+        Eigen::Matrix<double, 6, 1> d = Eigen::Matrix<double, 6, 1>::Zero();
+        d(col) = kEps;
+        const Eigen::Isometry3d p_plus = pose * detail::se3_exp_d(d);
+        const Eigen::Isometry3d p_minus = pose * detail::se3_exp_d(-d);
+        const Eigen::Vector3d r_plus = p_plus.linear().transpose() * world_up - body_up_meas;
+        const Eigen::Vector3d r_minus = p_minus.linear().transpose() * world_up - body_up_meas;
+        J_numeric.col(col) = (r_plus - r_minus) / (2.0 * kEps);
+    }
+    EXPECT_TRUE(J_analytic.isApprox(J_numeric, 1e-6));
+    EXPECT_GT(r.norm(), 1e-3);
+
+    // Without Huber: optimize a single free node purely by its gravity prior.
+    PoseGraphGravityPrior prior;
+    prior.node = 1U;
+    prior.world_up = world_up;
+    prior.body_up_meas = body_up_meas;
+    prior.information = 1.0 / (0.02 * 0.02);
+    prior.huber_delta_rad = 0.0;
+
+    std::vector<Eigen::Isometry3d> poses = {Eigen::Isometry3d::Identity(), pose};
+    PoseGraphSolver solver;
+    const auto res_l2 = solver.optimize(poses, {}, {0U}, {prior});
+    ASSERT_TRUE(res_l2.valid());
+    EXPECT_TRUE(res_l2.converged);
+    EXPECT_LT(res_l2.final_cost, 1e-8);
+    EXPECT_LT((poses[1].linear().transpose() * world_up - body_up_meas).norm(), 1e-5);
+
+    // With Huber: still converges cleanly to the same minimum.
+    prior.huber_delta_rad = 0.05;
+    poses[1] = pose;
+    const auto res_huber = solver.optimize(poses, {}, {0U}, {prior});
+    ASSERT_TRUE(res_huber.valid());
+    EXPECT_TRUE(res_huber.converged);
+    EXPECT_LT(res_huber.final_cost, 1e-8);
+    EXPECT_LT((poses[1].linear().transpose() * world_up - body_up_meas).norm(), 1e-5);
+}
+
+TEST(PoseGraphSolverTest, GravityPriorSuppressesTiltDriftInLongChain) {
+    using sycl_points::algorithms::graph::PoseGraphGravityPrior;
+
+    constexpr size_t kN = 20U;
+    std::vector<Eigen::Isometry3d> gt_poses(kN, Eigen::Isometry3d::Identity());
+    for (size_t i = 1; i < kN; ++i) {
+        gt_poses[i] = MakePose(0.0, 0.0, 0.08 * static_cast<double>(i), 2.0 * static_cast<double>(i), 0.0, 0.0);
+    }
+
+    const Eigen::Matrix<double, 6, 6> odom_info = PoseGraphSolver::make_diagonal_information(0.03, 0.05);
+    const Eigen::Isometry3d tilt_drift = MakePose(0.02, -0.025, 0.0, 0.0, 0.0, 0.0);
+
+    std::vector<PoseGraphEdge> edges;
+    std::vector<Eigen::Isometry3d> poses_no_grav(kN, Eigen::Isometry3d::Identity());
+    std::vector<PoseGraphGravityPrior> priors;
+    for (size_t i = 0; i + 1 < kN; ++i) {
+        PoseGraphEdge e;
+        e.from = i;
+        e.to = i + 1U;
+        e.Z = gt_poses[i].inverse() * gt_poses[i + 1U] * tilt_drift;
+        e.information = odom_info;
+        edges.push_back(e);
+        poses_no_grav[i + 1U] = poses_no_grav[i] * e.Z;
+    }
+    for (size_t i = 0; i < kN; ++i) {
+        PoseGraphGravityPrior p;
+        p.node = i;
+        p.world_up = Eigen::Vector3d::UnitZ();
+        p.body_up_meas = gt_poses[i].linear().transpose() * Eigen::Vector3d::UnitZ();
+        p.information = 1.0 / (0.01 * 0.01);
+        p.huber_delta_rad = 0.05;
+        priors.push_back(p);
+    }
+
+    std::vector<Eigen::Isometry3d> poses_with_grav = poses_no_grav;
+    PoseGraphSolver solver;
+    const auto res_no_grav = solver.optimize(poses_no_grav, edges, {0U});
+    ASSERT_TRUE(res_no_grav.valid());
+    const auto res_with_grav = solver.optimize(poses_with_grav, edges, {0U}, priors);
+    ASSERT_TRUE(res_with_grav.valid());
+    EXPECT_TRUE(res_with_grav.converged);
+
+    auto tilt_error_rad = [](const Eigen::Isometry3d& T) {
+        const Eigen::Vector3d z_world = T.linear() * Eigen::Vector3d::UnitZ();
+        return std::acos(std::clamp(z_world.dot(Eigen::Vector3d::UnitZ()), -1.0, 1.0));
+    };
+
+    double max_tilt_no_grav = 0.0;
+    double max_tilt_with_grav = 0.0;
+    for (size_t i = 1; i < kN; ++i) {
+        max_tilt_no_grav = std::max(max_tilt_no_grav, tilt_error_rad(poses_no_grav[i]));
+        max_tilt_with_grav = std::max(max_tilt_with_grav, tilt_error_rad(poses_with_grav[i]));
+    }
+    EXPECT_GT(max_tilt_no_grav, 0.25);
+    EXPECT_LT(max_tilt_with_grav, 0.05);
+
+    // Yaw is not constrained by gravity: verify a pure yaw offset on a free node incurs zero cost change.
+    const double yaw_angle = 0.7;
+    std::vector<Eigen::Isometry3d> yaw_poses = {
+        Eigen::Isometry3d::Identity(),
+        MakePose(0.0, 0.0, yaw_angle, 0.0, 0.0, 0.0),
+    };
+    PoseGraphGravityPrior yaw_prior;
+    yaw_prior.node = 1U;
+    yaw_prior.world_up = Eigen::Vector3d::UnitZ();
+    yaw_prior.body_up_meas = Eigen::Vector3d::UnitZ();
+    yaw_prior.information = 100.0;
+    const auto yaw_res = solver.optimize(yaw_poses, {}, {0U}, {yaw_prior});
+    ASSERT_TRUE(yaw_res.valid());
+    EXPECT_NEAR(yaw_res.initial_cost, 0.0, 1e-12);
+    EXPECT_NEAR(yaw_res.final_cost, 0.0, 1e-12);
+    EXPECT_LT(RotationDistanceRad(yaw_poses[1], MakePose(0.0, 0.0, yaw_angle, 0.0, 0.0, 0.0)), 1e-8);
+}
+
+TEST(PoseGraphSolverTest, GravityPriorHuberResistsOutlierAndRejectsInvalidInput) {
+    using sycl_points::algorithms::graph::PoseGraphGravityPrior;
+
+    PoseGraphSolver solver;
+    std::vector<Eigen::Isometry3d> base_poses = {Eigen::Isometry3d::Identity(), Eigen::Isometry3d::Identity()};
+
+    PoseGraphEdge odom;
+    odom.from = 0U;
+    odom.to = 1U;
+    odom.Z = Eigen::Isometry3d::Identity();
+    odom.information = PoseGraphSolver::make_diagonal_information(0.05, 0.05);
+
+    PoseGraphGravityPrior outlier;
+    outlier.node = 1U;
+    outlier.world_up = Eigen::Vector3d::UnitZ();
+    // Large outlier tilt (~60 deg).
+    outlier.body_up_meas = MakePose(1.05, 0.0, 0.0, 0.0, 0.0, 0.0).linear().transpose() * Eigen::Vector3d::UnitZ();
+    outlier.information = 1.0 / (0.05 * 0.05);
+
+    std::vector<Eigen::Isometry3d> poses_l2 = base_poses;
+    outlier.huber_delta_rad = 0.0;
+    ASSERT_TRUE(solver.optimize(poses_l2, {odom}, {0U}, {outlier}).valid());
+
+    std::vector<Eigen::Isometry3d> poses_huber = base_poses;
+    outlier.huber_delta_rad = 0.05;
+    ASSERT_TRUE(solver.optimize(poses_huber, {odom}, {0U}, {outlier}).valid());
+
+    const double err_l2 = RotationDistanceRad(poses_l2[1], Eigen::Isometry3d::Identity());
+    const double err_huber = RotationDistanceRad(poses_huber[1], Eigen::Isometry3d::Identity());
+    EXPECT_LT(err_huber, err_l2);
+
+    // Invalid inputs must be rejected cleanly with INVALID_INPUT.
+    std::vector<Eigen::Isometry3d> invalid_poses = base_poses;
+    PoseGraphGravityPrior bad = outlier;
+    bad.node = 2U;
+    EXPECT_EQ(solver.optimize(invalid_poses, {}, {0U}, {bad}).status, PoseGraphSolverResult::Status::INVALID_INPUT);
+
+    bad = outlier;
+    bad.information = 0.0;
+    EXPECT_EQ(solver.optimize(invalid_poses, {}, {0U}, {bad}).status, PoseGraphSolverResult::Status::INVALID_INPUT);
+
+    bad = outlier;
+    bad.body_up_meas.setZero();
+    EXPECT_EQ(solver.optimize(invalid_poses, {}, {0U}, {bad}).status, PoseGraphSolverResult::Status::INVALID_INPUT);
+
+    bad = outlier;
+    bad.world_up.x() = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(solver.optimize(invalid_poses, {}, {0U}, {bad}).status, PoseGraphSolverResult::Status::INVALID_INPUT);
+}

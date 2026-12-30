@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <nav_msgs/msg/odometry.hpp>
+#include <optional>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -38,6 +39,7 @@ public:
         ResultType result = ResultType::error;
         Eigen::Isometry3f odom = Eigen::Isometry3f::Identity();
         Eigen::Isometry3f keyframe_pose = Eigen::Isometry3f::Identity();
+        std::optional<MappingScanGravity> gravity;
         double dt_from_ros2_msg = 0.0;
         std::map<std::string, double> pipeline_processing_times;
         double processing_subtotal = 0.0;

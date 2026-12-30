@@ -67,6 +67,18 @@ struct PoseGraphEdge {
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
 
+/// @brief Unary roll/pitch gravity-direction prior on a pose-graph node.
+///        Constrains R_i^T * world_up == body_up_meas (yaw-invariant).
+struct PoseGraphGravityPrior {
+    size_t node = 0U;
+    Eigen::Vector3d world_up = Eigen::Vector3d::UnitZ();
+    Eigen::Vector3d body_up_meas = Eigen::Vector3d::UnitZ();
+    double information = 0.0;      // 1 / sigma_rad^2 (> 0)
+    double huber_delta_rad = 0.0;  // <= 0 disables Huber loss
+
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+};
+
 /// @brief Optimization diagnostics returned by PoseGraphSolver::optimize().
 struct PoseGraphSolverResult {
     enum class Status {
@@ -440,9 +452,11 @@ public:
     /// @param poses Node poses T_map_node (updated only when optimization succeeds or improves).
     /// @param edges Relative-pose constraints.
     /// @param fixed_nodes Node indices held fixed (defaults to {0} when empty).
+    /// @param gravity_priors Optional unary roll/pitch gravity-direction priors on nodes.
     PoseGraphSolverResult optimize(std::vector<Eigen::Isometry3d>& poses,
                                    const std::vector<PoseGraphEdge>& edges,
-                                   const std::vector<size_t>& fixed_nodes = {0U}) const {
+                                   const std::vector<size_t>& fixed_nodes = {0U},
+                                   const std::vector<PoseGraphGravityPrior>& gravity_priors = {}) const {
         PoseGraphSolverResult result;
         const size_t num_nodes = poses.size();
         if (num_nodes == 0U) {
@@ -473,6 +487,28 @@ public:
             sanitized_omegas.push_back(*omega);
         }
 
+        std::vector<PoseGraphGravityPrior> sanitized_priors;
+        sanitized_priors.reserve(gravity_priors.size());
+        for (const auto& prior : gravity_priors) {
+            if (prior.node >= num_nodes || !prior.world_up.allFinite() || !prior.body_up_meas.allFinite() ||
+                !std::isfinite(prior.information) || prior.information <= 0.0 ||
+                !std::isfinite(prior.huber_delta_rad) || prior.huber_delta_rad < 0.0) {
+                result.status = PoseGraphSolverResult::Status::INVALID_INPUT;
+                return result;
+            }
+            const double world_norm = prior.world_up.norm();
+            const double body_norm = prior.body_up_meas.norm();
+            if (!std::isfinite(world_norm) || world_norm <= 1e-6 ||
+                !std::isfinite(body_norm) || body_norm <= 1e-6) {
+                result.status = PoseGraphSolverResult::Status::INVALID_INPUT;
+                return result;
+            }
+            PoseGraphGravityPrior clean = prior;
+            clean.world_up /= world_norm;
+            clean.body_up_meas /= body_norm;
+            sanitized_priors.push_back(clean);
+        }
+
         std::vector<bool> is_fixed(num_nodes, false);
         if (fixed_nodes.empty()) {
             is_fixed[0] = true;
@@ -494,7 +530,7 @@ public:
             }
         }
 
-        const double initial_cost = this->evaluate_cost(poses, edges, sanitized_omegas);
+        const double initial_cost = this->evaluate_cost(poses, edges, sanitized_omegas, sanitized_priors);
         if (!std::isfinite(initial_cost)) {
             result.status = PoseGraphSolverResult::Status::NON_FINITE;
             return result;
@@ -503,7 +539,7 @@ public:
         result.final_cost = initial_cost;
         result.final_lambda = this->params_.init_lambda;
 
-        if (num_free == 0 || edges.empty()) {
+        if (num_free == 0 || (edges.empty() && sanitized_priors.empty())) {
             result.status = PoseGraphSolverResult::Status::CONVERGED;
             result.converged = true;
             return result;
@@ -518,8 +554,9 @@ public:
 
         std::vector<Eigen::Triplet<double>> triplets;
         // Per edge: up to 2 diagonal blocks (21 lower entries each) + 1 off-diagonal block (36 entries),
+        // per gravity prior: 1 rotation 3x3 lower diagonal block (6 entries),
         // plus 6*num_free structural diagonal zero entries.
-        triplets.reserve(edges.size() * 78U + static_cast<size_t>(dim));
+        triplets.reserve(edges.size() * 78U + sanitized_priors.size() * 6U + static_cast<size_t>(dim));
 
         Eigen::SparseMatrix<double> H(dim, dim);
         Eigen::SparseMatrix<double> H_reg(dim, dim);
@@ -585,6 +622,44 @@ public:
                 }
             }
 
+            for (const auto& prior : sanitized_priors) {
+                const Eigen::Vector3d u_pred = poses[prior.node].linear().transpose() * prior.world_up;
+                const Eigen::Vector3d r = u_pred - prior.body_up_meas;
+                const double e_sq = r.squaredNorm();
+                const double e = std::sqrt(e_sq);
+
+                double prior_cost = 0.0;
+                double weight = 1.0;
+                if (prior.huber_delta_rad > 0.0 && e > prior.huber_delta_rad) {
+                    prior_cost = prior.information * prior.huber_delta_rad * (e - 0.5 * prior.huber_delta_rad);
+                    weight = prior.huber_delta_rad / e;
+                } else {
+                    prior_cost = 0.5 * prior.information * e_sq;
+                    weight = 1.0;
+                }
+                assembled_cost += prior_cost;
+
+                const int fi = free_index[prior.node];
+                if (fi < 0) {
+                    continue;
+                }
+
+                // Right-perturbation Jacobian: (R * Exp(dphi))^T * world_up ~= u_pred + [u_pred]_x * dphi.
+                const Eigen::Matrix3d J_rot = detail::skew_d(u_pred);
+                const double eff_info = prior.information * weight;
+                Eigen::Matrix3d H_rot = eff_info * (J_rot.transpose() * J_rot);
+                H_rot = 0.5 * (H_rot + H_rot.transpose());
+                const Eigen::Vector3d b_rot = eff_info * (J_rot.transpose() * r);
+
+                const Eigen::Index base = static_cast<Eigen::Index>(fi) * 6;
+                b.segment<3>(base) += b_rot;
+                for (int col = 0; col < 3; ++col) {
+                    for (int row = col; row < 3; ++row) {
+                        triplets.emplace_back(base + row, base + col, H_rot(row, col));
+                    }
+                }
+            }
+
             if (!std::isfinite(assembled_cost) || !b.allFinite()) {
                 result.status = PoseGraphSolverResult::Status::NON_FINITE;
                 result.final_cost = current_cost;
@@ -638,7 +713,8 @@ public:
 
                         const bool step_small = max_rot <= this->params_.convergence_rotation &&
                                                 max_trans <= this->params_.convergence_translation;
-                        const double trial_cost = this->evaluate_cost(trial_poses, edges, sanitized_omegas);
+                        const double trial_cost =
+                            this->evaluate_cost(trial_poses, edges, sanitized_omegas, sanitized_priors);
                         if (std::isfinite(trial_cost) && trial_cost <= current_cost) {
                             const double cost_reduction = current_cost - trial_cost;
                             const bool rel_cost_small =
@@ -717,7 +793,8 @@ private:
 
     double evaluate_cost(const std::vector<Eigen::Isometry3d>& poses,
                          const std::vector<PoseGraphEdge>& edges,
-                         const std::vector<Eigen::Matrix<double, 6, 6>>& sanitized_omegas) const {
+                         const std::vector<Eigen::Matrix<double, 6, 6>>& sanitized_omegas,
+                         const std::vector<PoseGraphGravityPrior>& sanitized_priors) const {
         double total = 0.0;
         for (size_t edge_idx = 0; edge_idx < edges.size(); ++edge_idx) {
             const auto& edge = edges[edge_idx];
@@ -733,6 +810,24 @@ private:
                 edge.use_robust_loss ? this->params_.robust_loss : PoseGraphRobustLoss::NONE;
             detail::evaluate_robust_kernel(loss_type, this->params_.robust_scale, s, s_sq, edge_cost, weight);
             total += edge_cost;
+            if (!std::isfinite(total)) {
+                return total;
+            }
+        }
+        for (const auto& prior : sanitized_priors) {
+            const Eigen::Vector3d u_pred = poses[prior.node].linear().transpose() * prior.world_up;
+            const Eigen::Vector3d r = u_pred - prior.body_up_meas;
+            const double e_sq = r.squaredNorm();
+            if (prior.huber_delta_rad > 0.0) {
+                const double e = std::sqrt(e_sq);
+                if (e > prior.huber_delta_rad) {
+                    total += prior.information * prior.huber_delta_rad * (e - 0.5 * prior.huber_delta_rad);
+                } else {
+                    total += 0.5 * prior.information * e_sq;
+                }
+            } else {
+                total += 0.5 * prior.information * e_sq;
+            }
             if (!std::isfinite(total)) {
                 return total;
             }

@@ -22,15 +22,45 @@
 #include "sycl_points/algorithms/graph/pose_graph_solver.hpp"
 #include "sycl_points/algorithms/knn/kdtree.hpp"
 #include "sycl_points/algorithms/mapping/occupancy_grid_map.hpp"
+#include "sycl_points/algorithms/registration/pipeline/robust.hpp"
 #include "sycl_points/algorithms/registration/registration.hpp"
 #include "sycl_points/io/point_cloud_writer.hpp"
 #include "sycl_points/io/submap_writer.hpp"
+#include "sycl_points/pipeline/loop_closure.hpp"
 #include "sycl_points/points/point_cloud.hpp"
 #include "sycl_points/utils/eigen_utils.hpp"
 #include "sycl_points/utils/time_utils.hpp"
 
 namespace sycl_points {
 namespace pipeline {
+
+/// @brief Reason that triggered starting a new submap.
+enum class SubmapRestartReason {
+    NONE = 0,
+    CAPACITY,
+    DISTANCE,
+    ROTATION,
+};
+
+inline const char* to_string(const SubmapRestartReason reason) {
+    switch (reason) {
+        case SubmapRestartReason::NONE:
+            return "none";
+        case SubmapRestartReason::CAPACITY:
+            return "capacity";
+        case SubmapRestartReason::DISTANCE:
+            return "distance";
+        case SubmapRestartReason::ROTATION:
+            return "rotation";
+    }
+    return "none";
+}
+
+/// @brief Optional per-scan gravity-up observation in the LiDAR frame.
+struct GravityObservation {
+    Eigen::Vector3f gravity_up_lidar = Eigen::Vector3f::Zero();
+    float sigma_rad = 0.0f;  // angular std-dev [rad] (> 0)
+};
 
 /// @brief Parameters of the global mapping backend.
 struct GlobalMappingParams {
@@ -40,10 +70,21 @@ struct GlobalMappingParams {
     size_t initial_capacity = 1920001U;
     /// @brief Enable free-space ray updates in the stored submaps.
     bool free_space_updates_enabled = true;
+    /// @brief When true, free-space raycasting only decrements already-hit voxels without inserting empty cells.
+    bool free_space_existing_only = false;
     /// @brief Enable frame-age based voxel pruning. Disabled for stored submaps.
     bool voxel_pruning_enabled = false;
-    /// @brief Stored voxel count (occupied and free-space) of the current submap that starts the next one.
+    /// @brief Stored voxel count (occupied and free-space) of the current submap that starts the next one (fallback).
     size_t submap_restart_load_capacity = 960000U;
+    /// @brief Ratio multiplied by the EMA-smoothed scan range (p75) to set the adaptive restart distance
+    ///        (`<= 0` disables adaptive distance restart).
+    float submap_restart_range_ratio = 0.5f;
+    /// @brief Lower clamp [m] for the adaptive distance restart threshold.
+    float submap_restart_min_distance = 3.0f;
+    /// @brief Upper clamp [m] for the adaptive distance restart threshold.
+    float submap_restart_max_distance = 25.0f;
+    /// @brief Cumulative rotation [deg] within the active submap that starts the next one (`<= 0` disables).
+    float submap_restart_max_rotation_deg = 90.0f;
     /// @brief Number of scans inserted into both the old and the new submap.
     size_t overlap_frames = 10U;
     /// @brief Voxel size used to build the lightweight clouds for submap registration.
@@ -57,12 +98,20 @@ struct GlobalMappingParams {
     float registration_max_translation_change = 0.5f;
     /// @brief Maximum rotation change from the frontend relative pose in degrees.
     float registration_max_rotation_change_deg = 2.0f;
+    /// @brief Maximum submap index gap for adjacent GICP edges (1 preserves 1-hop chain behavior).
+    size_t adjacent_max_gap = 1U;
+    /// @brief Maximum translation distance [m] between k-hop (k >= 2) submaps (<= 0 disables distance filtering).
+    float adjacent_max_distance = 0.0f;
     /// @brief Minimum inlier ratio of an accepted loop-closure registration.
     float loop_inlier_ratio_threshold = 0.5f;
     /// @brief Maximum translation change from the initial loop guess in meters.
     float loop_max_translation_change = 5.0f;
     /// @brief Maximum rotation change from the initial loop guess in degrees.
     float loop_max_rotation_change_deg = 20.0f;
+    /// @brief Shared GICP registration parameters used for both adjacent submap alignment and loop verification.
+    algorithms::registration::RegistrationParams registration;
+    /// @brief Robust-scale annealing schedule used around shared submap/loop GICP.
+    algorithms::registration::RegistrationRobustScheduleParams registration_robust_schedule;
     /// @brief Fallback rotation sigma [rad] when GICP registration fails or cannot provide a Hessian.
     float odom_fallback_sigma_rotation = 0.05f;
     /// @brief Fallback translation sigma [m] when GICP registration fails or cannot provide a Hessian.
@@ -71,6 +120,16 @@ struct GlobalMappingParams {
     float gicp_information_scale = 1.0f;
     /// @brief Sparse pose-graph optimizer parameters.
     algorithms::graph::PoseGraphSolverParams graph_solver;
+    /// @brief Per-submap unary roll/pitch gravity-direction prior applied when observations are provided (e.g. LIO).
+    struct GravityPrior {
+        bool enable = true;
+        float sigma_rad = 0.03f;        // [rad] floor angular std-dev combined with accumulated scan sigma
+        float huber_delta_rad = 0.05f;  // [rad] Huber threshold (<= 0 disables)
+        size_t min_observations = 1U;   // min valid gravity scans per submap to attach a prior
+    };
+    GravityPrior gravity_prior;
+    /// @brief Asynchronous Branch-and-Bound loop closure parameters.
+    LoopClosureParams loop_closure;
     /// @brief L-infinity box filter applied to incoming scans in the LiDAR frame.
     struct BoxFilter {
         bool enable = true;
@@ -98,12 +157,28 @@ struct SubmapRecord {
     double first_stamp = 0.0;
     double last_stamp = 0.0;
     size_t num_points = 0U;
+    float travel_distance = 0.0f;
+    float rotation_deg = 0.0f;
+    float scene_range = 0.0f;
+    float restart_distance_threshold = 0.0f;
+    SubmapRestartReason restart_reason = SubmapRestartReason::NONE;
     /// @brief Finalized submap point cloud in the submap local frame. Null until finalized.
     PointCloudShared::ConstPtr cloud = nullptr;
     /// @brief Lazily prepared cloud used for registration (aliases `cloud` when registration_voxel_size <= voxel_size).
     PointCloudShared::ConstPtr registration_cloud = nullptr;
     /// @brief Lazily built KDTree over `registration_cloud` for repeated registration as a target.
     std::shared_ptr<const algorithms::knn::KDTree> registration_kdtree = nullptr;
+    /// @brief Precision-weighted sum of gravity-up unit vectors in the submap local frame.
+    Eigen::Vector3d gravity_up_weighted_sum = Eigen::Vector3d::Zero();
+    double gravity_weight_sum = 0.0;
+    size_t gravity_observation_count = 0U;
+
+    bool has_gravity_prior(const size_t min_observations = 1U) const {
+        return this->gravity_observation_count >= min_observations && this->gravity_weight_sum > 0.0 &&
+               this->gravity_up_weighted_sum.allFinite() && this->gravity_up_weighted_sum.norm() > 1e-6;
+    }
+
+    Eigen::Vector3d gravity_up_local() const { return this->gravity_up_weighted_sum.normalized(); }
 };
 
 /// @brief Measurement connecting two submaps.
@@ -131,7 +206,8 @@ struct MappingEdge {
 /// @note The class is intended to be driven from a single processing thread.
 class GlobalMapping {
 public:
-    GlobalMapping(const sycl_utils::DeviceQueue& queue, const GlobalMappingParams& params = GlobalMappingParams())
+    GlobalMapping(const sycl_utils::DeviceQueue& queue, const GlobalMappingParams& params = GlobalMappingParams(),
+                  std::optional<sycl_utils::DeviceQueue> loop_queue = std::nullopt)
         : queue_(queue),
           params_(params),
           scan_cloud_(queue),
@@ -141,11 +217,26 @@ public:
           registration_voxel_grid_(queue,
                                    params.registration_voxel_size > 0.0f ? params.registration_voxel_size : 1.0f),
           map_voxel_grid_(queue, params.voxel_size > 0.0f ? params.voxel_size : 1.0f),
-          registration_(queue) {
+          registration_(std::make_shared<algorithms::registration::Registration>(queue, params.registration)),
+          robust_aligner_(registration_, make_registration_pipeline_params(params)) {
         this->validate_params();
         this->create_map(this->map_a_);
         this->create_map(this->map_b_);
         this->standby_map_ = this->map_b_.get();
+        if (this->params_.loop_closure.enable) {
+            const sycl_utils::DeviceQueue worker_queue =
+                loop_queue.has_value()
+                    ? *loop_queue
+                    : sycl_utils::DeviceQueue(this->queue_.get_context(), this->queue_.get_device());
+            this->loop_worker_ = std::make_unique<LoopClosureWorker>(
+                worker_queue, this->params_.loop_closure, this->loop_verification_params());
+        }
+    }
+
+    ~GlobalMapping() {
+        if (this->loop_worker_) {
+            this->loop_worker_->finish(true);
+        }
     }
 
     /// @brief Insert one accepted scan.
@@ -154,17 +245,17 @@ public:
     /// @param sequence Frontend mapping scan sequence number.
     /// @param stamp Scan reference time in seconds.
     void add_scan(const PointCloudShared& cloud, const Eigen::Isometry3f& T_odom_lidar, const uint64_t sequence,
-                  const double stamp) {
+                  const double stamp, const std::optional<GravityObservation>& gravity = std::nullopt) {
         if (!cloud.points || cloud.points->empty()) {
             this->clear_current_processing_time();
             return;
         }
         this->copy_cloud(cloud, this->scan_cloud_);
-        this->add_scan_in_place(this->scan_cloud_, T_odom_lidar, sequence, stamp);
+        this->add_scan_in_place(this->scan_cloud_, T_odom_lidar, sequence, stamp, gravity);
     }
 
     void add_scan_in_place(PointCloudShared& scan, const Eigen::Isometry3f& T_odom_lidar, const uint64_t sequence,
-                           const double stamp) {
+                           const double stamp, const std::optional<GravityObservation>& gravity = std::nullopt) {
         this->clear_current_processing_time();
         if (!scan.points || scan.points->empty()) {
             return;
@@ -188,19 +279,19 @@ public:
 
         if (this->active_map_ == nullptr) {
             double dt_start = 0.0;
-            time_utils::measure_execution([&]() { this->start_first_submap(scan, T_odom_lidar, sequence, stamp); },
-                                          dt_start);
+            time_utils::measure_execution(
+                [&]() { this->start_first_submap(scan, T_odom_lidar, sequence, stamp, gravity); }, dt_start);
             this->add_delta_time(ProcessName::insert_scan, dt_start);
             return;
         }
 
         double dt_insert = 0.0;
-        time_utils::measure_execution([&]() { this->insert_into_active(scan, T_odom_lidar, sequence, stamp); },
-                                      dt_insert);
+        time_utils::measure_execution(
+            [&]() { this->insert_into_active(scan, T_odom_lidar, sequence, stamp, gravity); }, dt_insert);
 
         if (this->overlap_frames_left_ > 0U) {
-            time_utils::measure_execution([&]() { this->insert_into_old(scan, T_odom_lidar, sequence, stamp); },
-                                          dt_insert);
+            time_utils::measure_execution(
+                [&]() { this->insert_into_old(scan, T_odom_lidar, sequence, stamp, gravity); }, dt_insert);
             --this->overlap_frames_left_;
             if (this->overlap_frames_left_ == 0U) {
                 // The overlap insert and the old submap finalization share the insert stage.
@@ -211,15 +302,24 @@ public:
 
         {
             double dt_update = 0.0;
-            time_utils::measure_execution([&]() { this->maybe_start_next_submap(scan, T_odom_lidar, sequence, stamp); },
-                                          dt_update);
+            time_utils::measure_execution(
+                [&]() { this->maybe_start_next_submap(scan, T_odom_lidar, sequence, stamp, gravity); }, dt_update);
             this->add_delta_time(ProcessName::update_submap, dt_update);
+        }
+
+        if (this->has_pending_loop_closures()) {
+            this->apply_pending_loop_closures(true);
         }
     }
 
     /// @brief Finalize the submaps that are still in progress and optimize the pose graph.
+    /// @param wait_for_loop_closure When true, block until every queued loop-closure query has been processed and
+    ///        apply the results before the final optimization. This can take up to
+    ///        `max_pending_queries * max_candidates_per_submap * bnb.timeout` (plus GICP time). When false (default),
+    ///        queued queries are cancelled, an in-flight search is interrupted, and only detections that are already
+    ///        complete are applied.
     /// @note After this call the object must not be reused.
-    void flush() {
+    void flush(const bool wait_for_loop_closure = false) {
         this->current_processing_time_.clear();
 
         double dt_finalize = 0.0;
@@ -231,6 +331,11 @@ public:
             time_utils::measure_execution([&]() { this->finalize_active_submap(); }, dt_finalize);
         }
         this->add_delta_time(ProcessName::finalize_submap, dt_finalize);
+
+        if (this->loop_worker_) {
+            this->loop_worker_->finish(!wait_for_loop_closure);
+            this->apply_pending_loop_closures(false);
+        }
 
         this->submap_writer_.finish();
         this->optimize_pose_graph();
@@ -395,6 +500,125 @@ public:
         return edge;
     }
 
+    /// @brief Lock-free check indicating whether the background loop detector has pending detections.
+    bool has_pending_loop_closures() const {
+        return this->loop_worker_ && this->loop_worker_->has_pending_results();
+    }
+
+    /// @brief Check whether loop-closure submaps, pose updates, or queries are waiting to be processed.
+    bool has_pending_loop_work() const {
+        return this->loop_worker_ && this->loop_worker_->has_pending_work();
+    }
+
+    /// @brief Process pending loop-closure inputs and at most one queued loop query.
+    bool process_next_loop_closure() {
+        return this->loop_worker_ && this->loop_worker_->process_next();
+    }
+
+    /// @brief Request immediate cancellation of any in-flight loop-closure search.
+    void request_cancel_loop_closure() {
+        if (this->loop_worker_) {
+            this->loop_worker_->request_cancel();
+        }
+    }
+
+    /// @brief Check whether queued submap persistence jobs are waiting to be written.
+    bool has_pending_submap_writes() const { return this->submap_writer_.has_pending(); }
+
+    /// @brief Process at most one queued submap persistence job.
+    bool process_next_submap_write() { return this->submap_writer_.process_next(); }
+
+    /// @brief Lock-free check indicating whether per-candidate loop-closure attempts are ready to drain.
+    bool has_pending_loop_attempts() const {
+        return this->loop_worker_ && this->loop_worker_->has_pending_attempts();
+    }
+
+    /// @brief Drain diagnostic records of evaluated loop-closure candidates from the background worker.
+    std::vector<LoopClosureAttempt> drain_loop_attempts() {
+        if (!this->loop_worker_) {
+            return {};
+        }
+        return this->loop_worker_->drain_attempts();
+    }
+
+    /// @brief Drain verified loop-closure detections from the background worker, add them as
+    ///        `LoopGICP` edges, and optionally optimize the pose graph.
+    std::vector<LoopClosureDetection> apply_pending_loop_closures(const bool optimize_now = true) {
+        if (!this->loop_worker_) {
+            return {};
+        }
+        std::vector<LoopClosureDetection> detections;
+        std::vector<LoopClosureDetection> applied;
+        double dt_apply = 0.0;
+        time_utils::measure_execution(
+            [&]() {
+                detections = this->loop_worker_->drain_results();
+                if (detections.empty()) {
+                    return;
+                }
+
+                applied.reserve(detections.size());
+                for (const auto& det : detections) {
+                    if (det.from >= this->submaps_.size() || det.to >= this->submaps_.size() || det.from == det.to ||
+                        !this->submaps_[det.from].finalized || !this->submaps_[det.to].finalized ||
+                        !this->submaps_[det.from].has_T_map || !this->submaps_[det.to].has_T_map ||
+                        !det.Z.matrix().allFinite()) {
+                        continue;
+                    }
+                    const bool duplicate =
+                        std::any_of(this->edges_.begin(), this->edges_.end(), [&](const MappingEdge& e) {
+                            return e.is_loop() &&
+                                   ((e.from == det.from && e.to == det.to) || (e.from == det.to && e.to == det.from));
+                        });
+                    if (duplicate) {
+                        continue;
+                    }
+                    const auto sanitized_info =
+                        algorithms::graph::PoseGraphSolver::sanitize_information_matrix(det.information, true);
+                    if (!sanitized_info.has_value()) {
+                        continue;
+                    }
+
+                    MappingEdge edge;
+                    edge.from = det.from;
+                    edge.to = det.to;
+                    edge.kind = MappingEdge::Kind::LoopGICP;
+                    edge.verified = true;
+                    edge.Z = det.Z;
+                    edge.information = *sanitized_info;
+                    edge.has_gicp_information = true;
+                    edge.inlier_ratio = det.inlier_ratio;
+                    edge.translation_change = det.translation_change;
+                    edge.rotation_change_deg = det.rotation_change_deg;
+                    edge.error = det.error;
+                    this->edges_.push_back(edge);
+                    this->metadata_dirty_ = true;
+                    ++this->applied_loops_;
+                    applied.push_back(det);
+                }
+            },
+            dt_apply);
+        if (detections.empty()) {
+            return {};
+        }
+        this->add_delta_time(ProcessName::apply_loop_closure, dt_apply);
+
+        if (!applied.empty() && optimize_now) {
+            this->optimize_pose_graph();
+        }
+        return applied;
+    }
+
+    /// @brief Read loop-closure statistics combined with the number of applied edges.
+    LoopClosureStats loop_closure_stats() const {
+        LoopClosureStats stats;
+        if (this->loop_worker_) {
+            stats = this->loop_worker_->stats();
+        }
+        stats.loops_applied = this->applied_loops_;
+        return stats;
+    }
+
     /// @brief Solve the submap pose graph synchronously in the current processing thread.
     /// @note Runtime scales with the total number of submaps and edges; call at loop closure or
     ///       flush() rather than per scan.
@@ -441,8 +665,34 @@ public:
                     node_has_edge[edge.to] = true;
                 }
 
+                std::vector<algorithms::graph::PoseGraphGravityPrior> gravity_priors;
+                if (this->params_.gravity_prior.enable) {
+                    const size_t min_obs = this->params_.gravity_prior.min_observations;
+                    const double sigma_floor = static_cast<double>(this->params_.gravity_prior.sigma_rad);
+                    const double sigma_floor_sq = sigma_floor * sigma_floor;
+                    const double huber_delta = static_cast<double>(this->params_.gravity_prior.huber_delta_rad);
+                    const Eigen::Vector3d world_up =
+                        this->submaps_[0].has_gravity_prior(min_obs)
+                            ? (poses[0].linear() * this->submaps_[0].gravity_up_local()).normalized()
+                            : Eigen::Vector3d::UnitZ();
+                    gravity_priors.reserve(this->submaps_.size());
+                    for (size_t i = 0; i < this->submaps_.size(); ++i) {
+                        if (!this->submaps_[i].has_gravity_prior(min_obs)) {
+                            continue;
+                        }
+                        const double sigma_eff_sq = sigma_floor_sq + (1.0 / this->submaps_[i].gravity_weight_sum);
+                        algorithms::graph::PoseGraphGravityPrior gp;
+                        gp.node = i;
+                        gp.world_up = world_up;
+                        gp.body_up_meas = this->submaps_[i].gravity_up_local();
+                        gp.information = 1.0 / sigma_eff_sq;
+                        gp.huber_delta_rad = huber_delta;
+                        gravity_priors.push_back(gp);
+                    }
+                }
+
                 algorithms::graph::PoseGraphSolver solver(this->params_.graph_solver);
-                result = solver.optimize(poses, graph_edges, {0U});
+                result = solver.optimize(poses, graph_edges, {0U}, gravity_priors);
                 if (result.valid() && result.accepted_steps > 0U) {
                     auto pose_changed = [](const Eigen::Isometry3f& a, const Eigen::Isometry3f& b) {
                         const float dt = (a.translation() - b.translation()).norm();
@@ -480,6 +730,16 @@ public:
                     if (any_pose_changed) {
                         ++this->graph_revision_;
                         this->metadata_dirty_ = true;
+                        if (this->loop_worker_) {
+                            std::vector<std::pair<size_t, Eigen::Isometry3f>> updated_poses;
+                            updated_poses.reserve(this->submaps_.size());
+                            for (const auto& record : this->submaps_) {
+                                if (record.finalized && record.has_T_map) {
+                                    updated_poses.emplace_back(record.id, record.T_map_S);
+                                }
+                            }
+                            this->loop_worker_->update_poses(std::move(updated_poses));
+                        }
                     }
                 }
             },
@@ -542,8 +802,43 @@ private:
         if (this->params_.submap_restart_load_capacity == 0U) {
             throw std::invalid_argument("GlobalMappingParams::submap_restart_load_capacity must be positive");
         }
+        if (!std::isfinite(this->params_.submap_restart_range_ratio) ||
+            this->params_.submap_restart_range_ratio < 0.0f) {
+            throw std::invalid_argument("GlobalMappingParams::submap_restart_range_ratio must be finite and non-negative");
+        }
+        if (!std::isfinite(this->params_.submap_restart_min_distance) ||
+            this->params_.submap_restart_min_distance < 0.0f) {
+            throw std::invalid_argument(
+                "GlobalMappingParams::submap_restart_min_distance must be finite and non-negative");
+        }
+        if (!std::isfinite(this->params_.submap_restart_max_distance) ||
+            this->params_.submap_restart_max_distance < 0.0f) {
+            throw std::invalid_argument(
+                "GlobalMappingParams::submap_restart_max_distance must be finite and non-negative");
+        }
+        if (this->params_.submap_restart_range_ratio > 0.0f) {
+            if (this->params_.submap_restart_max_distance <= 0.0f) {
+                throw std::invalid_argument(
+                    "GlobalMappingParams::submap_restart_max_distance must be positive when range_ratio > 0");
+            }
+            if (this->params_.submap_restart_min_distance > this->params_.submap_restart_max_distance) {
+                throw std::invalid_argument(
+                    "GlobalMappingParams::submap_restart_min_distance must be <= max_distance");
+            }
+        }
+        if (!std::isfinite(this->params_.submap_restart_max_rotation_deg) ||
+            this->params_.submap_restart_max_rotation_deg < 0.0f) {
+            throw std::invalid_argument(
+                "GlobalMappingParams::submap_restart_max_rotation_deg must be finite and non-negative");
+        }
         if (this->params_.covariance_neighbor_num < 4U) {
             throw std::invalid_argument("GlobalMappingParams::covariance_neighbor_num must be at least 4");
+        }
+        if (this->params_.adjacent_max_gap < 1U) {
+            throw std::invalid_argument("GlobalMappingParams::adjacent_max_gap must be at least 1");
+        }
+        if (!std::isfinite(this->params_.adjacent_max_distance) || this->params_.adjacent_max_distance < 0.0f) {
+            throw std::invalid_argument("GlobalMappingParams::adjacent_max_distance must be finite and non-negative");
         }
         if (!std::isfinite(this->params_.odom_fallback_sigma_rotation) ||
             this->params_.odom_fallback_sigma_rotation <= 0.0f) {
@@ -555,6 +850,17 @@ private:
         }
         if (!std::isfinite(this->params_.gicp_information_scale) || this->params_.gicp_information_scale <= 0.0f) {
             throw std::invalid_argument("GlobalMappingParams::gicp_information_scale must be positive");
+        }
+        if (!std::isfinite(this->params_.gravity_prior.sigma_rad) || this->params_.gravity_prior.sigma_rad <= 0.0f) {
+            throw std::invalid_argument("GlobalMappingParams::gravity_prior.sigma_rad must be positive");
+        }
+        if (!std::isfinite(this->params_.gravity_prior.huber_delta_rad) ||
+            this->params_.gravity_prior.huber_delta_rad < 0.0f) {
+            throw std::invalid_argument(
+                "GlobalMappingParams::gravity_prior.huber_delta_rad must be finite and non-negative");
+        }
+        if (this->params_.gravity_prior.min_observations < 1U) {
+            throw std::invalid_argument("GlobalMappingParams::gravity_prior.min_observations must be at least 1");
         }
         if (!std::isfinite(this->params_.loop_inlier_ratio_threshold) ||
             this->params_.loop_inlier_ratio_threshold < 0.0f || this->params_.loop_inlier_ratio_threshold > 1.0f) {
@@ -580,17 +886,32 @@ private:
             }
         }
         algorithms::graph::PoseGraphSolver validate_solver(this->params_.graph_solver);
+        validate_loop_closure_params(this->params_.loop_closure, this->loop_verification_params());
+    }
+
+    LoopVerificationParams loop_verification_params() const {
+        LoopVerificationParams v;
+        v.inlier_ratio_threshold = this->params_.loop_inlier_ratio_threshold;
+        v.max_translation_change = this->params_.loop_max_translation_change;
+        v.max_rotation_change_deg = this->params_.loop_max_rotation_change_deg;
+        v.gicp_information_scale = this->params_.gicp_information_scale;
+        v.registration = this->params_.registration;
+        v.registration_robust_schedule = this->params_.registration_robust_schedule;
+        return v;
     }
 
     void create_map(std::unique_ptr<algorithms::mapping::OccupancyGridMap>& map) {
         map = std::make_unique<algorithms::mapping::OccupancyGridMap>(this->queue_, this->params_.voxel_size,
                                                                       this->params_.initial_capacity);
         map->set_free_space_updates_enabled(this->params_.free_space_updates_enabled);
+        map->set_free_space_existing_only(this->params_.free_space_existing_only);
         map->set_voxel_pruning_enabled(this->params_.voxel_pruning_enabled);
     }
 
     /// @brief Apply scan-level preprocessing (L-infinity box filter or finite-point filtering).
     void preprocess_scan(PointCloudShared& cloud) {
+        this->scan_ranges_.clear();
+        this->last_scan_range_ = 0.0f;
         const size_t N = cloud.size();
         if (N == 0U) {
             return;
@@ -604,6 +925,7 @@ private:
         const auto& box = this->params_.scan_box_filter;
         double max_offset = 0.0;
 
+        this->scan_ranges_.reserve(N);
         this->queue_.set_accessed_by_host(cloud.points_ptr(), N);
         if (has_rgb) {
             this->queue_.set_accessed_by_host(cloud.rgb_ptr(), N);
@@ -624,6 +946,7 @@ private:
                     continue;
                 }
             }
+            this->scan_ranges_.push_back(point.head<3>().norm());
             if (write != i) {
                 (*cloud.points)[write] = point;
                 if (has_rgb) {
@@ -654,6 +977,14 @@ private:
         }
         if (has_intensity) {
             this->queue_.clear_accessed_by_host(cloud.intensities_ptr(), N);
+        }
+
+        if (!this->scan_ranges_.empty()) {
+            const size_t idx =
+                std::min((3U * this->scan_ranges_.size()) / 4U, this->scan_ranges_.size() - 1U);
+            auto nth = this->scan_ranges_.begin() + static_cast<std::ptrdiff_t>(idx);
+            std::nth_element(this->scan_ranges_.begin(), nth, this->scan_ranges_.end());
+            this->last_scan_range_ = *nth;
         }
 
         cloud.resize_points(write);
@@ -691,8 +1022,32 @@ private:
         algorithms::covariance::estimate_async(this->covariance_knn_result_, cloud, knn_events.evs).wait_and_throw();
     }
 
+    static void accumulate_gravity(SubmapRecord& record, const Eigen::Isometry3f& T_odom_lidar,
+                                   const std::optional<GravityObservation>& gravity) {
+        if (!gravity.has_value() || !gravity->gravity_up_lidar.allFinite() ||
+            !std::isfinite(gravity->sigma_rad) || gravity->sigma_rad <= 0.0f) {
+            return;
+        }
+        const float norm = gravity->gravity_up_lidar.norm();
+        if (!std::isfinite(norm) || norm <= 1e-6f) {
+            return;
+        }
+        const Eigen::Vector3f u_lidar = gravity->gravity_up_lidar / norm;
+        const Eigen::Matrix3f R_S_L = record.T_odom_S.linear().transpose() * T_odom_lidar.linear();
+        const Eigen::Vector3d u_S = (R_S_L * u_lidar).cast<double>();
+        if (!u_S.allFinite()) {
+            return;
+        }
+        const double sigma = std::max(static_cast<double>(gravity->sigma_rad), 1e-3);
+        const double w = 1.0 / (sigma * sigma);
+        record.gravity_up_weighted_sum += w * u_S;
+        record.gravity_weight_sum += w;
+        ++record.gravity_observation_count;
+    }
+
     void start_first_submap(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
-                            const uint64_t sequence, const double stamp) {
+                            const uint64_t sequence, const double stamp,
+                            const std::optional<GravityObservation>& gravity) {
         SubmapRecord record;
         record.id = 0U;
         record.T_odom_S = T_odom_lidar;
@@ -702,43 +1057,135 @@ private:
         record.last_sequence = sequence;
         record.first_stamp = stamp;
         record.last_stamp = stamp;
+        accumulate_gravity(record, T_odom_lidar, gravity);
         this->submaps_.push_back(record);
 
         this->active_map_ = this->map_a_.get();
         this->active_id_ = 0U;
         this->active_map_->add_point_cloud(scan_cloud, Eigen::Isometry3f::Identity());
+        this->update_scene_range_ema(this->last_scan_range_, stamp);
+        this->reset_active_metrics(T_odom_lidar);
     }
 
     void insert_into_active(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
-                            const uint64_t sequence, const double stamp) {
+                            const uint64_t sequence, const double stamp,
+                            const std::optional<GravityObservation>& gravity) {
         const Eigen::Isometry3f T_S_L = this->submaps_[this->active_id_].T_odom_S.inverse() * T_odom_lidar;
         this->active_map_->add_point_cloud(scan_cloud, T_S_L);
 
         auto& record = this->submaps_[this->active_id_];
         record.last_sequence = sequence;
         record.last_stamp = stamp;
+        accumulate_gravity(record, T_odom_lidar, gravity);
+        this->update_scene_range_ema(this->last_scan_range_, stamp);
+        this->update_active_metrics(T_odom_lidar);
     }
 
     void insert_into_old(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
-                         const uint64_t sequence, const double stamp) {
+                         const uint64_t sequence, const double stamp,
+                         const std::optional<GravityObservation>& gravity) {
         const Eigen::Isometry3f T_S_L = this->submaps_[this->old_id_].T_odom_S.inverse() * T_odom_lidar;
         this->old_map_->add_point_cloud(scan_cloud, T_S_L);
 
         auto& record = this->submaps_[this->old_id_];
         record.last_sequence = sequence;
         record.last_stamp = stamp;
+        accumulate_gravity(record, T_odom_lidar, gravity);
+    }
+
+    float current_scene_range() const { return this->has_scene_range_ema_ ? this->scene_range_ema_ : 0.0f; }
+
+    void update_scene_range_ema(const float scan_range, const double stamp) {
+        if (!(scan_range > 0.0f) || !std::isfinite(scan_range)) {
+            return;
+        }
+        if (!this->has_scene_range_ema_) {
+            this->scene_range_ema_ = scan_range;
+            this->has_scene_range_ema_ = true;
+            this->last_scene_range_stamp_ = stamp;
+            return;
+        }
+        const double raw_dt = stamp - this->last_scene_range_stamp_;
+        const float dt = (std::isfinite(raw_dt) && raw_dt > 0.0) ? static_cast<float>(raw_dt) : kSceneRangeEmaFallbackDtSec;
+        const float alpha = 1.0f - std::exp(-dt / kSceneRangeEmaTimeConstantSec);
+        this->scene_range_ema_ += alpha * (scan_range - this->scene_range_ema_);
+        if (std::isfinite(stamp) && stamp > this->last_scene_range_stamp_) {
+            this->last_scene_range_stamp_ = stamp;
+        }
+    }
+
+    float current_adaptive_restart_distance() const {
+        if (this->params_.submap_restart_range_ratio <= 0.0f) {
+            return 0.0f;
+        }
+        return std::clamp(this->current_scene_range() * this->params_.submap_restart_range_ratio,
+                          this->params_.submap_restart_min_distance, this->params_.submap_restart_max_distance);
+    }
+
+    void sync_active_record_metrics() {
+        if (this->active_id_ >= this->submaps_.size()) {
+            return;
+        }
+        auto& record = this->submaps_[this->active_id_];
+        record.travel_distance = this->active_travel_distance_;
+        record.rotation_deg = this->active_rotation_deg_;
+        record.scene_range = this->current_scene_range();
+        record.restart_distance_threshold = this->current_adaptive_restart_distance();
+    }
+
+    void reset_active_metrics(const Eigen::Isometry3f& T_odom_lidar) {
+        this->active_last_pose_ = T_odom_lidar;
+        this->has_active_last_pose_ = true;
+        this->active_travel_distance_ = 0.0f;
+        this->active_rotation_deg_ = 0.0f;
+        this->sync_active_record_metrics();
+    }
+
+    void update_active_metrics(const Eigen::Isometry3f& T_odom_lidar) {
+        constexpr float kRadToDeg = 57.29577951308232f;
+        if (this->has_active_last_pose_) {
+            const Eigen::Isometry3f delta = this->active_last_pose_.inverse() * T_odom_lidar;
+            this->active_travel_distance_ += delta.translation().norm();
+            this->active_rotation_deg_ += std::abs(Eigen::AngleAxisf(delta.rotation()).angle()) * kRadToDeg;
+        }
+        this->active_last_pose_ = T_odom_lidar;
+        this->has_active_last_pose_ = true;
+        this->sync_active_record_metrics();
+    }
+
+    SubmapRestartReason check_submap_restart_reason() const {
+        if (this->active_map_ == nullptr) {
+            return SubmapRestartReason::NONE;
+        }
+        const auto stats = this->active_map_->storage_stats();
+        if (stats.num_voxels >= this->params_.submap_restart_load_capacity) {
+            return SubmapRestartReason::CAPACITY;
+        }
+        const float dist_thresh = this->current_adaptive_restart_distance();
+        if (dist_thresh > 0.0f && this->active_travel_distance_ >= dist_thresh) {
+            return SubmapRestartReason::DISTANCE;
+        }
+        if (this->params_.submap_restart_max_rotation_deg > 0.0f &&
+            this->active_rotation_deg_ >= this->params_.submap_restart_max_rotation_deg) {
+            return SubmapRestartReason::ROTATION;
+        }
+        return SubmapRestartReason::NONE;
     }
 
     void maybe_start_next_submap(const PointCloudShared& scan_cloud, const Eigen::Isometry3f& T_odom_lidar,
-                                 const uint64_t sequence, const double stamp) {
+                                 const uint64_t sequence, const double stamp,
+                                 const std::optional<GravityObservation>& gravity) {
         if (this->overlap_frames_left_ > 0U || this->standby_map_ == nullptr) {
             return;
         }
 
-        const auto stats = this->active_map_->storage_stats();
-        if (stats.num_voxels < this->params_.submap_restart_load_capacity) {
+        const SubmapRestartReason reason = this->check_submap_restart_reason();
+        if (reason == SubmapRestartReason::NONE) {
             return;
         }
+
+        this->submaps_[this->active_id_].restart_reason = reason;
+        this->sync_active_record_metrics();
 
         // The starting scan is inserted into both maps so that the overlap is guaranteed.
         this->old_map_ = this->active_map_;
@@ -760,10 +1207,12 @@ private:
             record.T_map_S = previous.T_map_S * (previous.T_odom_S.inverse() * T_odom_lidar);
             record.has_T_map = true;
         }
+        accumulate_gravity(record, T_odom_lidar, gravity);
         this->submaps_.push_back(record);
 
         this->active_id_ = record.id;
         this->active_map_->add_point_cloud(scan_cloud, Eigen::Isometry3f::Identity());
+        this->reset_active_metrics(T_odom_lidar);
         this->overlap_frames_left_ = this->params_.overlap_frames;
 
         if (this->overlap_frames_left_ == 0U) {
@@ -806,7 +1255,32 @@ private:
             neighbor.has_T_map = true;
         }
 
-        this->save_submap(record, *cloud);
+        const bool multihop_added = this->connect_multihop_adjacent_edges(id);
+        const bool has_gravity =
+            this->params_.gravity_prior.enable &&
+            this->submaps_[id].has_gravity_prior(this->params_.gravity_prior.min_observations);
+        if (multihop_added || (connect && has_gravity)) {
+            this->optimize_pose_graph();
+        }
+
+        this->save_submap(this->submaps_[id], *cloud);
+        this->enqueue_submap_for_loop_closure(this->submaps_[id]);
+    }
+
+    void enqueue_submap_for_loop_closure(SubmapRecord& record) {
+        if (!this->loop_worker_ || !record.finalized || !record.has_T_map) {
+            return;
+        }
+        const auto reg_cloud = this->get_or_build_registration_cloud(record);
+        if (!reg_cloud || reg_cloud->size() < 4U || !reg_cloud->has_cov()) {
+            return;
+        }
+        LoopSubmapSnapshot snapshot;
+        snapshot.id = record.id;
+        snapshot.T_odom_S = record.T_odom_S;
+        snapshot.T_map_S = record.T_map_S;
+        snapshot.shared_registration_cloud = reg_cloud;
+        this->loop_worker_->enqueue_submap(std::move(snapshot));
     }
 
     Eigen::Matrix<double, 6, 6> fallback_information() const {
@@ -846,9 +1320,64 @@ private:
         return record.registration_kdtree;
     }
 
+    bool connect_multihop_adjacent_edges(const size_t id) {
+        if (this->params_.adjacent_max_gap < 2U || id < 2U || id >= this->submaps_.size()) {
+            return false;
+        }
+        auto& current = this->submaps_[id];
+        if (!current.finalized || !current.has_T_map) {
+            return false;
+        }
+        const auto target_cloud = this->get_or_build_registration_cloud(current);
+        if (!target_cloud || target_cloud->size() < 4U || !target_cloud->has_cov()) {
+            return false;
+        }
+
+        std::shared_ptr<const algorithms::knn::KDTree> target_tree;
+        bool added = false;
+        const size_t max_gap = std::min(this->params_.adjacent_max_gap, id);
+        for (size_t gap = 2U; gap <= max_gap; ++gap) {
+            const size_t prev_id = id - gap;
+            auto& prev = this->submaps_[prev_id];
+            if (!prev.finalized || !prev.has_T_map) {
+                continue;
+            }
+            if (this->params_.adjacent_max_distance > 0.0f) {
+                const float distance = (current.T_map_S.translation() - prev.T_map_S.translation()).norm();
+                if (distance > this->params_.adjacent_max_distance) {
+                    continue;
+                }
+            }
+            const auto source_cloud = this->get_or_build_registration_cloud(prev);
+            if (!source_cloud || source_cloud->size() < 4U || !source_cloud->has_cov()) {
+                continue;
+            }
+            if (!target_tree) {
+                target_tree = this->get_or_build_registration_kdtree(current);
+                if (!target_tree) {
+                    return added;
+                }
+            }
+            const Eigen::Isometry3f initial_Z = prev.T_map_S.inverse() * current.T_map_S;
+            if (!initial_Z.matrix().allFinite()) {
+                continue;
+            }
+            const MappingEdge edge = this->register_submap_pair(prev_id, id, *source_cloud, *target_cloud, *target_tree,
+                                                                initial_Z, MappingEdge::Kind::GICP, false);
+            if (!edge.verified || !edge.has_gicp_information) {
+                continue;
+            }
+            this->edges_.push_back(edge);
+            this->metadata_dirty_ = true;
+            added = true;
+        }
+        return added;
+    }
+
     MappingEdge register_submap_pair(const size_t from_id, const size_t to_id, const PointCloudShared& source_cloud,
                                      const PointCloudShared& target_cloud, const algorithms::knn::KDTree& target_tree,
-                                     const Eigen::Isometry3f& initial_Z_from_to, const MappingEdge::Kind gicp_kind) {
+                                     const Eigen::Isometry3f& initial_Z_from_to, const MappingEdge::Kind gicp_kind,
+                                     const bool add_fallback_prior = true) {
         MappingEdge edge;
         edge.from = from_id;
         edge.to = to_id;
@@ -864,11 +1393,13 @@ private:
             return edge;
         }
 
+        const bool is_loop = (gicp_kind == MappingEdge::Kind::LoopGICP);
+
         algorithms::registration::RegistrationResult result;
         // align() returns T_target_source, so the initial guess must map from the source frame to the target frame.
         const Eigen::Isometry3f guess = initial_Z_from_to.inverse();
         try {
-            result = this->registration_.align(source_cloud, target_cloud, target_tree, guess.matrix());
+            result = this->robust_aligner_.align(source_cloud, target_cloud, target_tree, guess.matrix());
         } catch (const std::exception&) {
             // Keep the chain connected through the initial relative pose.
             return edge;
@@ -885,7 +1416,6 @@ private:
         constexpr float kRadToDeg = 57.29577951308232f;
         edge.rotation_change_deg = Eigen::AngleAxisf(delta.rotation()).angle() * kRadToDeg;
 
-        const bool is_loop = (gicp_kind == MappingEdge::Kind::LoopGICP);
         const float inlier_threshold =
             is_loop ? this->params_.loop_inlier_ratio_threshold : this->params_.registration_inlier_ratio_threshold;
         const float max_translation_change =
@@ -906,8 +1436,8 @@ private:
             final_lin.error = result.error_raw;
             final_lin.inlier = result.inlier;
             try {
-                final_lin = this->registration_.compute_linearized_result(source_cloud, target_cloud, target_tree,
-                                                                          measured.matrix());
+                final_lin = this->registration_->compute_linearized_result(source_cloud, target_cloud, target_tree,
+                                                                           measured.matrix());
             } catch (const std::exception&) {
                 // Fall back to the last iteration's linearization from align().
             }
@@ -919,15 +1449,15 @@ private:
                 const auto info = algorithms::graph::PoseGraphSolver::information_from_gicp_hessian(final_lin.H, edge.Z,
                                                                                                     calibrated_scale);
                 if (info.has_value()) {
-                    // Adjacent edges carry a frontend odometry prior, so add fallback_information() to
-                    // keep degenerate directions constrained; loop edges keep pure geometric information.
-                    // Note: this double-counts the odometry prior along well-constrained axes, so keep
-                    // odom_fallback_sigma_* conservative when tuning relative weights.
-                    edge.information = is_loop ? *info : (*info + this->fallback_information());
+                    // 1-hop adjacent edges carry a frontend odometry prior, so add fallback_information() to
+                    // keep degenerate directions constrained; k-hop (k >= 2) and loop edges keep pure geometric
+                    // information to avoid double-counting the odometry prior.
+                    const bool use_prior = !is_loop && add_fallback_prior;
+                    edge.information = use_prior ? (*info + this->fallback_information()) : *info;
                     edge.has_gicp_information = true;
                 }
             }
-            if (is_loop && !edge.has_gicp_information) {
+            if ((is_loop || !add_fallback_prior) && !edge.has_gicp_information) {
                 edge.verified = false;
                 edge.kind = MappingEdge::Kind::OdomFallback;
             }
@@ -1063,6 +1593,11 @@ private:
         json << "  \"first_stamp\": " << record.first_stamp << ",\n";
         json << "  \"last_stamp\": " << record.last_stamp << ",\n";
         json << "  \"num_points\": " << record.num_points << ",\n";
+        json << "  \"travel_distance\": " << record.travel_distance << ",\n";
+        json << "  \"rotation_deg\": " << record.rotation_deg << ",\n";
+        json << "  \"scene_range\": " << record.scene_range << ",\n";
+        json << "  \"restart_distance_threshold\": " << record.restart_distance_threshold << ",\n";
+        json << "  \"restart_reason\": \"" << to_string(record.restart_reason) << "\",\n";
         this->write_matrix(json, "T_odom_S", T_odom);
         this->write_matrix(json, "T_map_S", T_map);
         json << "  \"edges\": [";
@@ -1206,7 +1741,17 @@ private:
     mutable PointCloudShared assembled_map_cloud_;
     algorithms::filter::VoxelGrid registration_voxel_grid_;
     mutable algorithms::filter::VoxelGrid map_voxel_grid_;
-    algorithms::registration::Registration registration_;
+    static algorithms::registration::RegistrationPipelineParams make_registration_pipeline_params(
+        const GlobalMappingParams& params) {
+        algorithms::registration::RegistrationPipelineParams pipeline_params;
+        pipeline_params.registration = params.registration;
+        pipeline_params.robust = params.registration_robust_schedule;
+        pipeline_params.robust.distribute_total_iterations = true;
+        return pipeline_params;
+    }
+
+    algorithms::registration::Registration::Ptr registration_;
+    algorithms::registration::pipeline::RobustAligner robust_aligner_;
     algorithms::knn::KDTree scratch_tree_{this->queue_};
     algorithms::knn::KNNResult covariance_knn_result_;
 
@@ -1220,6 +1765,19 @@ private:
     size_t active_id_ = 0U;
     size_t old_id_ = 0U;
     size_t overlap_frames_left_ = 0U;
+
+    std::vector<float> scan_ranges_;
+    float last_scan_range_ = 0.0f;
+    Eigen::Isometry3f active_last_pose_ = Eigen::Isometry3f::Identity();
+    bool has_active_last_pose_ = false;
+    float active_travel_distance_ = 0.0f;
+    float active_rotation_deg_ = 0.0f;
+    float scene_range_ema_ = 0.0f;
+    bool has_scene_range_ema_ = false;
+    double last_scene_range_stamp_ = 0.0;
+
+    static constexpr float kSceneRangeEmaTimeConstantSec = 2.0f;  // [s]
+    static constexpr float kSceneRangeEmaFallbackDtSec = 0.1f;     // [s] used when stamp delta <= 0
 
     std::vector<SubmapRecord> submaps_;
     std::vector<MappingEdge> edges_;
@@ -1236,6 +1794,7 @@ private:
         insert_scan,
         update_submap,
         finalize_submap,
+        apply_loop_closure,
         optimize_graph,
     };
     const std::map<ProcessName, std::string> pn_map_ = {
@@ -1244,18 +1803,22 @@ private:
         {ProcessName::insert_scan, "3. insert scan"},
         {ProcessName::update_submap, "4. update submap"},
         {ProcessName::finalize_submap, "5. finalize submap"},
+        {ProcessName::apply_loop_closure, "5b. apply loop closure"},
         {ProcessName::optimize_graph, "6. optimize graph"},
     };
 
     std::map<std::string, double> current_processing_time_;
     std::map<std::string, std::vector<double>> total_processing_times_;
     SubmapWriter submap_writer_;
+    std::unique_ptr<LoopClosureWorker> loop_worker_;
+    uint64_t applied_loops_ = 0U;
 
     void clear_current_processing_time() {
         this->current_processing_time_.clear();
         for (const auto& item : this->pn_map_) {
-            // The finalize and graph optimization stages do not run on every scan.
-            if (item.first == ProcessName::finalize_submap || item.first == ProcessName::optimize_graph) {
+            // The finalize, loop application, and graph optimization stages do not run on every scan.
+            if (item.first == ProcessName::finalize_submap || item.first == ProcessName::apply_loop_closure ||
+                item.first == ProcessName::optimize_graph) {
                 continue;
             }
             this->current_processing_time_[item.second] = 0.0;
