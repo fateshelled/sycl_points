@@ -299,6 +299,8 @@ lidar_inertial_odometry_node:
     registration/rotation_constraint/robust/default_scale: 5.0
 
     registration/genz/planarity_threshold: 0.2
+    registration/gicp/min_eigenvalue: 1.0e-3
+    registration/gicp/max_eigenvalue: 20.0
 
     # Optimizer for the LIO 15-DOF update loop (mirrors the LO solver options).
     # GN: damped solve only (fastest).

@@ -51,6 +51,10 @@ struct RegistrationFactorParams {
     struct GenZ {
         float planarity_threshold = 0.2f;
     };
+    struct GICP {
+        float min_eigenvalue = 1e-3f;  // minimum regularized covariance eigenvalue (normal direction)
+        float max_eigenvalue = 20.0f;  // maximum regularized covariance eigenvalue (tangential / scattered direction)
+    };
     struct RotationConstraint {
         struct Robust {
             float default_scale = 10.0f;  // default scale for robust loss function
@@ -66,6 +70,7 @@ struct RegistrationFactorParams {
     Robust robust;
     RotationConstraint rotation_constraint;
     GenZ genz;
+    GICP gicp;
     bool verbose = false;
 };
 

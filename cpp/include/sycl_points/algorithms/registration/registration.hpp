@@ -474,6 +474,8 @@ private:
                 this->params_.max_correspondence_distance * this->params_.max_correspondence_distance;
             const float genz_alpha = this->genz_alpha_;
             const float genz_planarity_threshold = this->params_.genz.planarity_threshold;
+            const float gicp_min_eigenvalue = this->params_.gicp.min_eigenvalue;
+            const float gicp_max_eigenvalue = this->params_.gicp.max_eigenvalue;
             auto weights_ptr = out.data();
 
             h.depends_on(depends);
@@ -490,7 +492,7 @@ private:
                     float genz_weight = 1.0f;  // compute, but not use
                     const float squared_error = kernel::calculate_geometry_error<reg>(
                         cur_T, source_ptr[index], source_cov, target_ptr[target_idx], target_cov, target_normal,
-                        genz_alpha, genz_weight, genz_planarity_threshold);
+                        genz_alpha, genz_weight, genz_planarity_threshold, gicp_min_eigenvalue, gicp_max_eigenvalue);
                     const float residual_norm = kernel::residual_norm_from_squared_error(squared_error);
 
                     weight = robust::kernel::compute_weight<loss>(residual_norm, robust_scale);
@@ -597,6 +599,8 @@ private:
                 this->params_.max_correspondence_distance * this->params_.max_correspondence_distance;
             const float genz_alpha = this->genz_alpha_;
             const float genz_planarity_threshold = this->params_.genz.planarity_threshold;
+            const float gicp_min_eigenvalue = this->params_.gicp.min_eigenvalue;
+            const float gicp_max_eigenvalue = this->params_.gicp.max_eigenvalue;
 
             const bool rotation_constraint_enable = this->params_.rotation_constraint.enable;
             const float rotation_constraint_robust_scale = rotation_robust_scale;
@@ -656,7 +660,8 @@ private:
                                                             source_ptr[index], source_cov,                      //
                                                             target_ptr[target_idx], target_cov, target_normal,  //
                                                             residual_norm,                                      //
-                                                            genz_alpha, genz_weight, genz_planarity_threshold);
+                                                            genz_alpha, genz_weight, genz_planarity_threshold,
+                                                            gicp_min_eigenvalue, gicp_max_eigenvalue);
 
                         // Apply robust kernel
                         const float robust_weight = robust::kernel::compute_weight<loss>(residual_norm, robust_scale);
@@ -759,6 +764,8 @@ private:
 
             const float genz_alpha = this->genz_alpha_;
             const float genz_planarity_threshold = this->params_.genz.planarity_threshold;
+            const float gicp_min_eigenvalue = this->params_.gicp.min_eigenvalue;
+            const float gicp_max_eigenvalue = this->params_.gicp.max_eigenvalue;
 
             const bool rotation_constraint_enable = this->params_.rotation_constraint.enable;
             const float rotation_constraint_robust_scale = rotation_robust_scale;
@@ -797,7 +804,8 @@ private:
                             cur_T,                                              //
                             source_ptr[index], source_cov,                      // source
                             target_ptr[target_idx], target_cov, target_normal,  // target
-                            genz_alpha, genz_weight, genz_planarity_threshold);
+                            genz_alpha, genz_weight, genz_planarity_threshold, gicp_min_eigenvalue,
+                            gicp_max_eigenvalue);
                         const float residual_norm = kernel::residual_norm_from_squared_error(squared_error);
 
                         // Apply robust kernel

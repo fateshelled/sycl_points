@@ -506,14 +506,9 @@ SYCL_EXTERNAL inline void symmetric_eigen_decomposition_3x3(const Eigen::Matrix3
     }
 
     // compute eigenvectors
-    eigenvectors.setZero();
+    auto compute_eigenvector = [&](float lambda) -> Eigen::Vector3f {
+        const Eigen::Matrix3f M = subtract<3, 3>(scaled_A, multiply<3, 3>(Eigen::Matrix3f::Identity(), lambda));
 
-#pragma unroll 3
-    for (size_t k = 0; k < 3; ++k) {
-        // solve (A - λI)x = 0
-        const Eigen::Matrix3f M = subtract<3, 3>(scaled_A, multiply<3, 3>(Eigen::Matrix3f::Identity(), eigenvalues(k)));
-
-        // compute det
         const float m00 = sycl::fma(M(1, 1), M(2, 2), -M(1, 2) * M(2, 1));
         const float m01 = sycl::fma(M(1, 2), M(2, 0), -M(1, 0) * M(2, 2));
         const float m02 = sycl::fma(M(1, 0), M(2, 1), -M(1, 1) * M(2, 0));
@@ -544,18 +539,66 @@ SYCL_EXTERNAL inline void symmetric_eigen_decomposition_3x3(const Eigen::Matrix3
             v[1] = m12;
             v[2] = m22;
         }
-        // normalize
         float norm_sq = sycl::dot(v, v);
         if (norm_sq < std::numeric_limits<float>::min()) {
-            v[0] = 1.0f;
-            v[1] = 0.0f;
-            v[2] = 0.0f;
-            norm_sq = 1.0f;
+            return Eigen::Vector3f(1.0f, 0.0f, 0.0f);
         }
         const float inv_length = 1.0f / sycl::sqrt(norm_sq);
-        eigenvectors(0, k) = v[0] * inv_length;
-        eigenvectors(1, k) = v[1] * inv_length;
-        eigenvectors(2, k) = v[2] * inv_length;
+        return Eigen::Vector3f(v[0] * inv_length, v[1] * inv_length, v[2] * inv_length);
+    };
+
+    auto orthonormal_complement = [](const Eigen::Vector3f& u, Eigen::Vector3f& v1, Eigen::Vector3f& v2) {
+        const Eigen::Vector3f axis =
+            sycl::fabs(u.x()) < 0.9f ? Eigen::Vector3f(1.0f, 0.0f, 0.0f) : Eigen::Vector3f(0.0f, 1.0f, 0.0f);
+        v1 = cross(axis, u);
+        const float n1 = sycl::sqrt(dot<3>(v1, v1));
+        if (n1 > std::numeric_limits<float>::min()) {
+            v1 = multiply<3>(v1, 1.0f / n1);
+        } else {
+            v1 = Eigen::Vector3f(0.0f, 1.0f, 0.0f);
+        }
+        v2 = cross(u, v1);
+        const float n2 = sycl::sqrt(dot<3>(v2, v2));
+        if (n2 > std::numeric_limits<float>::min()) {
+            v2 = multiply<3>(v2, 1.0f / n2);
+        } else {
+            v2 = Eigen::Vector3f(0.0f, 0.0f, 1.0f);
+        }
+    };
+
+    constexpr float DEGEN_TOL = 1e-5f;
+    if (eigenvalues(2) - eigenvalues(0) <= DEGEN_TOL) {
+        eigenvectors.setIdentity();
+    } else if (eigenvalues(1) - eigenvalues(0) <= DEGEN_TOL) {
+        const Eigen::Vector3f v2 = compute_eigenvector(eigenvalues(2));
+        Eigen::Vector3f v0;
+        Eigen::Vector3f v1;
+        orthonormal_complement(v2, v0, v1);
+        eigenvectors.col(0) = v0;
+        eigenvectors.col(1) = v1;
+        eigenvectors.col(2) = v2;
+    } else if (eigenvalues(2) - eigenvalues(1) <= DEGEN_TOL) {
+        const Eigen::Vector3f v0 = compute_eigenvector(eigenvalues(0));
+        Eigen::Vector3f v1;
+        Eigen::Vector3f v2;
+        orthonormal_complement(v0, v1, v2);
+        eigenvectors.col(0) = v0;
+        eigenvectors.col(1) = v1;
+        eigenvectors.col(2) = v2;
+    } else {
+        const Eigen::Vector3f v0 = compute_eigenvector(eigenvalues(0));
+        const Eigen::Vector3f v2 = compute_eigenvector(eigenvalues(2));
+        Eigen::Vector3f v1 = cross(v2, v0);
+        const float n1 = sycl::sqrt(dot<3>(v1, v1));
+        if (n1 > std::numeric_limits<float>::min()) {
+            v1 = multiply<3>(v1, 1.0f / n1);
+        } else {
+            Eigen::Vector3f unused;
+            orthonormal_complement(v0, v1, unused);
+        }
+        eigenvectors.col(0) = v0;
+        eigenvectors.col(1) = v1;
+        eigenvectors.col(2) = v2;
     }
 
     eigenvalues = multiply<3>(eigenvalues, max_abs_val);

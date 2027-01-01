@@ -94,6 +94,33 @@ SYCL_EXTERNAL inline void normalize_covariance(Covariance& cov) {
                                                            eigen_utils::transpose<3, 3>(eigenvectors));
 }
 
+SYCL_EXTERNAL inline void regularize_covariance_power(Covariance& cov, float min_eigenvalue = 1e-3f,
+                                                        float max_eigenvalue = 20.0f) {
+    Eigen::Vector3f eigenvalues;
+    Eigen::Matrix3f eigenvectors;
+
+    // Multiplied by 1e3f for numerical stability in float32
+    eigen_utils::symmetric_eigen_decomposition_3x3(eigen_utils::multiply<3, 3>(cov.block<3, 3>(0, 0), 1e3f),
+                                                   eigenvalues, eigenvectors);
+    const float max_ev = eigenvalues(2);
+    if (!(max_ev > std::numeric_limits<float>::min()) || !sycl::isfinite(max_ev)) {
+        cov.block<3, 3>(0, 0) = eigen_utils::as_diagonal<3>({max_eigenvalue, max_eigenvalue, max_eigenvalue});
+        return;
+    }
+
+    const float inv_max_ev = 1.0f / max_ev;
+    const float u0 = std::clamp(eigenvalues(0) * inv_max_ev, 0.0f, 1.0f);
+    const float u1 = std::clamp(eigenvalues(1) * inv_max_ev, 0.0f, 1.0f);
+    const float span = max_eigenvalue - min_eigenvalue;
+    eigenvalues(0) = min_eigenvalue + span * u0 * u0;
+    eigenvalues(1) = min_eigenvalue + span * u1 * u1;
+    eigenvalues(2) = max_eigenvalue;
+
+    const auto diag = eigen_utils::as_diagonal<3>(eigenvalues);
+    cov.block<3, 3>(0, 0) = eigen_utils::ensure_symmetric<3>(eigen_utils::multiply<3, 3, 3>(
+        eigen_utils::multiply<3, 3, 3>(eigenvectors, diag), eigen_utils::transpose<3, 3>(eigenvectors)));
+}
+
 SYCL_EXTERNAL inline bool estimate_weighted(Covariance& ret, PointType& mean, const PointType* point_ptr,
                                             const size_t k_correspondences, const int32_t* index_ptr,
                                             const float* weights, const size_t i, size_t min_num_correspondences = 4) {

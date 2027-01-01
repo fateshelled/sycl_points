@@ -223,6 +223,8 @@ lidar_odometry_node:
     registration/rotation_constraint/robust/default_scale: 5.0  # Robust kernel is same as registration/robust/type
 
     registration/genz/planarity_threshold: 0.2
+    registration/gicp/min_eigenvalue: 1.0e-3
+    registration/gicp/max_eigenvalue: 20.0
 
     # Registration Optimizer
     registration/optimization_method: LM  # GN, LM, DOGLEG

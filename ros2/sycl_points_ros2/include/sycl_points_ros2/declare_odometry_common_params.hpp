@@ -239,6 +239,15 @@ inline pipeline::odometry::CommonParameters declare_odometry_common_parameters(r
             genz.planarity_threshold =
                 node->declare_parameter<double>("registration/genz/planarity_threshold", genz.planarity_threshold);
         }
+        // GICP
+        {
+            auto& gicp = factor.gicp;
+
+            gicp.min_eigenvalue =
+                node->declare_parameter<double>("registration/gicp/min_eigenvalue", gicp.min_eigenvalue);
+            gicp.max_eigenvalue =
+                node->declare_parameter<double>("registration/gicp/max_eigenvalue", gicp.max_eigenvalue);
+        }
         // Rotation Constraint
         {
             auto& rotation_constraint = factor.rotation_constraint;

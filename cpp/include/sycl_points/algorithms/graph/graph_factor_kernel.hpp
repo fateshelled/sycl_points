@@ -49,7 +49,7 @@ template <registration::RegType reg = registration::RegType::GICP>
 SYCL_EXTERNAL inline BinaryLinearizedKernelResult linearize_binary(
     const std::array<sycl::float4, 4>& T_src, const std::array<sycl::float4, 4>& T_tgt,
     const PointType& src_pt, const Covariance& src_cov, const PointType& tgt_pt, const Covariance& tgt_cov,
-    const Normal& tgt_normal) {
+    const Normal& tgt_normal, float gicp_min_eigenvalue = 1e-3f, float gicp_max_eigenvalue = 20.0f) {
     PointType src_world;
     transform::kernel::transform_point(src_pt, src_world, T_src);
     PointType tgt_world;
@@ -71,16 +71,16 @@ SYCL_EXTERNAL inline BinaryLinearizedKernelResult linearize_binary(
         transform::kernel::transform_covs(tgt_cov, tgt_cov_w, T_tgt);
         omega = covariance::kernel::inverse(tgt_cov_w);
     } else {  // GICP
-        // Mirror linearize_gicp (registration/factor.hpp): plane-normalize both
+        // Mirror linearize_gicp (registration/factor.hpp): regularize both
         // covariances before the Mahalanobis sum. Raw PCA covariances get
         // near-singular on planar surfaces; the unnormalized inverse then
         // amplifies rounding noise and the quadratic form r^T Omega r can go
         // (slightly) negative, whose sqrt poisons the robust error with NaN
         // (while the Hessian blocks stay finite).
         Covariance normalized_src_cov = src_cov;
-        covariance::kernel::update_covariance_plane(normalized_src_cov);
+        covariance::kernel::regularize_covariance_power(normalized_src_cov, gicp_min_eigenvalue, gicp_max_eigenvalue);
         Covariance normalized_tgt_cov = tgt_cov;
-        covariance::kernel::update_covariance_plane(normalized_tgt_cov);
+        covariance::kernel::regularize_covariance_power(normalized_tgt_cov, gicp_min_eigenvalue, gicp_max_eigenvalue);
 
         Covariance src_cov_w;
         transform::kernel::transform_covs(normalized_src_cov, src_cov_w, T_src);
@@ -294,6 +294,8 @@ private:
                 this->params_.rotation_constraint.robust.default_scale;
             const auto reg_type = this->params_.reg_type;
             const auto loss_type = this->params_.robust.type;
+            const float gicp_min_eigenvalue = this->params_.gicp.min_eigenvalue;
+            const float gicp_max_eigenvalue = this->params_.gicp.max_eigenvalue;
 
             auto sum_error = init_to_identity
                                  ? sycl::reduction(error_ptr, sycl::plus<float>(),
@@ -323,7 +325,8 @@ private:
                             squared_error = registration::kernel::calculate_geometry_error<
                                 registration::RegType::GICP>(
                                 T_rel_v, source_ptr[index], source_cov, target_ptr[target_idx],
-                                target_cov, target_normal, 1.0f, unused_genz_weight);
+                                target_cov, target_normal, 1.0f, unused_genz_weight, 0.2f,
+                                gicp_min_eigenvalue, gicp_max_eigenvalue);
                             break;
                         case registration::RegType::POINT_TO_POINT:
                             squared_error = registration::kernel::calculate_geometry_error<
@@ -415,6 +418,8 @@ private:
             const bool rotation_constraint_enable = this->params_.rotation_constraint.enable;
             const float rotation_constraint_weight = this->params_.rotation_constraint.weight;
             const float rotation_robust_scale = this->params_.rotation_constraint.robust.default_scale;
+            const float gicp_min_eigenvalue = this->params_.gicp.min_eigenvalue;
+            const float gicp_max_eigenvalue = this->params_.gicp.max_eigenvalue;
 
             detail::BinaryLinearizedStorage* dev_ptr = this->device_->device_ptr();
             auto sum_H00_0 = sycl::reduction(&dev_ptr->H00_0, sycl::plus<sycl::float16>(),
@@ -466,7 +471,8 @@ private:
 
                     const Normal tgt_normal = target_normal_ptr ? target_normal_ptr[tgt_idx] : Normal::Zero();
                     auto lin = linearize_binary<reg>(T_src_v, T_tgt_v, source_ptr[index], src_cov,
-                                                     target_ptr[tgt_idx], tgt_cov, tgt_normal);
+                                                     target_ptr[tgt_idx], tgt_cov, tgt_normal,
+                                                     gicp_min_eigenvalue, gicp_max_eigenvalue);
                     const float residual_norm =
                         registration::kernel::residual_norm_from_squared_error(lin.squared_error);
 

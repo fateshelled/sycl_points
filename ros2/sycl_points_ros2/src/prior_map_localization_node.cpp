@@ -749,6 +749,10 @@ private:
 
         params.genz.planarity_threshold =
             declare_parameter<double>("registration/genz/planarity_threshold", params.genz.planarity_threshold);
+        params.gicp.min_eigenvalue =
+            declare_parameter<double>("registration/gicp/min_eigenvalue", params.gicp.min_eigenvalue);
+        params.gicp.max_eigenvalue =
+            declare_parameter<double>("registration/gicp/max_eigenvalue", params.gicp.max_eigenvalue);
 
         params.optimization_method =
             OptimizationMethod_from_string(declare_parameter<std::string>("registration/optimization_method", "GN"));
@@ -779,7 +783,9 @@ private:
         if (params.max_correspondence_distance <= 0 || params.max_iterations < 1 || params.criteria.translation <= 0 ||
             params.criteria.rotation <= 0 || params.robust.default_scale <= 0 ||
             params.rotation_constraint.weight < 0 || params.rotation_constraint.robust.default_scale <= 0 ||
-            params.genz.planarity_threshold < 0 || params.genz.planarity_threshold > 1 || params.gn.lambda <= 0 ||
+            params.genz.planarity_threshold < 0 || params.genz.planarity_threshold > 1 ||
+            params.gicp.min_eigenvalue <= 0 || params.gicp.max_eigenvalue < params.gicp.min_eigenvalue ||
+            params.gn.lambda <= 0 ||
             params.lm.max_inner_iterations < 1 || params.lm.lambda_factor <= 1 || params.lm.init_lambda <= 0 ||
             params.lm.min_lambda <= 0 || params.lm.max_lambda < params.lm.min_lambda ||
             params.dogleg.min_trust_region_radius <= 0 ||
