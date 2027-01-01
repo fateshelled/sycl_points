@@ -110,10 +110,12 @@ SYCL_EXTERNAL inline void regularize_covariance_power(Covariance& cov, float min
 
     const float inv_max_ev = 1.0f / max_ev;
     const float u0 = std::clamp(eigenvalues(0) * inv_max_ev, 0.0f, 1.0f);
-    const float u1 = std::clamp(eigenvalues(1) * inv_max_ev, 0.0f, 1.0f);
-    const float span = max_eigenvalue - min_eigenvalue;
-    eigenvalues(0) = min_eigenvalue + span * u0 * u0;
-    eigenvalues(1) = min_eigenvalue + span * u1 * u1;
+    if (min_eigenvalue > 0.0f && max_eigenvalue > min_eigenvalue) {
+        eigenvalues(0) = min_eigenvalue * sycl::exp(sycl::log(max_eigenvalue / min_eigenvalue) * u0 * u0);
+    } else {
+        eigenvalues(0) = max_eigenvalue;
+    }
+    eigenvalues(1) = max_eigenvalue;
     eigenvalues(2) = max_eigenvalue;
 
     const auto diag = eigen_utils::as_diagonal<3>(eigenvalues);
