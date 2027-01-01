@@ -6,7 +6,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <iostream>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -98,6 +99,8 @@ public:
             (std::isfinite(params_.gravity_scale) && params_.gravity_scale > 0.0f) ? params_.gravity_scale
                                                                                     : kStandardGravityMps2;
         params_.gravity_scale = safe_gravity_scale;
+        params_.max_window_samples = std::max<size_t>(1, params_.max_window_samples);
+        params_.min_samples = std::min(std::max<size_t>(1, params_.min_samples), params_.max_window_samples);
 
         if (configured_mode_ == AccelUnitMode::AUTO) {
             resolved_ = false;
@@ -131,13 +134,14 @@ public:
             return false;
         }
 
-        const size_t max_window = std::max<size_t>(1, params_.max_window_samples);
+        const size_t max_window = params_.max_window_samples;
         if (norms_.size() >= max_window) {
             norms_.erase(norms_.begin());
         }
         norms_.push_back(norm);
+        ++observed_samples_;
 
-        const size_t min_samples = std::max<size_t>(1, params_.min_samples);
+        const size_t min_samples = params_.min_samples;
         if (norms_.size() < min_samples) {
             return false;
         }
@@ -151,14 +155,14 @@ public:
                 *std::max_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(mid));
             median_norm = 0.5f * (lower_max + median_norm);
         }
+        has_median_norm_ = true;
+        last_median_norm_ = median_norm;
 
         if (median_norm >= params_.g_unit_min_norm && median_norm <= params_.g_unit_max_norm) {
             resolved_mode_ = AccelUnitMode::G;
             resolved_scale_ = params_.gravity_scale;
             resolved_ = true;
             norms_.clear();
-            std::cout << "[IMU] auto-detected accel_unit: G (median |a|=" << median_norm
-                      << " -> accel_scale=" << resolved_scale_ << ")" << std::endl;
             return true;
         }
         if (median_norm >= params_.m_s2_min_norm) {
@@ -166,8 +170,6 @@ public:
             resolved_scale_ = 1.0f;
             resolved_ = true;
             norms_.clear();
-            std::cout << "[IMU] auto-detected accel_unit: m_s2 (median |a|=" << median_norm
-                      << " -> accel_scale=1.0)" << std::endl;
             return true;
         }
         return false;
@@ -177,6 +179,20 @@ public:
     bool is_resolved() const { return resolved_; }
     float scale() const { return resolved_scale_; }
     AccelUnitMode resolved_mode() const { return resolved_mode_; }
+    size_t observed_samples() const { return observed_samples_; }
+    size_t min_samples() const { return params_.min_samples; }
+    bool has_median_norm() const { return has_median_norm_; }
+    float last_median_norm() const { return last_median_norm_; }
+
+    /// @brief Format a concise status summary for waiting/diagnostic logs.
+    std::string diagnostic_summary() const {
+        std::ostringstream oss;
+        oss << "samples=" << observed_samples_ << "/" << params_.min_samples;
+        if (has_median_norm_) {
+            oss << std::fixed << std::setprecision(3) << ", median_|a|=" << last_median_norm_;
+        }
+        return oss.str();
+    }
 
 private:
     AccelUnitMode configured_mode_ = AccelUnitMode::M_S2;
@@ -184,6 +200,9 @@ private:
     AccelUnitAutoDetectParams params_;
     bool resolved_ = true;
     float resolved_scale_ = 1.0f;
+    size_t observed_samples_ = 0;
+    bool has_median_norm_ = false;
+    float last_median_norm_ = 0.0f;
     std::vector<float> norms_;
 };
 

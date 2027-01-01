@@ -129,8 +129,10 @@ public:
         this->error_message_.clear();
         this->last_input_deskew_succeeded_ = !this->is_imu_deskew_enabled();
 
-        if (this->params_.imu.enable && !this->sync_detected_accel_scale() && this->is_first_frame_) {
-            this->error_message_ = "initial_alignment: waiting for IMU accel_unit auto-detection";
+        std::string accel_unit_diag;
+        if (this->params_.imu.enable && !this->sync_detected_accel_scale(&accel_unit_diag) && this->is_first_frame_) {
+            this->error_message_ =
+                "initial_alignment: waiting for IMU accel_unit auto-detection (" + accel_unit_diag + ")";
             return ResultType::waiting_initial_alignment;
         }
 
@@ -508,13 +510,22 @@ private:
         }
     }
 
-    bool sync_detected_accel_scale() {
+    bool sync_detected_accel_scale(std::string* waiting_detail = nullptr) {
         bool resolved = false;
         float detected_scale = 1.0f;
+        imu::AccelUnitMode detected_mode = imu::AccelUnitMode::M_S2;
+        bool has_median = false;
+        float detected_median = 0.0f;
         {
             std::lock_guard<std::mutex> lock(imu_mutex_);
             resolved = this->accel_unit_detector_.is_resolved();
             detected_scale = this->accel_unit_detector_.scale();
+            detected_mode = this->accel_unit_detector_.resolved_mode();
+            has_median = this->accel_unit_detector_.has_median_norm();
+            detected_median = this->accel_unit_detector_.last_median_norm();
+            if (!resolved && waiting_detail != nullptr) {
+                *waiting_detail = this->accel_unit_detector_.diagnostic_summary();
+            }
         }
         if (resolved && !this->accel_scale_synced_) {
             this->params_.imu.preintegration.accel_scale = detected_scale;
@@ -528,6 +539,11 @@ private:
                 this->alignment_coordinator_->set_accel_scale(detected_scale);
             }
             this->accel_scale_synced_ = true;
+            if (this->params_.imu.accel_unit_mode == imu::AccelUnitMode::AUTO) {
+                std::cout << "[IMU] auto-detected accel_unit: " << imu::to_string(detected_mode)
+                          << " (median |a|=" << (has_median ? std::to_string(detected_median) : "n/a")
+                          << " -> accel_scale=" << detected_scale << ")" << std::endl;
+            }
         }
         return resolved || this->params_.imu.accel_unit_mode != imu::AccelUnitMode::AUTO;
     }
@@ -556,8 +572,11 @@ private:
     void preprocess(const PointCloudShared::Ptr scan) {
         if (this->is_imu_deskew_enabled()) {
             auto imu_buf_snapshot = this->get_imu_buffer();
-            this->last_input_deskew_succeeded_ =
-                this->pc_processor_->deskew_with_imu(*scan, *scan, imu_buf_snapshot, this->odom_);
+            const Eigen::Vector3f velocity_world =
+                this->is_first_frame_ ? this->initial_velocity_world_
+                                      : (this->prev_odom_.rotation() * this->linear_velocity_);
+            this->last_input_deskew_succeeded_ = this->pc_processor_->deskew_with_imu(
+                *scan, *scan, imu_buf_snapshot, this->odom_, this->imu_bias_, velocity_world);
         }
         this->pc_processor_->prefilter(*scan, *this->preprocessed_pc_);
     }

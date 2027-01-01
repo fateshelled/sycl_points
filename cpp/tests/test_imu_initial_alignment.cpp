@@ -304,6 +304,21 @@ TEST(ImuInitialAlignment, MotionCheckerClassifiesStationaryMovingAndDegenerateCl
         EXPECT_EQ(h1.status, imu::LiDARMotionStatus::moving);
         EXPECT_TRUE(h1.has_velocity);
         EXPECT_GT(h1.delta_translation_m, cfg.moving_max_translation_m);
+        EXPECT_NEAR(h1.velocity_lidar.x(), 2.0f, 0.3f);
+        EXPECT_NEAR(h1.velocity_lidar.y(), 0.0f, 0.3f);
+        EXPECT_NEAR(h1.velocity_lidar.z(), 0.0f, 0.3f);
+    }
+
+    // Stationary room clouds routed through random_sampling (cloud size > max_sample_points).
+    {
+        auto sampled_cfg = cfg;
+        sampled_cfg.max_sample_points = 128;
+        sycl_points::pipeline::detail::InitialAlignmentMotionChecker checker(queue, processor, sampled_cfg, 0.5f);
+        auto cloud = make_structured_room_cloud(queue);
+        ASSERT_GT(cloud->size(), sampled_cfg.max_sample_points);
+        checker.update(*cloud, 0.0, /*evaluate_motion=*/false, /*estimate_velocity=*/false);
+        const auto h1 = checker.update(*cloud, 0.2, /*evaluate_motion=*/true, /*estimate_velocity=*/false);
+        EXPECT_EQ(h1.status, imu::LiDARMotionStatus::stationary);
     }
 
     // Degenerate single-plane cloud should be inconclusive (not stationary).
@@ -383,6 +398,10 @@ TEST(ImuInitialAlignment, LioLoAndGraphPipelinesCompleteAdaptiveAlignment) {
         p.device.vendor = "default";
         p.device.type = "";
         p.imu.enable = true;
+        p.imu.preintegration.gyro_noise_density = 1e-2f;
+        p.imu.preintegration.accel_noise_density = 1e-1f;
+        p.imu.preintegration.gyro_bias_rw_density = 1e-4f;
+        p.imu.preintegration.accel_bias_rw_density = 1e-3f;
         p.imu.initial_alignment.enable = true;
         p.imu.initial_alignment.required_duration_sec = 0.5f;
         p.imu.initial_alignment.lidar_motion_check.enable = true;
@@ -468,7 +487,7 @@ TEST(ImuInitialAlignment, AccelUnitDetectorDetectsGAndMps2WithMedianRobustness) 
         EXPECT_FLOAT_EQ(det.scale(), 1.0f);
     }
 
-    // Ambiguous mid-band norms keep detector undecided.
+    // Ambiguous mid-band norms keep detector undecided and expose diagnostics.
     {
         imu::AccelUnitAutoDetectParams cfg;
         cfg.min_samples = 5;
@@ -477,6 +496,24 @@ TEST(ImuInitialAlignment, AccelUnitDetectorDetectsGAndMps2WithMedianRobustness) 
             EXPECT_FALSE(det.observe(Eigen::Vector3f(0.0f, 0.0f, 4.0f)));
         }
         EXPECT_FALSE(det.is_resolved());
+        EXPECT_TRUE(det.has_median_norm());
+        EXPECT_NEAR(det.last_median_norm(), 4.0f, 1e-3f);
+        EXPECT_NE(det.diagnostic_summary().find("median_|a|="), std::string::npos);
+    }
+
+    // min_samples > max_window_samples is clamped so detection can still resolve.
+    {
+        imu::AccelUnitAutoDetectParams cfg;
+        cfg.min_samples = 16;
+        cfg.max_window_samples = 5;
+        imu::AccelUnitDetector det(imu::AccelUnitMode::AUTO, 1.0f, cfg);
+        EXPECT_EQ(det.min_samples(), 5u);
+        for (int i = 0; i < 4; ++i) {
+            EXPECT_FALSE(det.observe(Eigen::Vector3f(0.0f, 0.0f, 9.81f)));
+        }
+        EXPECT_TRUE(det.observe(Eigen::Vector3f(0.0f, 0.0f, 9.81f)));
+        EXPECT_TRUE(det.is_resolved());
+        EXPECT_EQ(det.resolved_mode(), imu::AccelUnitMode::M_S2);
     }
 }
 
@@ -557,6 +594,10 @@ TEST(ImuInitialAlignment, PipelinesAutoDetectGUnitImuBeforeInitialAlignment) {
         p.device.vendor = "default";
         p.device.type = "";
         p.imu.enable = true;
+        p.imu.preintegration.gyro_noise_density = 1e-2f;
+        p.imu.preintegration.accel_noise_density = 1e-1f;
+        p.imu.preintegration.gyro_bias_rw_density = 1e-4f;
+        p.imu.preintegration.accel_bias_rw_density = 1e-3f;
         p.imu.accel_unit_mode = imu::AccelUnitMode::AUTO;
         p.imu.preintegration.accel_scale = 1.0f;
         p.imu.initial_alignment.enable = true;
