@@ -21,6 +21,7 @@
 #include "sycl_points/algorithms/knn/kdtree.hpp"
 #include "sycl_points/algorithms/registration/registration_params.hpp"
 #include "sycl_points/pipeline/lidar_odometry_params.hpp"
+#include "sycl_points/pipeline/detail/initial_alignment_coordinator.hpp"
 #include "sycl_points/pipeline/detail/keyframe_imu_history.hpp"
 #include "sycl_points/pipeline/pointcloud_processing.hpp"
 #include "sycl_points/pipeline/submapping.hpp"
@@ -149,6 +150,9 @@ public:
         std::lock_guard<std::mutex> lock(imu_mutex_);
         if (!meas.accel.allFinite() || !meas.gyro.allFinite()) return;
         if (!this->imu_buffer_.empty() && meas.timestamp <= this->imu_buffer_.back().timestamp) return;
+        if (!this->accel_unit_detector_.is_resolved()) {
+            this->accel_unit_detector_.observe(meas.accel);
+        }
         this->imu_buffer_.push_back(meas);
         while (meas.timestamp - this->imu_buffer_.front().timestamp >
                this->params_.imu.buffer_duration_sec) {
@@ -207,9 +211,17 @@ public:
         if (this->fatal_submap_error_.load()) return ResultType::error;
         this->error_message_.clear();
 
-        if (this->is_first_frame_ && this->alignment_estimator_ && this->alignment_estimator_->enabled() &&
-            !this->alignment_estimator_->is_done()) {
-            const auto out = this->alignment_estimator_->try_align(timestamp, this->get_imu_buffer(), this->imu_bias_);
+        std::string accel_unit_diag;
+        if (!this->sync_detected_accel_scale(&accel_unit_diag) && this->is_first_frame_) {
+            this->error_message_ =
+                "initial_alignment: waiting for IMU accel_unit auto-detection (" + accel_unit_diag + ")";
+            return ResultType::waiting_initial_alignment;
+        }
+
+        if (this->is_first_frame_ && this->alignment_coordinator_ && this->alignment_coordinator_->enabled() &&
+            !this->alignment_coordinator_->is_done()) {
+            const auto out =
+                this->alignment_coordinator_->process(scan, timestamp, this->get_imu_buffer(), this->imu_bias_);
             if (out.status != imu::InitialAlignmentEstimator::Status::success) {
                 this->error_message_ = std::string("initial_alignment: ") + out.error_message;
                 return ResultType::waiting_initial_alignment;
@@ -296,16 +308,18 @@ public:
                 auto root_knn = algorithms::knn::KDTree::build(*this->queue_ptr_, *root_cloud);
                 algorithms::graph::NodeState root_state;
                 root_state.pose = this->odom_;
-                root_state.velocity = Eigen::Vector3f::Zero();
+                root_state.velocity = this->initial_velocity_world_;
                 root_state.accel_bias = this->imu_bias_.accel_bias;
                 root_state.gyro_bias = this->imu_bias_.gyro_bias;
                 algorithms::graph::GraphOptimization::ImuEdgeContext root_prior;
+                // Keep root_prior_sigma_pose tight to fix the 6-DOF world gauge.
                 root_prior.root_prior_sigma_pose = this->params_.graph.lio.root_prior_sigma_pose;
-                root_prior.nav_prior_sigma_velocity = this->params_.graph.lio.root_prior_sigma_velocity;
+                root_prior.nav_prior_sigma_velocity =
+                    std::max(this->params_.graph.lio.root_prior_sigma_velocity, this->initial_velocity_sigma_);
                 root_prior.nav_prior_sigma_accel_bias =
-                    this->params_.graph.lio.root_prior_sigma_accel_bias;
+                    std::max(this->params_.graph.lio.root_prior_sigma_accel_bias, this->initial_accel_bias_sigma_);
                 root_prior.nav_prior_sigma_gyro_bias =
-                    this->params_.graph.lio.root_prior_sigma_gyro_bias;
+                    std::max(this->params_.graph.lio.root_prior_sigma_gyro_bias, this->initial_gyro_bias_sigma_);
 
                 decltype(keyframe_poses_) bootstrap_poses;
                 bootstrap_poses.push_back(root_state.pose);
@@ -614,7 +628,13 @@ private:
     algorithms::graph::NodeState nav_state_;
     std::atomic<double> state_timestamp_{-1.0};
     std::atomic<double> imu_buffer_pin_start_{-1.0};
-    imu::InitialAlignmentEstimator::Ptr alignment_estimator_ = nullptr;
+    imu::AccelUnitDetector accel_unit_detector_;
+    bool accel_scale_synced_ = true;
+    pipeline::detail::InitialAlignmentCoordinator::Ptr alignment_coordinator_ = nullptr;
+    Eigen::Vector3f initial_velocity_world_ = Eigen::Vector3f::Zero();
+    float initial_velocity_sigma_ = 0.0f;
+    float initial_gyro_bias_sigma_ = 0.0f;
+    float initial_accel_bias_sigma_ = 0.0f;
     std::deque<imu::IMUMeasurement> imu_buffer_;
     mutable std::mutex imu_mutex_;
     std::vector<imu::IMUMeasurement> imu_batch_;
@@ -825,6 +845,16 @@ private:
 
         this->clear_total_processing_times();
         this->imu_bias_ = this->params_.imu.bias;
+        this->accel_unit_detector_ = imu::AccelUnitDetector(
+            this->params_.imu.accel_unit_mode, this->params_.imu.preintegration.accel_scale,
+            this->params_.imu.accel_unit_auto_detect);
+        this->accel_scale_synced_ = this->accel_unit_detector_.is_resolved();
+        if (this->accel_unit_detector_.is_resolved()) {
+            this->params_.imu.preintegration.accel_scale = this->accel_unit_detector_.scale();
+            if (this->pc_processor_) {
+                this->pc_processor_->set_imu_accel_scale(this->accel_unit_detector_.scale());
+            }
+        }
         const Eigen::Matrix3f R_world_imu =
             this->params_.pose.initial.rotation() * this->params_.imu.T_imu_to_lidar.rotation();
         // Prediction preintegration is rebuilt from the committed navigation
@@ -836,11 +866,53 @@ private:
         this->imu_edge_preintegration_ = std::make_shared<imu::IMUPreintegration>(this->params_.imu.preintegration);
         this->imu_edge_preintegration_->reset(this->imu_bias_, Eigen::Matrix<float, 15, 15>::Zero(), R_world_imu);
         this->imu_edge_source_id_ = algorithms::graph::INVALID_NODE_ID;
-        this->alignment_estimator_ = std::make_shared<imu::InitialAlignmentEstimator>(
-            this->params_.imu.initial_alignment, this->params_.imu.preintegration.gravity,
-            this->params_.imu.T_imu_to_lidar, this->params_.imu.preintegration.accel_scale);
+        this->alignment_coordinator_ = std::make_shared<pipeline::detail::InitialAlignmentCoordinator>(
+            *this->queue_ptr_, this->pc_processor_, this->params_.imu.initial_alignment,
+            this->params_.imu.preintegration.gravity, this->params_.imu.T_imu_to_lidar,
+            this->params_.imu.preintegration.accel_scale);
         this->reg_result_ = std::make_shared<algorithms::registration::RegistrationResult>();
 
+    }
+
+    bool sync_detected_accel_scale(std::string* waiting_detail = nullptr) {
+        bool resolved = false;
+        float detected_scale = 1.0f;
+        imu::AccelUnitMode detected_mode = imu::AccelUnitMode::M_S2;
+        bool has_median = false;
+        float detected_median = 0.0f;
+        {
+            std::lock_guard<std::mutex> lock(imu_mutex_);
+            resolved = this->accel_unit_detector_.is_resolved();
+            detected_scale = this->accel_unit_detector_.scale();
+            detected_mode = this->accel_unit_detector_.resolved_mode();
+            has_median = this->accel_unit_detector_.has_median_norm();
+            detected_median = this->accel_unit_detector_.last_median_norm();
+            if (!resolved && waiting_detail != nullptr) {
+                *waiting_detail = this->accel_unit_detector_.diagnostic_summary();
+            }
+        }
+        if (resolved && !this->accel_scale_synced_) {
+            this->params_.imu.preintegration.accel_scale = detected_scale;
+            if (this->imu_preintegration_) {
+                this->imu_preintegration_->set_accel_scale(detected_scale);
+            }
+            if (this->imu_edge_preintegration_) {
+                this->imu_edge_preintegration_->set_accel_scale(detected_scale);
+            }
+            if (this->pc_processor_) {
+                this->pc_processor_->set_imu_accel_scale(detected_scale);
+            }
+            if (this->alignment_coordinator_) {
+                this->alignment_coordinator_->set_accel_scale(detected_scale);
+            }
+            this->accel_scale_synced_ = true;
+            if (this->params_.imu.accel_unit_mode == imu::AccelUnitMode::AUTO) {
+                std::cout << "[IMU] auto-detected accel_unit: " << imu::to_string(detected_mode)
+                          << " (median |a|=" << (has_median ? std::to_string(detected_median) : "n/a")
+                          << " -> accel_scale=" << detected_scale << ")" << std::endl;
+            }
+        }
+        return resolved || this->params_.imu.accel_unit_mode != imu::AccelUnitMode::AUTO;
     }
 
     void apply_initial_alignment(const imu::InitialAlignmentEstimator::Output& out) {
@@ -849,7 +921,17 @@ private:
             Eigen::AngleAxisf(yaw_user, Eigen::Vector3f::UnitZ()).toRotationMatrix() * out.R_gravity_lidar;
         this->odom_.linear() = R_odom_lidar;
         this->prev_odom_.linear() = R_odom_lidar;
-        this->imu_bias_.gyro_bias = out.gyro_bias;
+        if (out.gyro_bias_estimated) {
+            this->imu_bias_.gyro_bias = out.gyro_bias;
+        }
+        if (out.has_initial_velocity) {
+            this->initial_velocity_world_ = R_odom_lidar * out.initial_velocity_lidar;
+        } else {
+            this->initial_velocity_world_.setZero();
+        }
+        this->initial_velocity_sigma_ = out.velocity_sigma;
+        this->initial_gyro_bias_sigma_ = out.gyro_bias_sigma;
+        this->initial_accel_bias_sigma_ = out.accel_bias_sigma;
     }
 
     void preprocess(const PointCloudShared::Ptr scan) {
@@ -858,7 +940,7 @@ private:
             algorithms::deskew::IMUDeskewStatus status;
             const imu::IMUBias bias = this->is_first_frame_ ? this->imu_bias_ : this->current_bias();
             const Eigen::Vector3f velocity =
-                this->is_first_frame_ ? Eigen::Vector3f::Zero() : this->nav_state_.velocity;
+                this->is_first_frame_ ? this->initial_velocity_world_ : this->nav_state_.velocity;
             if (!this->pc_processor_->deskew_with_imu(*scan, *scan, imu_buf_snapshot, this->odom_,
                                                        bias, velocity, &status)) {
                 throw std::runtime_error("IMU deskew requires complete timestamped IMU coverage");

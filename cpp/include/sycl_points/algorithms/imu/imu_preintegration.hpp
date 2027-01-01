@@ -221,6 +221,13 @@ public:
         step_count_ = 0;
     }
 
+    /// @brief Update the raw accelerometer scale factor (e.g. after auto-detection).
+    void set_accel_scale(float accel_scale) {
+        if (std::isfinite(accel_scale) && accel_scale > 0.0f) {
+            params_.accel_scale = accel_scale;
+        }
+    }
+
     /// @brief Feed one IMU sample.  Integration starts after the second call.
     ///        Out-of-order or duplicate samples (non-increasing timestamp) are silently dropped
     ///        without corrupting the previous measurement used for midpoint integration.

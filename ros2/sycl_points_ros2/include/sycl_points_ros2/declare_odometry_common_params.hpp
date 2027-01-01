@@ -272,12 +272,12 @@ inline pipeline::odometry::CommonParameters declare_odometry_common_parameters(r
             params.imu.T_imu_to_lidar.matrix().block<3, 3>(0, 0) = quat.normalized().matrix();
         }
 
-        // IMU acceleration unit: "m_s2" (default) or "G" (1G = 9.80665 m/s^2)
+        // IMU acceleration unit: "auto" (detect from median |a|), "m_s2", or "G" (1G = 9.80665 m/s^2)
         {
-            std::string accel_unit = node->declare_parameter<std::string>("imu/accel_unit", "m_s2");
-            std::transform(accel_unit.begin(), accel_unit.end(), accel_unit.begin(),
-                           [](unsigned char c) { return std::toupper(c); });
-            params.imu.preintegration.accel_scale = (accel_unit == "G") ? 9.80665f : 1.0f;
+            const std::string accel_unit = node->declare_parameter<std::string>("imu/accel_unit", "m_s2");
+            params.imu.accel_unit_mode = imu::accel_unit_mode_from_string(accel_unit);
+            params.imu.preintegration.accel_scale =
+                (params.imu.accel_unit_mode == imu::AccelUnitMode::G) ? imu::kStandardGravityMps2 : 1.0f;
         }
 
         // Gravity vector in world frame [m/s^2]
@@ -322,17 +322,13 @@ inline pipeline::odometry::CommonParameters declare_odometry_common_parameters(r
         params.imu.deskew.gyro_only =
             node->declare_parameter<bool>("imu/deskew/gyro_only", params.imu.deskew.gyro_only);
 
-        // Stationary-IMU initial roll/pitch alignment
+        // Adaptive IMU initial roll/pitch alignment
         params.imu.initial_alignment.enable =
             node->declare_parameter<bool>("imu/initial_alignment/enable", params.imu.initial_alignment.enable);
         params.imu.initial_alignment.required_duration_sec = static_cast<float>(node->declare_parameter<double>(
             "imu/initial_alignment/required_duration_sec", params.imu.initial_alignment.required_duration_sec));
-        params.imu.initial_alignment.max_gyro_std = static_cast<float>(node->declare_parameter<double>(
-            "imu/initial_alignment/max_gyro_std", params.imu.initial_alignment.max_gyro_std));
-        params.imu.initial_alignment.max_accel_std = static_cast<float>(node->declare_parameter<double>(
-            "imu/initial_alignment/max_accel_std", params.imu.initial_alignment.max_accel_std));
-        params.imu.initial_alignment.max_accel_norm_error = static_cast<float>(node->declare_parameter<double>(
-            "imu/initial_alignment/max_accel_norm_error", params.imu.initial_alignment.max_accel_norm_error));
+        params.imu.initial_alignment.lidar_motion_check.enable = node->declare_parameter<bool>(
+            "imu/initial_alignment/use_lidar_motion_check", params.imu.initial_alignment.lidar_motion_check.enable);
         params.imu.initial_alignment.estimate_gyro_bias = node->declare_parameter<bool>(
             "imu/initial_alignment/estimate_gyro_bias", params.imu.initial_alignment.estimate_gyro_bias);
         params.imu.initial_alignment.max_wait_sec = static_cast<float>(node->declare_parameter<double>(

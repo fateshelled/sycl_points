@@ -957,7 +957,6 @@ TEST(LioRegistration, InitialAlignmentAppliesAccelScaleForGUnits) {
     const Eigen::Vector3f gravity_world(0.0f, 0.0f, -9.80665f);
     imu::InitialAlignmentParams params;
     params.required_duration_sec = 0.5f;
-    params.max_accel_norm_error = 0.5f;
 
     const auto fail_unscaled =
         imu::estimate_initial_alignment(buffer, gravity_world, params, imu::IMUBias{}, false, 1.0f);
