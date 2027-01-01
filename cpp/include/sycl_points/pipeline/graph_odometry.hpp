@@ -150,6 +150,9 @@ public:
         std::lock_guard<std::mutex> lock(imu_mutex_);
         if (!meas.accel.allFinite() || !meas.gyro.allFinite()) return;
         if (!this->imu_buffer_.empty() && meas.timestamp <= this->imu_buffer_.back().timestamp) return;
+        if (!this->accel_unit_detector_.is_resolved()) {
+            this->accel_unit_detector_.observe(meas.accel);
+        }
         this->imu_buffer_.push_back(meas);
         while (meas.timestamp - this->imu_buffer_.front().timestamp >
                this->params_.imu.buffer_duration_sec) {
@@ -207,6 +210,11 @@ public:
     ResultType process(const PointCloudShared::Ptr scan, double timestamp) {
         if (this->fatal_submap_error_.load()) return ResultType::error;
         this->error_message_.clear();
+
+        if (!this->sync_detected_accel_scale() && this->is_first_frame_) {
+            this->error_message_ = "initial_alignment: waiting for IMU accel_unit auto-detection";
+            return ResultType::waiting_initial_alignment;
+        }
 
         if (this->is_first_frame_ && this->alignment_coordinator_ && this->alignment_coordinator_->enabled() &&
             !this->alignment_coordinator_->is_done()) {
@@ -618,6 +626,8 @@ private:
     algorithms::graph::NodeState nav_state_;
     std::atomic<double> state_timestamp_{-1.0};
     std::atomic<double> imu_buffer_pin_start_{-1.0};
+    imu::AccelUnitDetector accel_unit_detector_;
+    bool accel_scale_synced_ = true;
     pipeline::detail::InitialAlignmentCoordinator::Ptr alignment_coordinator_ = nullptr;
     Eigen::Vector3f initial_velocity_world_ = Eigen::Vector3f::Zero();
     float initial_velocity_sigma_ = 0.0f;
@@ -833,6 +843,16 @@ private:
 
         this->clear_total_processing_times();
         this->imu_bias_ = this->params_.imu.bias;
+        this->accel_unit_detector_ = imu::AccelUnitDetector(
+            this->params_.imu.accel_unit_mode, this->params_.imu.preintegration.accel_scale,
+            this->params_.imu.accel_unit_auto_detect);
+        this->accel_scale_synced_ = this->accel_unit_detector_.is_resolved();
+        if (this->accel_unit_detector_.is_resolved()) {
+            this->params_.imu.preintegration.accel_scale = this->accel_unit_detector_.scale();
+            if (this->pc_processor_) {
+                this->pc_processor_->set_imu_accel_scale(this->accel_unit_detector_.scale());
+            }
+        }
         const Eigen::Matrix3f R_world_imu =
             this->params_.pose.initial.rotation() * this->params_.imu.T_imu_to_lidar.rotation();
         // Prediction preintegration is rebuilt from the committed navigation
@@ -850,6 +870,33 @@ private:
             this->params_.imu.preintegration.accel_scale);
         this->reg_result_ = std::make_shared<algorithms::registration::RegistrationResult>();
 
+    }
+
+    bool sync_detected_accel_scale() {
+        bool resolved = false;
+        float detected_scale = 1.0f;
+        {
+            std::lock_guard<std::mutex> lock(imu_mutex_);
+            resolved = this->accel_unit_detector_.is_resolved();
+            detected_scale = this->accel_unit_detector_.scale();
+        }
+        if (resolved && !this->accel_scale_synced_) {
+            this->params_.imu.preintegration.accel_scale = detected_scale;
+            if (this->imu_preintegration_) {
+                this->imu_preintegration_->set_accel_scale(detected_scale);
+            }
+            if (this->imu_edge_preintegration_) {
+                this->imu_edge_preintegration_->set_accel_scale(detected_scale);
+            }
+            if (this->pc_processor_) {
+                this->pc_processor_->set_imu_accel_scale(detected_scale);
+            }
+            if (this->alignment_coordinator_) {
+                this->alignment_coordinator_->set_accel_scale(detected_scale);
+            }
+            this->accel_scale_synced_ = true;
+        }
+        return resolved || this->params_.imu.accel_unit_mode != imu::AccelUnitMode::AUTO;
     }
 
     void apply_initial_alignment(const imu::InitialAlignmentEstimator::Output& out) {

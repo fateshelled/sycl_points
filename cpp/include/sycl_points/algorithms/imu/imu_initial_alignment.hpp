@@ -735,6 +735,13 @@ public:
     bool enabled() const { return this->params_.enable; }
     bool is_done() const { return this->done_; }
 
+    /// @brief Update the raw accelerometer scale factor (e.g. after auto-detection).
+    void set_accel_scale(float accel_scale) {
+        if (std::isfinite(accel_scale) && accel_scale > 0.0f) {
+            this->accel_scale_ = accel_scale;
+        }
+    }
+
     /// @brief Return true once the soft-start timeout has elapsed for @p scan_timestamp.
     bool is_timeout_reached(double scan_timestamp) const {
         if (this->alignment_start_timestamp_ < 0.0 || this->params_.max_wait_sec <= 0.0f) {

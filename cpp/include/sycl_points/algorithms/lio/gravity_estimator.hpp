@@ -37,6 +37,13 @@ public:
     /// @brief Reset the sliding window.
     void clear() { this->frames_.clear(); }
 
+    /// @brief Update the raw accelerometer scale factor (e.g. after auto-detection).
+    void set_accel_scale(float accel_scale) {
+        if (std::isfinite(accel_scale) && accel_scale > 0.0f) {
+            this->accel_scale_ = static_cast<double>(accel_scale);
+        }
+    }
+
     /// @brief Number of frame nodes currently stored in the window.
     size_t size() const { return this->frames_.size(); }
 

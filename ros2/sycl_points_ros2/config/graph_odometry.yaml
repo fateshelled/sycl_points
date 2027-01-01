@@ -54,7 +54,7 @@
     # LIO. The LiDAR-only graph mode was removed; a node started with
     # imu/enable=false fails fast.
     imu/enable: true
-    imu/accel_unit: "m_s2"              # IMU acceleration unit: "m_s2" (m/s^2) or "G" (1G = 9.80665 m/s^2). Use "G" for Livox built-in IMU.
+    imu/accel_unit: "auto"              # IMU acceleration unit: "auto" (detect m/s^2 vs G), "m_s2", or "G" (1G = 9.80665 m/s^2).
     imu/buffer_duration_sec: 2.0        # IMU buffering duration
     imu/deskew/enable: true             # IMU-based pre-processing deskew
     imu/deskew/gyro_only: false         # If true, use rotation only and omit accelerometer/velocity translation

@@ -108,6 +108,9 @@ public:
         }
 
         // Add to buffer and trim entries older than buffer_duration_sec
+        if (!this->accel_unit_detector_.is_resolved()) {
+            this->accel_unit_detector_.observe(meas.accel);
+        }
         const double latest_timestamp = meas.timestamp;
         this->imu_buffer_.push_back(meas);
         while (latest_timestamp - this->imu_buffer_.front().timestamp > this->params_.imu.buffer_duration_sec) {
@@ -125,6 +128,11 @@ public:
     ResultType process(const PointCloudShared::Ptr scan, double timestamp) {
         this->error_message_.clear();
         this->last_input_deskew_succeeded_ = !this->is_imu_deskew_enabled();
+
+        if (this->params_.imu.enable && !this->sync_detected_accel_scale() && this->is_first_frame_) {
+            this->error_message_ = "initial_alignment: waiting for IMU accel_unit auto-detection";
+            return ResultType::waiting_initial_alignment;
+        }
 
         // Adaptive initial roll/pitch alignment (IMU ANOVA + optional LiDAR motion check).
         // Runs once before the first scan is accepted as the reference frame.
@@ -347,6 +355,8 @@ private:
     /// Subsequent IMU processing (preintegration reset, motion prediction, velocity corrector)
     /// reads this member rather than params_.imu.bias so params remain immutable at runtime.
     imu::IMUBias imu_bias_;
+    imu::AccelUnitDetector accel_unit_detector_;
+    bool accel_scale_synced_ = true;
     detail::InitialAlignmentCoordinator::Ptr alignment_coordinator_ = nullptr;
     Eigen::Vector3f initial_velocity_world_ = Eigen::Vector3f::Zero();
     std::deque<imu::IMUMeasurement> imu_buffer_;
@@ -467,6 +477,16 @@ private:
 
         // Held IMU bias (mutated by initial alignment; default = configured bias)
         this->imu_bias_ = this->params_.imu.bias;
+        this->accel_unit_detector_ = imu::AccelUnitDetector(
+            this->params_.imu.accel_unit_mode, this->params_.imu.preintegration.accel_scale,
+            this->params_.imu.accel_unit_auto_detect);
+        this->accel_scale_synced_ = this->accel_unit_detector_.is_resolved();
+        if (this->accel_unit_detector_.is_resolved()) {
+            this->params_.imu.preintegration.accel_scale = this->accel_unit_detector_.scale();
+            if (this->pc_processor_) {
+                this->pc_processor_->set_imu_accel_scale(this->accel_unit_detector_.scale());
+            }
+        }
 
         // IMU preintegration (optional).
         // R_world_imu is the IMU's rotation in the odom (world) frame at startup.
@@ -486,6 +506,30 @@ private:
                 this->params_.imu.preintegration.gravity, this->params_.imu.T_imu_to_lidar,
                 this->params_.imu.preintegration.accel_scale);
         }
+    }
+
+    bool sync_detected_accel_scale() {
+        bool resolved = false;
+        float detected_scale = 1.0f;
+        {
+            std::lock_guard<std::mutex> lock(imu_mutex_);
+            resolved = this->accel_unit_detector_.is_resolved();
+            detected_scale = this->accel_unit_detector_.scale();
+        }
+        if (resolved && !this->accel_scale_synced_) {
+            this->params_.imu.preintegration.accel_scale = detected_scale;
+            if (this->imu_preintegration_) {
+                this->imu_preintegration_->set_accel_scale(detected_scale);
+            }
+            if (this->pc_processor_) {
+                this->pc_processor_->set_imu_accel_scale(detected_scale);
+            }
+            if (this->alignment_coordinator_) {
+                this->alignment_coordinator_->set_accel_scale(detected_scale);
+            }
+            this->accel_scale_synced_ = true;
+        }
+        return resolved || this->params_.imu.accel_unit_mode != imu::AccelUnitMode::AUTO;
     }
 
     /// @brief Apply a successful alignment result to the LO state.

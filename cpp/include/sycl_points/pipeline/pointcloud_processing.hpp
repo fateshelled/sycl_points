@@ -61,6 +61,13 @@ public:
         this->preprocess_filter_->random_sampling(src, dst, num);
     }
 
+    /// @brief Update the raw accelerometer scale factor used by IMU deskew.
+    void set_imu_accel_scale(float accel_scale) {
+        if (std::isfinite(accel_scale) && accel_scale > 0.0f) {
+            this->imu_params_.preintegration.accel_scale = accel_scale;
+        }
+    }
+
     /// @brief Build a KDTree from scan. Must be called before compute_covariances() and refine_filter().
     ProcessingContext prepare_context(const PointCloudShared& scan) const {
         ProcessingContext ctx;

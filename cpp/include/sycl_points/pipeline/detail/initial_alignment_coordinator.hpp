@@ -37,6 +37,9 @@ public:
     bool enabled() const { return this->estimator_->enabled(); }
     bool is_done() const { return this->estimator_->is_done(); }
 
+    /// @brief Update the raw accelerometer scale factor (e.g. after auto-detection).
+    void set_accel_scale(float accel_scale) { this->estimator_->set_accel_scale(accel_scale); }
+
     /// @brief Run one startup alignment step using the latest scan and IMU buffer snapshot.
     imu::InitialAlignmentEstimator::Output process(const PointCloudShared::ConstPtr& scan, double timestamp,
                                                    const std::deque<imu::IMUMeasurement>& imu_buffer,

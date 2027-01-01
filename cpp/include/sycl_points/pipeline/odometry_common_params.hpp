@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "sycl_points/algorithms/imu/imu_accel_unit.hpp"
 #include "sycl_points/algorithms/imu/imu_initial_alignment.hpp"
 #include "sycl_points/algorithms/imu/imu_preintegration.hpp"
 #include "sycl_points/algorithms/registration/registration_pipeline_params.hpp"
@@ -187,6 +188,8 @@ struct CommonParameters {
 
         imu::IMUPreintegrationParams preintegration;  ///< gravity vector etc.
         imu::IMUBias bias;                            ///< initial/fixed bias estimate
+        imu::AccelUnitMode accel_unit_mode = imu::AccelUnitMode::M_S2;
+        imu::AccelUnitAutoDetectParams accel_unit_auto_detect;
 
         /// Duration [s] to retain IMU measurements in the internal buffer.
         /// 1 second covers typical scan periods.

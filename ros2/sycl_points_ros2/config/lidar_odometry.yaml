@@ -53,7 +53,7 @@ lidar_odometry_node:
 
     # IMU
     imu/enable: false                   # Enable IMU buffering and configured IMU consumers.
-    imu/accel_unit: "m_s2"              # IMU acceleration unit: "m_s2" (m/s^2) or "G" (1G = 9.80665 m/s^2). Use "G" for Livox built-in IMU.
+    imu/accel_unit: "auto"              # IMU acceleration unit: "auto" (detect m/s^2 vs G), "m_s2", or "G" (1G = 9.80665 m/s^2).
     imu/buffer_duration_sec: 1.0        # IMU buffering duration
     imu/deskew/enable: true             # IMU-based pre-processing deskew (applied before downsampling and ICP)
     imu/deskew/gyro_only: true           # If true, use rotation only and omit accelerometer/velocity translation

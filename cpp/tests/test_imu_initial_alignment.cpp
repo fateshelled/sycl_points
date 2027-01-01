@@ -7,6 +7,7 @@
 #include <numbers>
 #include <random>
 
+#include "sycl_points/algorithms/imu/imu_accel_unit.hpp"
 #include "sycl_points/algorithms/imu/imu_initial_alignment.hpp"
 #include "sycl_points/pipeline/detail/initial_alignment_motion_checker.hpp"
 #include "sycl_points/pipeline/graph_odometry.hpp"
@@ -98,7 +99,7 @@ sycl_points::pipeline::pointcloud_processing::PCProcessor::Ptr make_test_pc_proc
 }
 
 sycl_points::sycl_utils::DeviceQueue make_test_queue() {
-    auto device = sycl_points::sycl_utils::device_selector::select_device("any", "cpu");
+    sycl::device device(sycl_points::sycl_utils::device_selector::default_selector_v);
     return sycl_points::sycl_utils::DeviceQueue(device);
 }
 
@@ -325,8 +326,8 @@ TEST(ImuInitialAlignment, LioLoAndGraphPipelinesCompleteAdaptiveAlignment) {
     // LIO
     {
         sycl_points::pipeline::lidar_inertial_odometry::Parameters p;
-        p.device.vendor = "any";
-        p.device.type = "cpu";
+        p.device.vendor = "default";
+        p.device.type = "";
         p.imu.initial_alignment.enable = true;
         p.imu.initial_alignment.required_duration_sec = 0.5f;
         p.imu.initial_alignment.lidar_motion_check.enable = true;
@@ -352,8 +353,8 @@ TEST(ImuInitialAlignment, LioLoAndGraphPipelinesCompleteAdaptiveAlignment) {
     // LO
     {
         sycl_points::pipeline::lidar_odometry::Parameters p;
-        p.device.vendor = "any";
-        p.device.type = "cpu";
+        p.device.vendor = "default";
+        p.device.type = "";
         p.imu.enable = true;
         p.imu.initial_alignment.enable = true;
         p.imu.initial_alignment.required_duration_sec = 0.5f;
@@ -379,8 +380,8 @@ TEST(ImuInitialAlignment, LioLoAndGraphPipelinesCompleteAdaptiveAlignment) {
     // Graph Odometry (requires deskew=true and IMU_SE3)
     {
         sycl_points::pipeline::graph_odometry::GraphOdometryParams p;
-        p.device.vendor = "any";
-        p.device.type = "cpu";
+        p.device.vendor = "default";
+        p.device.type = "";
         p.imu.enable = true;
         p.imu.initial_alignment.enable = true;
         p.imu.initial_alignment.required_duration_sec = 0.5f;
@@ -402,6 +403,182 @@ TEST(ImuInitialAlignment, LioLoAndGraphPipelinesCompleteAdaptiveAlignment) {
 
         sycl_points::pipeline::graph_odometry::GraphOdometryPipeline graph(p);
         for (const auto& m : imu_buf) {
+            graph.add_imu_measurement(m);
+        }
+        const auto res = graph.process(graph_cloud, 0.6);
+        EXPECT_EQ(res, sycl_points::pipeline::graph_odometry::GraphOdometryPipeline::ResultType::first_frame)
+            << graph.get_error_message();
+    }
+}
+
+TEST(ImuInitialAlignment, AccelUnitDetectorDetectsGAndMps2WithMedianRobustness) {
+    EXPECT_EQ(imu::accel_unit_mode_from_string("auto"), imu::AccelUnitMode::AUTO);
+    EXPECT_EQ(imu::accel_unit_mode_from_string(" AUTO "), imu::AccelUnitMode::AUTO);
+    EXPECT_EQ(imu::accel_unit_mode_from_string("G"), imu::AccelUnitMode::G);
+    EXPECT_EQ(imu::accel_unit_mode_from_string("g"), imu::AccelUnitMode::G);
+    EXPECT_EQ(imu::accel_unit_mode_from_string("m_s2"), imu::AccelUnitMode::M_S2);
+    EXPECT_EQ(imu::accel_unit_mode_from_string("m/s2"), imu::AccelUnitMode::M_S2);
+    EXPECT_EQ(imu::accel_unit_mode_from_string("mps2"), imu::AccelUnitMode::M_S2);
+    EXPECT_THROW(imu::accel_unit_mode_from_string("unknown_unit"), std::invalid_argument);
+
+    // Explicit modes resolve immediately.
+    {
+        imu::AccelUnitDetector det_m_s2(imu::AccelUnitMode::M_S2, 1.0f);
+        EXPECT_TRUE(det_m_s2.is_resolved());
+        EXPECT_FLOAT_EQ(det_m_s2.scale(), 1.0f);
+
+        imu::AccelUnitDetector det_g(imu::AccelUnitMode::G, 1.0f);
+        EXPECT_TRUE(det_g.is_resolved());
+        EXPECT_FLOAT_EQ(det_g.scale(), imu::kStandardGravityMps2);
+
+        // Backward compatibility: direct accel_scale override with default M_S2 mode.
+        imu::AccelUnitDetector det_legacy(imu::AccelUnitMode::M_S2, 9.80665f);
+        EXPECT_TRUE(det_legacy.is_resolved());
+        EXPECT_FLOAT_EQ(det_legacy.scale(), 9.80665f);
+    }
+
+    // Auto-detect G unit despite isolated spike outliers.
+    {
+        imu::AccelUnitAutoDetectParams cfg;
+        cfg.min_samples = 9;
+        imu::AccelUnitDetector det(imu::AccelUnitMode::AUTO, 1.0f, cfg);
+        EXPECT_FALSE(det.is_resolved());
+
+        for (int i = 0; i < 8; ++i) {
+            const float z = (i == 2 || i == 5) ? 12.0f : 1.0f;
+            EXPECT_FALSE(det.observe(Eigen::Vector3f(0.0f, 0.0f, z)));
+        }
+        EXPECT_TRUE(det.observe(Eigen::Vector3f(0.0f, 0.0f, 1.0f)));
+        EXPECT_TRUE(det.is_resolved());
+        EXPECT_EQ(det.resolved_mode(), imu::AccelUnitMode::G);
+        EXPECT_FLOAT_EQ(det.scale(), imu::kStandardGravityMps2);
+    }
+
+    // Auto-detect m/s^2 unit.
+    {
+        imu::AccelUnitAutoDetectParams cfg;
+        cfg.min_samples = 5;
+        imu::AccelUnitDetector det(imu::AccelUnitMode::AUTO, 1.0f, cfg);
+        for (int i = 0; i < 4; ++i) {
+            EXPECT_FALSE(det.observe(Eigen::Vector3f(0.0f, 0.0f, 9.81f)));
+        }
+        EXPECT_TRUE(det.observe(Eigen::Vector3f(0.0f, 0.0f, 9.80f)));
+        EXPECT_TRUE(det.is_resolved());
+        EXPECT_EQ(det.resolved_mode(), imu::AccelUnitMode::M_S2);
+        EXPECT_FLOAT_EQ(det.scale(), 1.0f);
+    }
+
+    // Ambiguous mid-band norms keep detector undecided.
+    {
+        imu::AccelUnitAutoDetectParams cfg;
+        cfg.min_samples = 5;
+        imu::AccelUnitDetector det(imu::AccelUnitMode::AUTO, 1.0f, cfg);
+        for (int i = 0; i < 10; ++i) {
+            EXPECT_FALSE(det.observe(Eigen::Vector3f(0.0f, 0.0f, 4.0f)));
+        }
+        EXPECT_FALSE(det.is_resolved());
+    }
+}
+
+TEST(ImuInitialAlignment, PipelinesAutoDetectGUnitImuBeforeInitialAlignment) {
+    auto queue = make_test_queue();
+    auto cloud = make_structured_room_cloud(queue);
+    const Eigen::Vector3f g(0.0f, 0.0f, -9.80665f);
+    const auto imu_buf_g = make_imu_buffer(0.0, 0.8, 100.0, Eigen::Vector3f(0.005f, 0.0f, 0.0f),
+                                           Eigen::Vector3f::Zero(), Eigen::Matrix3f::Identity(),
+                                           g / imu::kStandardGravityMps2, 0.02f, 0.01f, 9u);
+
+    // LIO
+    {
+        sycl_points::pipeline::lidar_inertial_odometry::Parameters p;
+        p.device.vendor = "default";
+        p.device.type = "";
+        p.imu.accel_unit_mode = imu::AccelUnitMode::AUTO;
+        p.imu.preintegration.accel_scale = 1.0f;
+        p.imu.initial_alignment.enable = true;
+        p.imu.initial_alignment.required_duration_sec = 0.5f;
+        p.imu.initial_alignment.lidar_motion_check.enable = true;
+        p.imu.deskew.enable = false;
+        p.scan.downsampling.voxel.enable = false;
+        p.scan.downsampling.polar.enable = false;
+        p.scan.downsampling.random.enable = false;
+        p.scan.preprocess.box_filter.min = 0.5f;
+        p.scan.preprocess.angle_incidence_filter.enable = false;
+        p.registration.min_num_points = 10;
+        p.covariance_estimation.neighbor_num = 10;
+
+        sycl_points::pipeline::lidar_inertial_odometry::LidarInertialOdometryPipeline lio(p);
+        // Before enough IMU samples arrive, AUTO mode waits cleanly.
+        EXPECT_EQ(lio.process(cloud, 0.0),
+                  sycl_points::pipeline::lidar_inertial_odometry::LidarInertialOdometryPipeline::ResultType::
+                      waiting_initial_alignment);
+
+        for (const auto& m : imu_buf_g) {
+            lio.add_imu_measurement(m);
+        }
+        const auto res = lio.process(cloud, imu_buf_g.back().timestamp);
+        EXPECT_EQ(res,
+                  sycl_points::pipeline::lidar_inertial_odometry::LidarInertialOdometryPipeline::ResultType::first_frame)
+            << lio.get_error_message();
+    }
+
+    // LO
+    {
+        sycl_points::pipeline::lidar_odometry::Parameters p;
+        p.device.vendor = "default";
+        p.device.type = "";
+        p.imu.enable = true;
+        p.imu.accel_unit_mode = imu::AccelUnitMode::AUTO;
+        p.imu.preintegration.accel_scale = 1.0f;
+        p.imu.initial_alignment.enable = true;
+        p.imu.initial_alignment.required_duration_sec = 0.5f;
+        p.imu.initial_alignment.lidar_motion_check.enable = true;
+        p.imu.deskew.enable = false;
+        p.scan.downsampling.voxel.enable = false;
+        p.scan.downsampling.polar.enable = false;
+        p.scan.downsampling.random.enable = false;
+        p.scan.preprocess.box_filter.min = 0.5f;
+        p.scan.preprocess.angle_incidence_filter.enable = false;
+        p.registration.min_num_points = 10;
+        p.covariance_estimation.neighbor_num = 10;
+
+        sycl_points::pipeline::lidar_odometry::LiDAROdometryPipeline lo(p);
+        for (const auto& m : imu_buf_g) {
+            lo.add_imu_measurement(m);
+        }
+        const auto res = lo.process(cloud, imu_buf_g.back().timestamp);
+        EXPECT_EQ(res, sycl_points::pipeline::lidar_odometry::LiDAROdometryPipeline::ResultType::first_frame)
+            << lo.get_error_message();
+    }
+
+    // Graph Odometry
+    {
+        sycl_points::pipeline::graph_odometry::GraphOdometryParams p;
+        p.device.vendor = "default";
+        p.device.type = "";
+        p.imu.enable = true;
+        p.imu.accel_unit_mode = imu::AccelUnitMode::AUTO;
+        p.imu.preintegration.accel_scale = 1.0f;
+        p.imu.initial_alignment.enable = true;
+        p.imu.initial_alignment.required_duration_sec = 0.5f;
+        p.imu.initial_alignment.lidar_motion_check.enable = true;
+        p.imu.deskew.enable = true;
+        p.motion_prediction.mode = sycl_points::pipeline::lidar_odometry::MotionPredictionMode::IMU_SE3;
+        p.scan.downsampling.voxel.enable = false;
+        p.scan.downsampling.polar.enable = false;
+        p.scan.downsampling.random.enable = false;
+        p.scan.preprocess.box_filter.min = 0.5f;
+        p.scan.preprocess.angle_incidence_filter.enable = false;
+        p.graph.registration.min_num_points = 10;
+        p.covariance_estimation.neighbor_num = 10;
+
+        auto graph_cloud = make_structured_room_cloud(queue);
+        graph_cloud->start_time_ms = 500.0;
+        graph_cloud->end_time_ms = 600.0;
+        graph_cloud->timestamp_offsets->resize(graph_cloud->size(), 0.0f);
+
+        sycl_points::pipeline::graph_odometry::GraphOdometryPipeline graph(p);
+        for (const auto& m : imu_buf_g) {
             graph.add_imu_measurement(m);
         }
         const auto res = graph.process(graph_cloud, 0.6);

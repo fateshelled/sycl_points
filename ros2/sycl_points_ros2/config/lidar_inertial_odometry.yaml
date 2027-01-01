@@ -62,7 +62,7 @@ lidar_inertial_odometry_node:
     T_imu_to_lidar/qw: 1.0
 
     # IMU (always enabled for LIO)
-    imu/accel_unit: "m_s2"              # IMU acceleration unit: "m_s2" (m/s^2) or "G" (1G = 9.80665 m/s^2). Use "G" for Livox built-in IMU.
+    imu/accel_unit: "auto"              # IMU acceleration unit: "auto" (detect m/s^2 vs G), "m_s2", or "G" (1G = 9.80665 m/s^2).
     imu/buffer_duration_sec: 2.0        # IMU buffering duration
     imu/deskew/enable: true             # IMU-based pre-processing deskew
     imu/deskew/gyro_only: true          # Safer default; full SE3 deskew is opt-in after velocity/bias calibration

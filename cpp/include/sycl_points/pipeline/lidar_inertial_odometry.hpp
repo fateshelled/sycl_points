@@ -137,6 +137,9 @@ public:
         if (!meas.accel.allFinite() || !meas.gyro.allFinite()) return;
         if (!imu_buffer_.empty() && meas.timestamp <= imu_buffer_.back().timestamp) return;
         const double latest = meas.timestamp;
+        if (!this->accel_unit_detector_.is_resolved()) {
+            this->accel_unit_detector_.observe(meas.accel);
+        }
         this->imu_buffer_.push_back(meas);
         while (latest - this->imu_buffer_.front().timestamp > this->params_.imu.buffer_duration_sec) {
             this->imu_buffer_.pop_front();
@@ -185,6 +188,11 @@ public:
     // -------------------------------------------------------------------------
     ResultType process(const PointCloudShared::Ptr scan, double timestamp) {
         this->error_message_.clear();
+
+        if (!this->sync_detected_accel_scale() && this->is_first_frame_) {
+            this->error_message_ = "initial_alignment: waiting for IMU accel_unit auto-detection";
+            return ResultType::waiting_initial_alignment;
+        }
 
         // Adaptive initial roll/pitch alignment (IMU ANOVA + optional LiDAR motion check).
         // Runs once before the first scan is accepted as the reference frame.
@@ -374,6 +382,8 @@ private:
     /// stale/empty cloud whenever sampling was skipped.
     PointCloudShared::ConstPtr registration_source_pc_ = nullptr;
     bool is_first_frame_ = true;
+    imu::AccelUnitDetector accel_unit_detector_;
+    bool accel_scale_synced_ = true;
     detail::InitialAlignmentCoordinator::Ptr alignment_coordinator_ = nullptr;
     Eigen::Vector3f initial_velocity_world_ = Eigen::Vector3f::Zero();
     pointcloud_processing::ProcessingContext processing_ctx_;
@@ -658,6 +668,14 @@ private:
         this->odom_ = this->params_.pose.initial;
         this->prev_odom_ = this->params_.pose.initial;
 
+        this->accel_unit_detector_ = imu::AccelUnitDetector(
+            this->params_.imu.accel_unit_mode, this->params_.imu.preintegration.accel_scale,
+            this->params_.imu.accel_unit_auto_detect);
+        this->accel_scale_synced_ = this->accel_unit_detector_.is_resolved();
+        if (this->accel_unit_detector_.is_resolved()) {
+            this->params_.imu.preintegration.accel_scale = this->accel_unit_detector_.scale();
+        }
+
         // Point cloud processor
         this->pc_processor_ = std::make_shared<pointcloud_processing::PCProcessor>(
             *this->queue_ptr_, this->params_.scan, this->params_.covariance_estimation, this->params_.imu);
@@ -710,6 +728,33 @@ private:
             gyro_bias_variance * Eigen::Matrix3f::Identity();
 
         this->clear_total_processing_times();
+    }
+
+    bool sync_detected_accel_scale() {
+        bool resolved = false;
+        float detected_scale = 1.0f;
+        {
+            std::lock_guard<std::mutex> lock(this->imu_mutex_);
+            resolved = this->accel_unit_detector_.is_resolved();
+            detected_scale = this->accel_unit_detector_.scale();
+        }
+        if (resolved && !this->accel_scale_synced_) {
+            this->params_.imu.preintegration.accel_scale = detected_scale;
+            if (this->imu_preintegration_) {
+                this->imu_preintegration_->set_accel_scale(detected_scale);
+            }
+            if (this->pc_processor_) {
+                this->pc_processor_->set_imu_accel_scale(detected_scale);
+            }
+            if (this->alignment_coordinator_) {
+                this->alignment_coordinator_->set_accel_scale(detected_scale);
+            }
+            if (this->gravity_estimator_) {
+                this->gravity_estimator_->set_accel_scale(detected_scale);
+            }
+            this->accel_scale_synced_ = true;
+        }
+        return resolved || this->params_.imu.accel_unit_mode != imu::AccelUnitMode::AUTO;
     }
 
     // -------------------------------------------------------------------------
