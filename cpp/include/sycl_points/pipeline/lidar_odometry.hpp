@@ -12,6 +12,7 @@
 #include "sycl_points/algorithms/imu/imu_preintegration.hpp"
 #include "sycl_points/algorithms/imu/imu_velocity_corrector.hpp"
 #include "sycl_points/algorithms/registration/registration_pipeline.hpp"
+#include "sycl_points/pipeline/detail/initial_alignment_coordinator.hpp"
 #include "sycl_points/pipeline/lidar_odometry_params.hpp"
 #include "sycl_points/pipeline/motion_predictor.hpp"
 #include "sycl_points/pipeline/pointcloud_processing.hpp"
@@ -125,12 +126,13 @@ public:
         this->error_message_.clear();
         this->last_input_deskew_succeeded_ = !this->is_imu_deskew_enabled();
 
-        // Initial roll/pitch alignment from stationary IMU samples.
+        // Adaptive initial roll/pitch alignment (IMU ANOVA + optional LiDAR motion check).
         // Runs once before the first scan is accepted as the reference frame.
         // Only active when IMU is enabled and initial_alignment.enable == true.
-        if (this->is_first_frame_ && this->alignment_estimator_ && this->alignment_estimator_->enabled() &&
-            !this->alignment_estimator_->is_done()) {
-            const auto out = this->alignment_estimator_->try_align(timestamp, this->get_imu_buffer(), this->imu_bias_);
+        if (this->is_first_frame_ && this->alignment_coordinator_ && this->alignment_coordinator_->enabled() &&
+            !this->alignment_coordinator_->is_done()) {
+            const auto out =
+                this->alignment_coordinator_->process(scan, timestamp, this->get_imu_buffer(), this->imu_bias_);
             if (out.status != imu::InitialAlignmentEstimator::Status::success) {
                 this->error_message_ = std::string("initial_alignment: ") + out.error_message;
                 return ResultType::waiting_initial_alignment;
@@ -222,7 +224,7 @@ public:
                 std::lock_guard<std::mutex> lock(imu_mutex_);
                 this->imu_preintegration_->reset(this->imu_bias_, Eigen::Matrix<float, 15, 15>::Zero(), R_world_imu);
                 this->imu_R_world_at_reset_ = R_world_imu;
-                this->imu_v_world_at_reset_ = Eigen::Vector3f::Zero();
+                this->imu_v_world_at_reset_ = this->initial_velocity_world_;
                 this->last_imu_reset_timestamp_ = timestamp;
             }
 
@@ -345,7 +347,8 @@ private:
     /// Subsequent IMU processing (preintegration reset, motion prediction, velocity corrector)
     /// reads this member rather than params_.imu.bias so params remain immutable at runtime.
     imu::IMUBias imu_bias_;
-    imu::InitialAlignmentEstimator::Ptr alignment_estimator_ = nullptr;
+    detail::InitialAlignmentCoordinator::Ptr alignment_coordinator_ = nullptr;
+    Eigen::Vector3f initial_velocity_world_ = Eigen::Vector3f::Zero();
     std::deque<imu::IMUMeasurement> imu_buffer_;
     mutable std::mutex imu_mutex_;            ///< Guards imu_buffer_ (written by IMU callback, read by LiDAR callback).
     double last_imu_reset_timestamp_ = -1.0;  ///< LiDAR timestamp of the last IMU reset.
@@ -478,30 +481,32 @@ private:
             this->imu_v_world_at_reset_ = Eigen::Vector3f::Zero();
         }
         if (this->params_.imu.enable) {
-            this->alignment_estimator_ = std::make_shared<imu::InitialAlignmentEstimator>(
-                this->params_.imu.initial_alignment, this->params_.imu.preintegration.gravity,
-                this->params_.imu.T_imu_to_lidar, this->params_.imu.preintegration.accel_scale);
+            this->alignment_coordinator_ = std::make_shared<detail::InitialAlignmentCoordinator>(
+                *this->queue_ptr_, this->pc_processor_, this->params_.imu.initial_alignment,
+                this->params_.imu.preintegration.gravity, this->params_.imu.T_imu_to_lidar,
+                this->params_.imu.preintegration.accel_scale);
         }
     }
 
     /// @brief Apply a successful alignment result to the LO state.
     /// Replaces the odometry rotation with the gravity-corrected initial orientation
-    /// (user yaw preserved, roll/pitch from gravity) and updates the held IMU bias.
-    /// The IMU preintegration reset is intentionally left to the subsequent first-frame
-    /// block, which uses the just-updated odom_/imu_bias_ to produce identical post-state
-    /// without a redundant reset.
-    /// @note out.R_gravity_lidar is the gravity-aligned LiDAR rotation with yaw ≈ 0.
-    ///       The user-specified yaw (from params_.pose.initial) is layered on the left so
-    ///       odom_ stays in the gravity-aligned odom/world frame.
-    /// @note Currently only gyro_bias is updated.  If the estimator gains accel_bias
-    ///       estimation, extend this method accordingly.
+    /// (user yaw preserved, roll/pitch from gravity), conditionally updates the held
+    /// gyro bias when estimated, and seeds initial velocity if moving.
     void apply_initial_alignment(const imu::InitialAlignmentEstimator::Output& out) {
         const float yaw_user = imu::detail::yaw_from_rotation(this->params_.pose.initial.rotation());
         const Eigen::Matrix3f R_odom_lidar =
             Eigen::AngleAxisf(yaw_user, Eigen::Vector3f::UnitZ()).toRotationMatrix() * out.R_gravity_lidar;
         this->odom_.linear() = R_odom_lidar;
         this->prev_odom_.linear() = R_odom_lidar;
-        this->imu_bias_.gyro_bias = out.gyro_bias;
+        if (out.gyro_bias_estimated) {
+            this->imu_bias_.gyro_bias = out.gyro_bias;
+        }
+        if (out.has_initial_velocity) {
+            this->linear_velocity_ = out.initial_velocity_lidar;
+            this->initial_velocity_world_ = R_odom_lidar * out.initial_velocity_lidar;
+        } else {
+            this->initial_velocity_world_.setZero();
+        }
     }
 
     void preprocess(const PointCloudShared::Ptr scan) {
